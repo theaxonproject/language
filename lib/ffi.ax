@@ -1,0 +1,22 @@
+## Helpers for `extern "library"` blocks: memory that belongs to C code.
+## Pointers are plain integers in AXON.
+
+## Allocates zeroed memory. It must be released with `free`.
+extern fn alloc(size: int) -> int
+
+extern fn free(pointer: int)
+
+## Copies bytes out of memory.
+extern fn load(pointer: int, size: int) -> Vec(uint8)
+
+## Copies bytes, or the text of a string, into memory.
+extern fn store(pointer: int, data: any)
+
+## Reads a text that ends with a zero byte; `none` for the null pointer.
+extern fn text(pointer: int) -> str?
+
+## The error number left by the last call of a C function.
+extern fn errno() -> int
+
+## The description of an error number.
+extern fn error_text(code: int) -> str

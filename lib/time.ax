@@ -1,0 +1,323 @@
+## Durations, points in time, and dates.
+use core as base
+
+## Nanoseconds since the start of 1970 (UTC).
+extern fn unix_nanos() -> int
+
+## Nanoseconds of a clock that never goes backwards. Only differences between
+## two readings have a meaning.
+extern fn monotonic_nanos() -> int
+
+## The processor time that the program has used, in nanoseconds.
+extern fn cpu_nanos() -> int
+
+extern fn _local_offset(at: int) -> int
+
+## Pauses the current task.
+fn sleep(duration: Duration)
+    base.sleep(duration.nanos as float / 1000000.0)
+
+## Calls a function and returns how long it took.
+fn measure(f: fn() -> any) -> Duration
+    let start = Instant.now()
+    f()
+    return start.elapsed()
+
+# ---------------------------------------------------------------- durations
+
+## A span of time.
+struct Duration
+    nanos: int
+
+impl Duration
+    const ZERO = Duration{ nanos: 0 }
+
+    fn from_nanos(n: int) -> Duration = Duration{ nanos: n }
+
+    fn from_micros(n: int) -> Duration = Duration{ nanos: n * 1000 }
+
+    fn from_millis(n: int) -> Duration = Duration{ nanos: n * 1000000 }
+
+    fn from_secs(n: int) -> Duration = Duration{ nanos: n * 1000000000 }
+
+    fn from_mins(n: int) -> Duration = Duration.from_secs(n * 60)
+
+    fn from_hours(n: int) -> Duration = Duration.from_secs(n * 3600)
+
+    fn from_days(n: int) -> Duration = Duration.from_secs(n * 86400)
+
+    ## From seconds with a fraction, such as 0.25.
+    fn from_seconds(n: float) -> Duration = Duration{ nanos: (n * 1000000000.0).round() }
+
+    fn as_nanos(self) -> int = self.nanos
+
+    fn as_micros(self) -> int = self.nanos / 1000
+
+    fn as_millis(self) -> int = self.nanos / 1000000
+
+    ## Whole seconds.
+    fn as_secs(self) -> int = self.nanos / 1000000000
+
+    ## Seconds with their fraction.
+    fn as_seconds(self) -> float = self.nanos as float / 1000000000.0
+
+    fn add(self, other: Duration) -> Duration = Duration{ nanos: self.nanos + other.nanos }
+
+    fn sub(self, other: Duration) -> Duration = Duration{ nanos: self.nanos - other.nanos }
+
+    fn mul(self, factor: int) -> Duration = Duration{ nanos: self.nanos * factor }
+
+    fn div(self, divisor: int) -> Duration = Duration{ nanos: self.nanos / divisor }
+
+    fn abs(self) -> Duration = Duration{ nanos: self.nanos.abs() }
+
+impl Duration as Printable
+    ## Such as `1h 5m`, `2.5s`, or `340ms`.
+    fn print(self) -> str
+        let n = self.nanos
+        if n < 0 then return "-" + (Duration{ nanos: -n }).print()
+        if n == 0 then return "0s"
+        if n < 1000 then return f"{n}ns"
+        if n < 1000000 then return _with_unit(n as float / 1000.0, "us")
+        if n < 1000000000 then return _with_unit(n as float / 1000000.0, "ms")
+        if n < 60000000000 then return _with_unit(n as float / 1000000000.0, "s")
+        let secs = n / 1000000000
+        let mut parts: Vec(str) = []
+        if secs >= 86400 then parts.push(f"{secs / 86400}d")
+        if secs % 86400 >= 3600 then parts.push(f"{secs % 86400 / 3600}h")
+        if secs % 3600 >= 60 then parts.push(f"{secs % 3600 / 60}m")
+        if secs % 60 > 0 then parts.push(f"{secs % 60}s")
+        return parts.join(" ")
+
+fn _with_unit(value: float, unit: str) -> str
+    let text = value.to_fixed(3)
+    return text.trim_end("0").trim_end(".") + unit
+
+# ---------------------------------------------------------------- instants
+
+## A point on a clock that never goes backwards, for measuring time.
+struct Instant
+    nanos: int
+
+impl Instant
+    fn now() -> Instant = Instant{ nanos: monotonic_nanos() }
+
+    ## The time that has passed since then.
+    fn elapsed(self) -> Duration = Duration{ nanos: monotonic_nanos() - self.nanos }
+
+    ## The time between an earlier instant and this one.
+    fn since(self, earlier: Instant) -> Duration = Duration{ nanos: self.nanos - earlier.nanos }
+
+    fn add(self, duration: Duration) -> Instant = Instant{ nanos: self.nanos + duration.nanos }
+
+    fn sub(self, duration: Duration) -> Instant = Instant{ nanos: self.nanos - duration.nanos }
+
+    fn as_nanos(self) -> int = self.nanos
+
+# ---------------------------------------------------------------- dates
+
+const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+const WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+fn is_leap_year(year: int) -> bool = year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+
+fn days_in_month(year: int, month: int) -> int
+    return match month do
+        case 2 then if is_leap_year(year) then 29 else 28
+        case 4 | 6 | 9 | 11 then 30
+        case _ then 31
+
+fn _floor_div(a: int, b: int) -> int = if a >= 0 then a / b else -((b - 1 - a) / b)
+
+## Days since 1970-01-01, in the calendar that is used today.
+fn _days_from_civil(year: int, month: int, day: int) -> int
+    let y = if month <= 2 then year - 1 else year
+    let era = _floor_div(y, 400)
+    let of_era = y - era * 400
+    let of_year = (153 * (month + (if month > 2 then -3 else 9)) + 2) / 5 + day - 1
+    return era * 146097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719468
+
+fn _civil_from_days(days: int) -> (int, int, int)
+    let z = days + 719468
+    let era = _floor_div(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 then mp + 3 else mp - 9
+    return (yoe + era * 400 + (if month <= 2 then 1 else 0), month, day)
+
+## A date and time of day, together with its difference to UTC.
+struct DateTime
+    year: int
+    month: int
+    day: int
+    hour: int = 0
+    minute: int = 0
+    second: int = 0
+    nanosecond: int = 0
+    ## The difference to UTC in seconds.
+    offset: int = 0
+
+impl DateTime
+    ## The current time in UTC.
+    fn now() -> DateTime
+        let nanos = unix_nanos()
+        return DateTime.from_unix(nanos / 1000000000, nanos % 1000000000)
+
+    ## The current time in the time zone of the system.
+    fn local() -> DateTime = DateTime.now().to_local()
+
+    ## A date in UTC; fails when there is no such date.
+    fn new(year: int, month: int, day: int, hour: int = 0, minute: int = 0, second: int = 0) -> DateTime!str
+        if month < 1 or month > 12 or day < 1 or day > days_in_month(year, month) then
+            return Err(f"there is no date {year:04}-{month:02}-{day:02}")
+        if hour < 0 or hour > 23 or minute < 0 or minute > 59 or second < 0 or second > 59 then
+            return Err(f"there is no time {hour:02}:{minute:02}:{second:02}")
+        return Ok(DateTime{ year: year, month: month, day: day, hour: hour, minute: minute, second: second })
+
+    ## From seconds since the start of 1970 (UTC).
+    fn from_unix(seconds: int, nanos: int = 0, offset: int = 0) -> DateTime
+        let t = seconds + offset
+        let days = _floor_div(t, 86400)
+        let rest = t - days * 86400
+        let (year, month, day) = _civil_from_days(days)
+        return DateTime{ year: year, month: month, day: day, hour: rest / 3600, minute: rest % 3600 / 60, second: rest % 60, nanosecond: nanos, offset: offset }
+
+    ## Seconds since the start of 1970 (UTC).
+    fn unix(self) -> int
+        return _days_from_civil(self.year, self.month, self.day) * 86400 + self.hour * 3600 + self.minute * 60 + self.second - self.offset
+
+    fn unix_millis(self) -> int = self.unix() * 1000 + self.nanosecond / 1000000
+
+    ## The same moment with another difference to UTC, in seconds.
+    fn to_offset(self, offset: int) -> DateTime = DateTime.from_unix(self.unix(), self.nanosecond, offset)
+
+    fn to_utc(self) -> DateTime = self.to_offset(0)
+
+    fn to_local(self) -> DateTime = self.to_offset(_local_offset(self.unix()))
+
+    fn add(self, duration: Duration) -> DateTime
+        let nanos = self.nanosecond + duration.nanos
+        let carry = _floor_div(nanos, 1000000000)
+        return DateTime.from_unix(self.unix() + carry, nanos - carry * 1000000000, self.offset)
+
+    fn sub(self, duration: Duration) -> DateTime = self.add(Duration{ nanos: -duration.nanos })
+
+    ## The time between an earlier moment and this one.
+    fn since(self, earlier: DateTime) -> Duration
+        return Duration{ nanos: (self.unix() - earlier.unix()) * 1000000000 + self.nanosecond - earlier.nanosecond }
+
+    ## Adds months. The day is limited to the length of the month.
+    fn add_months(self, n: int) -> DateTime
+        let total = self.year * 12 + self.month - 1 + n
+        let mut out = self.clone()
+        out.year = _floor_div(total, 12)
+        out.month = total - out.year * 12 + 1
+        out.day = min(self.day, days_in_month(out.year, out.month))
+        return out
+
+    ## 1 = Monday ... 7 = Sunday.
+    fn weekday(self) -> int
+        let days = _days_from_civil(self.year, self.month, self.day) + 3
+        return days - _floor_div(days, 7) * 7 + 1
+
+    ## 1 = January 1st.
+    fn day_of_year(self) -> int
+        return _days_from_civil(self.year, self.month, self.day) - _days_from_civil(self.year, 1, 1) + 1
+
+    ## Such as `2026-05-17T08:30:00Z`.
+    fn format_iso8601(self) -> str
+        return self.format("%Y-%m-%dT%H:%M:%S") + self._zone(":", "Z")
+
+    ## The form that HTTP uses: `Sun, 17 May 2026 08:30:00 GMT`.
+    fn format_http(self) -> str = self.to_utc().format("%a, %d %b %Y %H:%M:%S GMT")
+
+    fn _zone(self, colon: str, utc: str) -> str
+        if self.offset == 0 then return utc
+        let minutes = self.offset.abs() / 60
+        return f"{if self.offset < 0 then "-" else "+"}{minutes / 60:02}{colon}{minutes % 60:02}"
+
+    ## Replaces codes in a pattern: `%Y` year, `%m` month, `%d` day, `%H` hour,
+    ## `%M` minute, `%S` second, `%f` microseconds, `%j` day of the year,
+    ## `%I` hour from 1 to 12, `%p` AM or PM, `%A` and `%a` weekday, `%B` and
+    ## `%b` name of the month, `%y` last digits of the year, `%z` difference to
+    ## UTC, `%s` seconds since 1970, `%F` date, `%T` time, `%%` percent sign.
+    fn format(self, pattern: str) -> str
+        let parts = pattern.split("%")
+        let mut out = parts[0]
+        let mut i = 1
+        while i < parts.len() do
+            let part = parts[i]
+            if part.is_empty() then # "%%"
+                out += "%"
+                if i + 1 < parts.len() then out += parts[i + 1]
+                i += 2
+                continue
+            out += self._code(part[0..1]) + part[1..]
+            i += 1
+        return out
+
+    fn _code(self, code: str) -> str = match code do
+        case "Y" then f"{self.year:04}"
+        case "y" then f"{self.year % 100:02}"
+        case "m" then f"{self.month:02}"
+        case "d" then f"{self.day:02}"
+        case "e" then self.day.to_string()
+        case "H" then f"{self.hour:02}"
+        case "I" then f"{(self.hour + 11) % 12 + 1:02}"
+        case "M" then f"{self.minute:02}"
+        case "S" then f"{self.second:02}"
+        case "f" then f"{self.nanosecond / 1000:06}"
+        case "p" then if self.hour < 12 then "AM" else "PM"
+        case "A" then WEEKDAYS[self.weekday() - 1]
+        case "a" then WEEKDAYS[self.weekday() - 1][0..3]
+        case "B" then MONTHS[self.month - 1]
+        case "b" then MONTHS[self.month - 1][0..3]
+        case "j" then f"{self.day_of_year():03}"
+        case "u" then self.weekday().to_string()
+        case "z" then self._zone("", "+0000")
+        case "s" then self.unix().to_string()
+        case "F" then self.format("%Y-%m-%d")
+        case "T" then self.format("%H:%M:%S")
+        case _ then "%" + code
+
+    ## Reads `2026-05-17`, `2026-05-17T08:30:00Z`, `2026-05-17 08:30:00.5+02:00`
+    ## and the like.
+    fn parse(text: str) -> DateTime!str
+        let bad = f"`{text}` is not a date"
+        let s = text.trim()
+        if s.len() < 10 or s[4..5] != "-" or s[7..8] != "-" then return Err(bad)
+        let numbers = [s[0..4], s[5..7], s[8..10]].map(p => p.parse(int).unwrap_or(-1))
+        let mut date = try DateTime.new(numbers[0], numbers[1], numbers[2]) or return Err(bad)
+        if s.len() == 10 then return Ok(date)
+        if "Tt ".find(s[10..11]).is_none() then return Err(bad)
+        let time = s[11..]
+        let end = time.scan("0123456789:.", inside: true)
+        let clock = time[0..end].split(":")
+        if clock.len() < 2 or clock.len() > 3 then return Err(bad)
+        let (whole, fraction) = clock.get(2).unwrap_or("0").split_once(".").unwrap_or((clock.get(2).unwrap_or("0"), ""))
+        let hour = clock[0].parse(int).unwrap_or(-1)
+        let minute = clock[1].parse(int).unwrap_or(-1)
+        let second = whole.parse(int).unwrap_or(-1)
+        date = try DateTime.new(date.year, date.month, date.day, hour, minute, second) or return Err(bad)
+        if not fraction.is_empty() then
+            date.nanosecond = (fraction.sub(0, min(9, fraction.len())).pad_end(9, "0")).parse(int).unwrap_or(0)
+        let zone = time[end..]
+        if zone.is_empty() or zone == "Z" or zone == "z" then return Ok(date)
+        let digits = zone[1..].replace(":", "")
+        if not (zone.starts_with("+") or zone.starts_with("-")) or digits.len() != 4 or not digits.is_digit() then return Err(bad)
+        let minutes = digits[0..2].parse(int).unwrap_or(0) * 60 + digits[2..].parse(int).unwrap_or(0)
+        date.offset = if zone.starts_with("-") then -minutes * 60 else minutes * 60
+        return Ok(date)
+
+    fn compare(self, other: DateTime) -> int
+        return compare((self.unix(), self.nanosecond), (other.unix(), other.nanosecond))
+
+    fn eq(self, other: DateTime) -> bool = self.compare(other) == 0
+
+    fn hash(self) -> int = hash((self.unix(), self.nanosecond))
+
+impl DateTime as Printable
+    fn print(self) -> str = self.format_iso8601()

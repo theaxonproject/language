@@ -1,0 +1,23 @@
+## Building long texts. Everything else that can be done with strings is a method
+## of `str`: `text.split(",")`, `text.trim()`, `text.to_snake_case()`, ...
+
+## Collects pieces of text.
+struct StringBuilder
+    parts: Vec(str)
+
+impl StringBuilder
+    fn new() -> StringBuilder = StringBuilder{ parts: [] }
+
+    ## Appends a value as text.
+    fn add(mut self, value: any) -> StringBuilder
+        self.parts.push(value.to_string())
+        return self
+
+    fn line(mut self, value: any = "") -> StringBuilder = self.add(value).add("\n")
+
+    fn len(self) -> int = self.parts.fold(0, (n, p) => n + p.len())
+
+    fn build(self) -> str = self.parts.join("")
+
+impl StringBuilder as Printable
+    fn print(self) -> str = self.build()

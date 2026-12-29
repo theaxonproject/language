@@ -1,0 +1,80 @@
+## The interpreter itself: version, memory, and loading programs at run time.
+
+## The version of AXON, like "2.0.0".
+extern fn version() -> str
+
+## The path of the running executable.
+extern fn executable() -> str
+
+## Removes values that are not used any more. This happens by itself; calling it
+## only makes sense for measurements.
+extern fn collect_garbage()
+
+extern fn _memory() -> (int, int)
+
+## The number of bytes in use.
+fn memory_used() -> int = _memory().0
+
+## How often the garbage collector has been at work.
+fn collections() -> int = _memory().1
+
+## With `true`, arithmetic wraps around instead of panicking on an overflow, as
+## with `axc run --release`.
+extern fn set_wrapping(on: bool)
+
+## Reads a file that is part of AXON, such as "lib/json.ax".
+extern fn read_source(path: str) -> str?
+
+## The paths of all files that are part of AXON.
+extern fn sources() -> Vec(str)
+
+## Runs a program as soon as the current one has ended.
+extern fn exec(path: str, args: Vec(str))
+
+## Conversions that the type checker found, as triples of start, end, and kind;
+## they are used when the file is loaded.
+extern fn set_hints(path: str, hints: Vec(int))
+
+## Compiles a program with everything that it imports. `Err` contains the
+## messages of the compiler.
+extern fn load(path: str) -> any!str
+
+## The function that runs the top-level statements of a loaded module, unless
+## it has already been fetched.
+extern fn _start(module: any) -> (fn() -> any)?
+
+## The modules that a module uses, in the order in which they have to be started.
+extern fn imports(module: any) -> Vec(any)
+
+## Something that is defined in a module.
+extern fn member(module: any, name: str) -> any?
+
+## The functions of a module: name, function, attributes with their arguments,
+## and line.
+extern fn functions(module: any) -> Vec((str, any, Vec((str, Vec(any))), int))
+
+## The bytecode of a module, for the curious.
+extern fn disassemble(module: any) -> str
+
+## A module that is written bit by bit, as in the REPL.
+extern fn session() -> any
+
+## Compiles more text for a session. The function runs its statements, and
+## returns the value of the last one.
+extern fn extend(session: any, text: str) -> (fn() -> any)?!str
+
+## Calls a function; `Err` contains the message if it panics or is interrupted
+## with Ctrl-C.
+extern fn guard[T](f: fn() -> T) -> T!str
+
+## The calls that led to the last panic.
+extern fn last_trace() -> str
+
+## Runs the top-level statements of a module and of all modules that it uses.
+fn start(module: any) = _start_all(module, [])
+
+fn _start_all(module: any, seen: Vec(any))
+    if seen.any(m => same(m, module)) then return
+    seen.push(module)
+    for m in imports(module) do _start_all(m, seen)
+    if let Some(f) = _start(module) then f()

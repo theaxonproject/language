@@ -1,0 +1,192 @@
+## The running program, its environment, and other programs.
+use io.{ IoError, Reader, Writer, Closer, BufReader }
+use io
+
+extern fn _start_process(argv: Vec(str), dir: str?, env: Map(str, str)?, stdin: int, stdout: int, stderr: int) -> (Handle, Handle?, Handle?, Handle?)!(str, str)
+
+extern fn _wait_process(process: Handle, block: bool) -> int
+
+extern fn _kill_process(process: Handle, signal: int)
+
+extern fn _process_id(process: Handle) -> int
+
+extern fn _set_env(name: str, value: str?)
+
+extern fn _env_all() -> Vec((str, str))
+
+extern fn _change_dir(path: str) -> void!(str, str)
+
+## The arguments of the program, without its name.
+extern fn args() -> Vec(str)
+
+## Ends the program at once. Deferred expressions do not run.
+extern fn exit(code: int = 0) -> never
+
+## The value of an environment variable.
+extern fn env(name: str) -> str?
+
+fn set_env(name: str, value: str)
+    _set_env(name, Some(value))
+
+fn remove_env(name: str)
+    _set_env(name, none)
+
+## All environment variables.
+fn env_vars() -> Map(str, str)
+    let mut vars: Map(str, str) = {}
+    for (name, value) in _env_all() do
+        vars.insert(name, value)
+    return vars
+
+## The current directory.
+extern fn cwd() -> str
+
+fn change_dir(path: str) -> void!IoError
+    return _change_dir(path).map_err(e => io._failure(f"change to {path}", e))
+
+## The number that identifies the running program.
+extern fn pid() -> int
+
+## "linux", "macos", "windows", or "unix".
+extern fn platform() -> str
+
+## The type of the processor: "x86_64" or "aarch64".
+extern fn arch() -> str
+
+# ---------------------------------------------------------------- other programs
+
+const _INHERIT = 0
+const _PIPE = 1
+const _NULL = 2
+const _STDOUT = 3
+
+## A program to be started.
+##
+##     let out = try Command.new("git").args(["status", "--short"]).output()
+##     println(out.stdout)
+struct Command
+    argv: Vec(str)
+    dir: str? = none
+    vars: Map(str, str)? = none
+    input: str? = none
+
+impl Command
+    fn new(program: str) -> Command = Command{ argv: [program] }
+
+    ## A command line for the shell of the system.
+    fn shell(line: str) -> Command
+        return Command{ argv: if platform() == "windows" then ["cmd", "/c", line] else ["sh", "-c", line] }
+
+    fn arg(mut self, value: str) -> Command
+        self.argv.push(value)
+        return self
+
+    fn args(mut self, values: Vec(str)) -> Command
+        self.argv.extend(values)
+        return self
+
+    ## The directory in which the program starts.
+    fn current_dir(mut self, path: str) -> Command
+        self.dir = Some(path)
+        return self
+
+    ## Sets an environment variable for the program.
+    fn env(mut self, name: str, value: str) -> Command
+        let mut vars = self.vars.unwrap_or_else(() => env_vars())
+        vars.insert(name, value)
+        self.vars = Some(vars)
+        return self
+
+    ## Text for the standard input of the program.
+    fn stdin(mut self, text: str) -> Command
+        self.input = Some(text)
+        return self
+
+    fn _start(self, out: int, err: int) -> Child!IoError
+        let input = if self.input is none then _INHERIT else _PIPE
+        let started = _start_process(self.argv, self.dir, self.vars, input, out, err)
+        let (process, stdin, stdout, stderr) = try started.map_err(e => io._failure(f"start {self.argv[0]}", e))
+        let child = Child{ process: process, stdin: stdin.map(h => Pipe{ handle: h }), stdout: stdout.map(h => Pipe{ handle: h }), stderr: stderr.map(h => Pipe{ handle: h }) }
+        if let Some(text) = self.input then
+            let pipe = child.stdin.unwrap()
+            task do
+                pipe.write_all(text) # the program may well end without reading it
+                pipe.close()
+        return Ok(child)
+
+    ## Runs the program with the input and output of this one, and returns its
+    ## exit status.
+    fn run(self) -> int!IoError
+        let child = try self._start(_INHERIT, _INHERIT)
+        return Ok(child.wait())
+
+    ## Runs the program and collects what it writes.
+    fn output(self) -> Output!IoError
+        let child = try self._start(_PIPE, _PIPE)
+        let errors = task do child.stderr.unwrap().read_all().unwrap_or(Vec.zeros(0))
+        let text = child.stdout.unwrap().read_all().unwrap_or(Vec.zeros(0))
+        let status = child.wait()
+        return Ok(Output{ status: status, stdout: str.from_utf8_lossy(text), stderr: str.from_utf8_lossy(errors.join()), bytes: text })
+
+    ## Starts the program with pipes for its output, without waiting for it.
+    fn spawn(self) -> Child!IoError = self._start(_PIPE, _PIPE)
+
+    ## Starts the program with the input and output of this one, without waiting
+    ## for it.
+    fn start(self) -> Child!IoError = self._start(_INHERIT, _INHERIT)
+
+## The result of a finished program.
+struct Output
+    status: int
+    stdout: str
+    stderr: str
+    ## The standard output before it was converted to text.
+    bytes: Vec(uint8)
+
+impl Output
+    fn success(self) -> bool = self.status == 0
+
+## A program that has been started.
+struct Child
+    process: Handle
+    stdin: Pipe?
+    stdout: Pipe?
+    stderr: Pipe?
+
+impl Child
+    fn pid(self) -> int = _process_id(self.process)
+
+    ## Waits for the end of the program and returns its exit status. A program
+    ## that was ended by a signal has the status 128 + the number of the signal.
+    fn wait(self) -> int = _wait_process(self.process, true)
+
+    ## The exit status, or `none` while the program is running.
+    fn try_wait(self) -> int?
+        let status = _wait_process(self.process, false)
+        return if status == -1 then none else Some(status)
+
+    ## Ends the program at once.
+    fn kill(self)
+        _kill_process(self.process, 9)
+
+    ## Asks the program to end.
+    fn terminate(self)
+        _kill_process(self.process, 15)
+
+## One end of a pipe to another program.
+struct Pipe
+    handle: Handle
+
+impl Pipe as Reader
+    fn read(self, buf: mut ref [uint8]) -> int!IoError
+        let bytes = try io._read(self.handle, buf.len()).map_err(e => io._failure("read from a program", e))
+        buf.copy_from(bytes)
+        return Ok(bytes.len())
+
+impl Pipe as Writer
+    fn write(self, data: any) -> int!IoError
+        return io._write(self.handle, data, 0).map_err(e => io._failure("write to a program", e))
+
+impl Pipe as Closer
+    fn close(self)
+        io._close(self.handle)

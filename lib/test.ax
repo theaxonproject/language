@@ -1,0 +1,284 @@
+## Tests.
+##
+##     use axstd.test.{ expect }
+##
+##     @test
+##     fn sorts_numbers()
+##         expect([3, 1, 2].sort()).to_be([1, 2, 3])
+##         expect([].first()).to_be_none()
+##
+## `axc test` runs the functions with the attribute `@test`. A test passes when
+## it returns; it fails when it panics or returns `Err`. More attributes:
+##
+## - `@skip` or `@skip("reason")` leaves a test out
+## - `@only` leaves out all tests of the file that do not have it
+## - `@timeout(500)` lets a test fail that takes more than 500 milliseconds
+## - `@bench` marks a benchmark, which `axc test --bench` calls again and again
+##   to find out how long it takes
+## - `@property_test` marks a function that is called with random arguments;
+##   see `axstd.proptest`
+use axstd.json
+use axstd.proptest
+use axstd.regex.{ Regex }
+use axstd.runtime
+use axstd.task.{ with_timeout }
+use axstd.time.{ Duration, Instant }
+
+# ---------------------------------------------------------------- expectations
+
+## Something that is about to be checked; see `expect`.
+struct Expectation
+    value: any
+    negated: bool
+
+## Starts a check: `expect(answer).to_be(42)`. A check that fails panics with a
+## message that says what was expected.
+fn expect(value: any) -> Expectation = Expectation{ value: value, negated: false }
+
+## A value as it would be written in a program.
+fn show(value: any) -> str
+    if value is none then return "none"
+    if type_of(value) == str then return json.quote(value)
+    return value.to_string()
+
+impl Expectation
+    ## Turns the check that follows around: `expect(x).not().to_be(3)`.
+    fn not(self) -> Expectation = Expectation{ value: self.value, negated: not self.negated }
+
+    fn check(self, holds: bool, what: str)
+        if holds == self.negated then
+            panic(f"expected {show(self.value)} {if self.negated then "not " else ""}{what}")
+
+    ## Equality. Texts of many lines are compared line by line.
+    fn to_be(self, other: any)
+        if type_of(self.value) == str and type_of(other) == str and self.value != other and not self.negated and other.contains("\n") then
+            panic(f"the texts differ (- expected, + found):\n{diff(other, self.value)}")
+        self.check(self.value == other, f"to be {show(other)}")
+
+    fn to_equal(self, other: any) = self.to_be(other)
+
+    fn to_be_true(self) = self.check(self.value == true, "to be true")
+
+    fn to_be_false(self) = self.check(self.value == false, "to be false")
+
+    fn to_be_none(self) = self.check(self.value is none, "to be none")
+
+    ## Checks that there is a value, and returns it.
+    fn to_be_some(self) -> any
+        self.check(self.value is not none, "to be Some")
+        return if self.negated then none else self.value.unwrap()
+
+    ## Checks that a result is a success, and returns its value.
+    fn to_be_ok(self) -> any
+        self.check(self.value.is_ok(), "to be Ok")
+        return if self.negated then none else self.value.unwrap()
+
+    ## Checks that a result is an error, whose text contains something, and
+    ## returns the error.
+    fn to_be_err(self, containing: str = "") -> any
+        self.check(self.value.is_err() and self.value.unwrap_err().to_string().contains(containing), "to be Err" + (if containing.is_empty() then "" else f" with {show(containing)}"))
+        return if self.negated then none else self.value.unwrap_err()
+
+    ## For strings, lists, maps, ranges, and everything else with a method
+    ## `contains`.
+    fn to_contain(self, item: any)
+        let found = if type_of(self.value).kind() == "Map" then self.value.contains_key(item) else self.value.contains(item)
+        self.check(found, f"to contain {show(item)}")
+
+    fn to_start_with(self, prefix: str) = self.check(self.value.starts_with(prefix), f"to start with {show(prefix)}")
+
+    fn to_end_with(self, suffix: str) = self.check(self.value.ends_with(suffix), f"to end with {show(suffix)}")
+
+    ## Does a regular expression match somewhere in the text?
+    fn to_match(self, pattern: str)
+        self.check(Regex.new(pattern).unwrap().is_match(self.value), f"to match {show(pattern)}")
+
+    fn to_have_len(self, n: int)
+        self.check(self.value.len() == n, f"to have the length {n}" + (if self.negated then "" else f", not {self.value.len()}"))
+
+    fn to_be_empty(self) = self.check(self.value.is_empty(), "to be empty")
+
+    fn to_be_less_than(self, other: any) = self.check(self.value < other, f"to be less than {show(other)}")
+
+    fn to_be_greater_than(self, other: any) = self.check(self.value > other, f"to be greater than {show(other)}")
+
+    fn to_be_at_least(self, other: any) = self.check(self.value >= other, f"to be at least {show(other)}")
+
+    fn to_be_at_most(self, other: any) = self.check(self.value <= other, f"to be at most {show(other)}")
+
+    ## Equality of numbers, apart from a small error.
+    fn to_be_close_to(self, other: float, within: float = 0.000000001)
+        self.check(abs(self.value - other) <= within, f"to be close to {show(other)}")
+
+    ## Checks that calling a function panics, and returns the message.
+    fn to_panic(self, containing: str = "") -> str
+        let result = catch_panic(self.value)
+        let message = result.err().unwrap_or("")
+        if result.is_ok() != self.negated then
+            panic(if self.negated then f"the function panicked: {message}" else "expected the function to panic")
+        if not self.negated and not message.contains(containing) then
+            panic(f"expected a panic with {show(containing)}, but the message was {show(message)}")
+        return message
+
+## The differences between two texts, line by line: lines of the first text are
+## marked with `-`, those of the second one with `+`.
+fn diff(from: str, to: str, context: int = 3) -> str
+    let a = from.split("\n")
+    let b = to.split("\n")
+    let mut start = 0
+    while start < a.len() and start < b.len() and a[start] == b[start] do start += 1
+    let mut end = 0
+    while end < a.len() - start and end < b.len() - start and a[a.len() - 1 - end] == b[b.len() - 1 - end] do end += 1
+    let x = a[start..a.len() - end]
+    let y = b[start..b.len() - end]
+    let mut out: Vec(str) = a[max(0, start - context)..start].map(line => f"  {line}")
+    if x.len() * y.len() > 4000000 then # too much for the table below
+        out.extend(x.map(line => f"- {line}"))
+        out.extend(y.map(line => f"+ {line}"))
+    else
+        # the longest common sequence of lines from each position on
+        let table = (0..=x.len()).to_vec().map(_ => [0; y.len() + 1])
+        for i in (0..x.len()).rev() do
+            for j in (0..y.len()).rev() do
+                table[i][j] = if x[i] == y[j] then table[i + 1][j + 1] + 1 else max(table[i + 1][j], table[i][j + 1])
+        let mut i = 0
+        let mut j = 0
+        while i < x.len() or j < y.len() do
+            if i < x.len() and j < y.len() and x[i] == y[j] then
+                out.push(f"  {x[i]}")
+                i += 1
+                j += 1
+            else if j == y.len() or (i < x.len() and table[i + 1][j] >= table[i][j + 1]) then
+                out.push(f"- {x[i]}")
+                i += 1
+            else
+                out.push(f"+ {y[j]}")
+                j += 1
+    out.extend(a[a.len() - end..min(a.len(), a.len() - end + context)].map(line => f"  {line}"))
+    return out.join("\n")
+
+# ---------------------------------------------------------------- running tests
+
+enum TestKind
+    Unit
+    Benchmark
+    Property
+    ## A whole program: a file without tests, whose `main` must succeed.
+    Program
+
+struct TestCase
+    name: str
+    path: str
+    line: int
+    kind: TestKind
+    function: any
+    ## The reason why the test is left out, or `none`.
+    skip: str?
+    only: bool
+    ## The time limit in milliseconds; 0 = none.
+    timeout: int
+
+enum Outcome
+    Passed
+    ## With a text, such as the time that one call of a benchmark takes.
+    Measured(str)
+    Failed(message: str, trace: str)
+    Skipped(reason: str)
+
+struct Report
+    test: TestCase
+    outcome: Outcome
+    seconds: float
+
+impl Report
+    fn failed(self) -> bool = match self.outcome do
+        case Failed(_, _) then true
+        case _ then false
+
+## The tests in a module. Without any tests, the module itself is one if it has
+## a `main` function.
+fn collect(module: any, path: str) -> Vec(TestCase)
+    let mut found: Vec(TestCase) = []
+    let mut main: any? = none
+    for (name, function, attributes, line) in runtime.functions(module) do
+        let mut case_ = TestCase{ name: name, path: path, line: line, kind: TestKind.Unit, function: function, skip: none, only: false, timeout: 0 }
+        let mut is_test = false
+        for (attribute, args) in attributes do
+            match attribute do
+                case "test" then is_test = true
+                case "bench" then
+                    is_test = true
+                    case_.kind = TestKind.Benchmark
+                case "property_test" then
+                    is_test = true
+                    case_.kind = TestKind.Property
+                case "skip" then case_.skip = Some(args.first().unwrap_or("").to_string())
+                case "only" then case_.only = true
+                case "timeout" then case_.timeout = args.first().unwrap_or(0) as int
+                case _ then ()
+        if is_test then found.push(case_)
+        if name == "main" then main = Some((function, line))
+    if found.is_empty() and main is not none then
+        let (function, line) = main.unwrap()
+        return [TestCase{ name: "main", path: path, line: line, kind: TestKind.Program, function: function, skip: none, only: false, timeout: 0 }]
+    if found.any(t => t.only) then
+        for t in found do
+            if not t.only and t.skip is none then t.skip = Some("another test is marked with @only")
+    return found
+
+## Runs a single test.
+fn run(test: TestCase) -> Report
+    let start = Instant.now()
+    let outcome = if let Some(reason) = test.skip then Outcome.Skipped(reason) else _attempt(test)
+    return Report{ test: test, outcome: outcome, seconds: start.elapsed().as_seconds() }
+
+fn _attempt(test: TestCase) -> Outcome
+    let work = () => match test.kind do
+        case TestKind.Benchmark then bench(test.function)
+        case TestKind.Property then proptest.check(test.function)
+        case _ then (test.function)()
+    let result = if test.timeout > 0 then
+        match with_timeout(test.timeout, () => runtime.guard(work)) do
+            case Some(result) then result
+            case None then return Outcome.Failed(f"the test takes longer than {test.timeout} ms", "")
+    else
+        runtime.guard(work)
+    return match result do
+        case Err(message) then Outcome.Failed(message, runtime.last_trace())
+        case Ok(Err(error)) then Outcome.Failed(error.to_string(), "")
+        case Ok(time) if test.kind == TestKind.Benchmark then Outcome.Measured(time)
+        case Ok(status) if test.kind == TestKind.Program and _status(status) != 0 then
+            Outcome.Failed(f"main returned the exit status {_status(status)}", "")
+        case Ok(_) then Outcome.Passed
+
+fn _status(result: any) -> int = match result do
+    case Ok(value) then _status(value)
+    case n if type_of(n) == int then n
+    case _ then 0
+
+## Calls a function again and again for about a second, and describes how long a
+## call takes.
+fn bench(f: fn() -> any) -> str
+    let warm_up = Instant.now()
+    let mut calls = 0
+    while calls == 0 or (calls < 1000000 and warm_up.elapsed() < Duration.from_millis(100)) do
+        f()
+        calls += 1
+    let expected = max(warm_up.elapsed().as_nanos() / calls, 1)
+    let per_sample = max(10000000 / expected, 1)
+    let mut samples: Vec(float) = []
+    let start = Instant.now()
+    while samples.len() < 5 or (samples.len() < 100 and start.elapsed() < Duration.from_secs(1)) do
+        let sample = Instant.now()
+        for _ in 0..per_sample do f()
+        samples.push(sample.elapsed().as_nanos() as float / per_sample as float)
+    samples = samples.sort()
+    let middle = samples[samples.len() / 2]
+    let spread = (samples[samples.len() * 9 / 10] - samples[samples.len() / 10]) / 2.0
+    return f"{_nanos(middle)} per call (± {_nanos(spread)}, {samples.len() * per_sample} calls)"
+
+fn _nanos(n: float) -> str
+    if n < 1000.0 then return f"{n:.1f} ns"
+    if n < 1000000.0 then return f"{n / 1000.0:.2f} µs"
+    if n < 1000000000.0 then return f"{n / 1000000.0:.2f} ms"
+    return f"{n / 1000000000.0:.2f} s"

@@ -1,0 +1,539 @@
+## Regular expressions.
+##
+##     let re = try Regex.new("(\\w+)@(\\w+)")
+##     for m in re.find_all("ada@home bob@work") do
+##         println(m.group(1), "at", m.group(2))
+##
+## Patterns consist of
+##
+## - `.` any character but a line break, `[a-z_]` one of these characters,
+##   `[^0-9]` none of them
+## - `\d \w \s` digits, word characters, spaces; `\D \W \S` the opposite
+## - `a*  a+  a?  a{2}  a{2,}  a{2,5}` repetition; with another `?` behind it
+##   as few as possible
+## - `(a)` a group, `(?:a)` without a number, `(?<name>a)` with a name
+## - `a|b` alternatives
+## - `^ $` start and end of the text, `\b \B` at the edge of a word or not
+## - `(?i)` ignores upper and lower case, `(?m)` lets `^ $` match at each line,
+##   `(?s)` lets `.` match line breaks
+##
+## The time that a search takes grows only in proportion to the text. In
+## exchange, there are no back references, and no looking ahead or behind.
+
+extern fn _execute(program: Vec(int), text: str, from: int, slots: int, anchored: bool) -> Vec(int)?
+
+# The instructions of a program; src/regex.c runs them.
+const _MATCH = 0
+const _CHAR = 1
+const _ANY = 2
+const _ALL = 3
+const _CLASS = 4
+const _SPLIT = 5
+const _JUMP = 6
+const _SAVE = 7
+const _START = 8
+const _END = 9
+const _LINE_START = 10
+const _LINE_END = 11
+const _WORD_EDGE = 12
+const _NO_WORD_EDGE = 13
+
+const _LAST = 0x10ffff
+
+enum _Node
+    Nothing
+    Char(int)
+    Simple(op: int)
+    Class(ranges: Vec((int, int)), negated: bool)
+    Sequence(Vec(_Node))
+    Either(Vec(_Node))
+    Repeat(node: _Node, low: int, high: int, lazy: bool)
+    Group(node: _Node, index: int)
+
+# ---------------------------------------------------------------- patterns
+
+struct _Parser
+    pattern: Vec(str)
+    pos: int = 0
+    groups: int = 0
+    names: Map(str, int)
+    ignore_case: bool = false
+    lines: bool = false
+    dot_all: bool = false
+
+impl _Parser
+    fn fail(self, message: str) -> any!str
+        return Err(f"invalid pattern `{self.pattern.join("")}`: {message} at position {min(self.pos, self.pattern.len()) + 1}")
+
+    fn peek(self) -> str = self.pattern.get(self.pos).unwrap_or("")
+
+    fn accept(mut self, text: str) -> bool
+        let n = text.len()
+        if self.pattern.skip(self.pos).take(n).join("") != text then return false
+        self.pos += n
+        return true
+
+    fn alternatives(mut self) -> _Node!str
+        let mut options = [try self.sequence()]
+        while self.accept("|") do
+            options.push(try self.sequence())
+        return Ok(if options.len() == 1 then options[0] else _Node.Either(options))
+
+    fn sequence(mut self) -> _Node!str
+        let mut nodes: Vec(_Node) = []
+        while self.peek() != "" and self.peek() != "|" and self.peek() != ")" do
+            let node = try self.atom()
+            nodes.push(try self.repetition(node))
+        return Ok(if nodes.len() == 1 then nodes[0] else _Node.Sequence(nodes))
+
+    fn repetition(mut self, node: _Node) -> _Node!str
+        let start = self.pos
+        let mut low = 0
+        let mut high = -1
+        if self.accept("*") then
+            ()
+        else if self.accept("+") then
+            low = 1
+        else if self.accept("?") then
+            high = 1
+        else if self.accept("{") then
+            let text = self.until("}")
+            if text is none then
+                self.pos = start
+                return Ok(node)
+            let (first, second) = text.unwrap().split_once(",").unwrap_or((text.unwrap(), text.unwrap()))
+            if not first.is_digit() or not (second.is_digit() or second.is_empty()) then # an ordinary brace
+                self.pos = start
+                return Ok(node)
+            low = first.parse(int).unwrap_or(100000)
+            high = if second.is_empty() then -1 else second.parse(int).unwrap_or(100000)
+            if low > 1000 or high > 1000 then return self.fail("more than 1000 repetitions")
+            if high >= 0 and low > high then return self.fail(f"{low} is more than {high}")
+        else
+            return Ok(node)
+        let result = _Node.Repeat(node, low, high, self.accept("?"))
+        if ["*", "+", "?"].contains(self.peek()) then return self.fail("two repetitions in a row")
+        return Ok(result)
+
+    ## The text up to a character, which is skipped, too.
+    fn until(mut self, end: str) -> str?
+        let rest = self.pattern.skip(self.pos)
+        let n = try rest.index_of(end)
+        self.pos += n + 1
+        return Some(rest.take(n).join(""))
+
+    fn atom(mut self) -> _Node!str
+        let c = self.peek()
+        self.pos += 1
+        return match c do
+            case "." then Ok(_Node.Simple(if self.dot_all then _ALL else _ANY))
+            case "^" then Ok(_Node.Simple(if self.lines then _LINE_START else _START))
+            case "$" then Ok(_Node.Simple(if self.lines then _LINE_END else _END))
+            case "[" then self.class()
+            case "(" then self.group()
+            case "\\" then self.escape()
+            case "*" | "+" | "?" then
+                self.pos -= 1
+                self.fail(f"nothing to repeat before `{c}`")
+            case _ then Ok(self.char(c.code()))
+
+    ## A single character, in both cases if there is a choice.
+    fn char(self, code: int) -> _Node
+        if not self.ignore_case then return _Node.Char(code)
+        let ranges = _both_cases([(code, code)])
+        return if ranges.len() == 1 then _Node.Char(code) else _Node.Class(ranges, false)
+
+    fn group(mut self) -> _Node!str
+        let flags = (self.ignore_case, self.lines, self.dot_all)
+        let mut index = -1
+        if self.accept("?P<") or self.accept("?<") then
+            let start = self.pos
+            let name = self.until(">").unwrap_or("")
+            if name.is_empty() or not name.replace("_", "").is_alnum() or name[0..1].is_digit() then
+                self.pos = start
+                return self.fail("this is not a name for a group")
+            if self.names.contains_key(name) then return self.fail(f"two groups with the name `{name}`")
+            self.groups += 1
+            index = self.groups
+            self.names.insert(name, index)
+        else if self.accept("?") then
+            let mut on = true
+            while not self.accept(":") do
+                match self.peek() do
+                    case "i" then self.ignore_case = on
+                    case "m" then self.lines = on
+                    case "s" then self.dot_all = on
+                    case "-" then on = false
+                    case ")" then
+                        self.pos += 1
+                        return Ok(_Node.Nothing) # holds up to the end of the group
+                    case _ then return self.fail("this kind of group is not supported")
+                self.pos += 1
+        else
+            self.groups += 1
+            index = self.groups
+        let inner = try self.alternatives()
+        if not self.accept(")") then return self.fail("`)` is missing")
+        (self.ignore_case, self.lines, self.dot_all) = flags
+        return Ok(if index < 0 then inner else _Node.Group(inner, index))
+
+    ## What follows a backslash outside of `[...]`.
+    fn escape(mut self) -> _Node!str
+        let edges = { "b": _WORD_EDGE, "B": _NO_WORD_EDGE, "A": _START, "z": _END, "Z": _END }
+        if let Some(op) = edges.get(self.peek()) then
+            self.pos += 1
+            return Ok(_Node.Simple(op))
+        if let Some(ranges) = _named_class(self.peek()) then
+            self.pos += 1
+            return Ok(_Node.Class(ranges, false))
+        return Ok(self.char(try self.escaped_char()))
+
+    fn escaped_char(mut self) -> int!str
+        let c = self.peek()
+        self.pos += 1
+        let code = match c do
+            case "n" then 10
+            case "t" then 9
+            case "r" then 13
+            case "f" then 12
+            case "v" then 11
+            case "a" then 7
+            case "e" then 27
+            case "0" then 0
+            case "x" | "u" then
+                let digits = if self.accept("{") then self.until("}").unwrap_or("") else self.digits(if c == "x" then 2 else 4)
+                let n = digits.parse_radix(16).unwrap_or(-1)
+                if n < 0 or n > _LAST then return self.fail(f"`\\{c}` needs the number of a character")
+                n
+            case "" then return self.fail("a backslash at the end")
+            case _ then
+                if c.is_alnum() then return self.fail(f"`\\{c}` has no meaning")
+                c.code()
+        return Ok(code)
+
+    fn digits(mut self, n: int) -> str
+        let text = self.pattern.skip(self.pos).take(n).join("")
+        self.pos += n
+        return if text.len() == n then text else ""
+
+    fn class(mut self) -> _Node!str
+        let start = self.pos
+        let negated = self.accept("^")
+        let mut ranges: Vec((int, int)) = []
+        let mut first = true
+        while first or self.peek() != "]" do
+            first = false
+            let c = self.peek()
+            if c == "" then
+                self.pos = start - 1
+                return self.fail("`]` is missing")
+            self.pos += 1
+            if c == "[" and self.peek() == ":" then
+                let name = self.until("]").unwrap_or("").trim(":")
+                match _posix_class(name) do
+                    case Some(found) then ranges.extend(found)
+                    case None then return self.fail(f"there is no class `[:{name}:]`")
+                continue
+            let mut low = c.code()
+            if c == "\\" then
+                if let Some(found) = _named_class(self.peek()) then
+                    self.pos += 1
+                    ranges.extend(found)
+                    continue
+                low = if self.accept("b") then 8 else try self.escaped_char()
+            let mut high = low
+            if self.peek() == "-" and self.pattern.get(self.pos + 1).unwrap_or("]") != "]" then
+                self.pos += 1
+                let end = self.peek()
+                self.pos += 1
+                high = if end == "\\" then try self.escaped_char() else end.code()
+                if high < low then return self.fail("the range ends before it starts")
+            ranges.push((low, high))
+        self.pos += 1
+        return Ok(_Node.Class(_merge(if self.ignore_case then _both_cases(ranges) else ranges), negated))
+
+const _DIGITS = [(48, 57)]
+const _WORD = [(48, 57), (65, 90), (95, 95), (97, 122)]
+const _SPACES = [(9, 13), (32, 32), (0x85, 0x85), (0xa0, 0xa0), (0x2000, 0x200a), (0x2028, 0x2029), (0x3000, 0x3000)]
+
+fn _named_class(name: str) -> Vec((int, int))? = match name do
+    case "d" then Some(_DIGITS)
+    case "w" then Some(_WORD)
+    case "s" then Some(_SPACES)
+    case "D" then Some(_invert(_DIGITS))
+    case "W" then Some(_invert(_WORD))
+    case "S" then Some(_invert(_SPACES))
+    case _ then none
+
+fn _posix_class(name: str) -> Vec((int, int))? = match name do
+    case "alpha" then Some([(65, 90), (97, 122)])
+    case "digit" then Some(_DIGITS)
+    case "alnum" then Some([(48, 57), (65, 90), (97, 122)])
+    case "upper" then Some([(65, 90)])
+    case "lower" then Some([(97, 122)])
+    case "space" then Some(_SPACES)
+    case "punct" then Some([(33, 47), (58, 64), (91, 96), (123, 126)])
+    case "xdigit" then Some([(48, 57), (65, 70), (97, 102)])
+    case "word" then Some(_WORD)
+    case _ then none
+
+## Sorts ranges, and joins those that touch each other.
+fn _merge(ranges: Vec((int, int))) -> Vec((int, int))
+    let mut out: Vec((int, int)) = []
+    for (low, high) in ranges.sort() do
+        if not out.is_empty() and out[out.len() - 1].1 >= low - 1 then
+            let (a, b) = out[out.len() - 1]
+            out[out.len() - 1] = (a, max(b, high))
+        else
+            out.push((low, high))
+    return out
+
+fn _invert(ranges: Vec((int, int))) -> Vec((int, int))
+    let mut out: Vec((int, int)) = []
+    let mut next = 0
+    for (low, high) in _merge(ranges) do
+        if low > next then out.push((next, low - 1))
+        next = high + 1
+    if next <= _LAST then out.push((next, _LAST))
+    return out
+
+fn _both_cases(ranges: Vec((int, int))) -> Vec((int, int))
+    let mut out = ranges.to_vec()
+    for (low, high) in ranges do
+        if high - low > 5000 then continue # contains whole alphabets anyway
+        for code in low..=high do
+            let c = str.from_code(code)
+            for other in [c.to_upper(), c.to_lower()] do
+                if other != c then out.push((other.code(), other.code()))
+    return _merge(out)
+
+# ---------------------------------------------------------------- programs
+
+fn _emit(out: mut ref Vec(int), node: _Node) -> void!str
+    if out.len() > 200000 then return Err("the pattern is too large")
+    match node do
+        case Nothing then ()
+        case Char(code) then out.extend([_CHAR, code])
+        case Simple(op) then out.push(op)
+        case Class(ranges, negated) then
+            out.extend([_CLASS, ranges.len(), if negated then 1 else 0])
+            for (low, high) in ranges do
+                out.push(low)
+                out.push(high)
+        case Sequence(nodes) then
+            for x in nodes do
+                try _emit(mut ref out, x)
+        case Either(nodes) then
+            let mut ends: Vec(int) = []
+            for i in 0..nodes.len() do
+                if i == nodes.len() - 1 then
+                    try _emit(mut ref out, nodes[i])
+                    break
+                let split = out.len()
+                out.extend([_SPLIT, split + 3, 0])
+                try _emit(mut ref out, nodes[i])
+                ends.push(out.len() + 1)
+                out.extend([_JUMP, 0])
+                out[split + 2] = out.len()
+            for at in ends do
+                out[at] = out.len()
+        case Group(inner, index) then
+            out.extend([_SAVE, 2 * index])
+            try _emit(mut ref out, inner)
+            out.extend([_SAVE, 2 * index + 1])
+        case Repeat(inner, low, high, lazy) then
+            for _ in 0..low do
+                try _emit(mut ref out, inner)
+            if high < 0 then
+                let split = out.len()
+                out.extend([_SPLIT, 0, 0])
+                try _emit(mut ref out, inner)
+                out.extend([_JUMP, split])
+                _choose(mut ref out, split, out.len(), lazy)
+            else
+                let mut splits: Vec(int) = []
+                for _ in low..high do
+                    splits.push(out.len())
+                    out.extend([_SPLIT, 0, 0])
+                    try _emit(mut ref out, inner)
+                for split in splits do
+                    _choose(mut ref out, split, out.len(), lazy)
+    return Ok(())
+
+## Completes a split that either goes on behind itself or to the end.
+fn _choose(out: mut ref Vec(int), split: int, end: int, lazy: bool)
+    out[split + 1] = if lazy then end else split + 3
+    out[split + 2] = if lazy then split + 3 else end
+
+# ---------------------------------------------------------------- the interface
+
+## A compiled pattern.
+struct Regex
+    pattern: str
+    program: Vec(int)
+    groups: int
+    names: Map(str, int)
+
+## The place where a pattern matched.
+struct Match
+    ## The text that matched.
+    text: str
+    start: int
+    end: int
+    ## The texts of the groups; `none` for groups that were not used. Number 0
+    ## is the whole match.
+    groups: Vec(str?)
+    names: Map(str, int)
+
+impl Match
+    ## The text of a group by its number or name, or "" if it was not used.
+    fn group(self, which: any) -> str = self.get(which).unwrap_or("")
+
+    ## Like `group`, but `none` if the group was not used.
+    fn get(self, which: any) -> str?
+        let index = if type_of(which) == str then self.names.get(which).unwrap_or(-1) else which
+        if index < 0 or index >= self.groups.len() then panic(f"the pattern has no group {which}")
+        return self.groups[index]
+
+    fn index(self, which: any) -> str = self.group(which)
+
+    ## The groups that have a name.
+    fn named(self) -> Map(str, str)
+        let mut out: Map(str, str) = {}
+        for (name, index) in self.names do
+            if let Some(text) = self.groups[index] then out.insert(name, text)
+        return out
+
+impl Match as Printable
+    fn print(self) -> str = self.text
+
+impl Regex
+    ## Compiles a pattern. In strings, write `\\` for a backslash, or use raw
+    ## strings: `r"\d+"`.
+    fn new(pattern: str) -> Regex!str
+        let mut p = _Parser{ pattern: pattern.chars(), names: {} }
+        let node = try p.alternatives()
+        if p.peek() != "" then return p.fail("`)` without `(`")
+        let mut program: Vec(int) = [_SAVE, 0]
+        try _emit(mut ref program, node)
+        program.extend([_SAVE, 1, _MATCH])
+        return Ok(Regex{ pattern: pattern, program: program, groups: p.groups, names: p.names })
+
+    ## Does the pattern match anywhere in the text?
+    fn is_match(self, text: str) -> bool = _execute(self.program, text, 0, 0, false) is not none
+
+    ## Does the pattern match the whole text?
+    fn matches_all(self, text: str) -> bool
+        let mut program = self.program.take(self.program.len() - 1)
+        program.extend([_END, _MATCH])
+        return _execute(program, text, 0, 0, true) is not none
+
+    ## The first match at or after a position.
+    fn find(self, text: str, from: int = 0) -> Match?
+        let slots = try _execute(self.program, text, from, 2 * self.groups + 2, false)
+        let mut groups: Vec(str?) = []
+        for i in 0..=self.groups do
+            groups.push(if slots[2 * i] < 0 or slots[2 * i + 1] < 0 then none else Some(text[slots[2 * i]..slots[2 * i + 1]]))
+        return Some(Match{ text: text[slots[0]..slots[1]], start: slots[0], end: slots[1], groups: groups, names: self.names })
+
+    ## All matches that do not overlap.
+    fn find_all(self, text: str) -> Vec(Match)
+        let mut found: Vec(Match) = []
+        let mut at = 0
+        while let Some(m) = self.find(text, at) do
+            found.push(m)
+            at = m.end
+            if m.end == m.start then # step over a character after an empty match
+                if at >= text.len() then break
+                at += text.char_at(at).unwrap().len()
+        return found
+
+    ## Replaces the first match. In the replacement, `$1` or `${name}` stands for
+    ## a group, and `$$` for a dollar sign. It can also be a function that gets
+    ## the match.
+    fn replace(self, text: str, replacement: any) -> str
+        return match self.find(text) do
+            case Some(m) then text[0..m.start] + _expand(m, replacement) + text[m.end..]
+            case None then text
+
+    ## Replaces all matches; see `replace`.
+    fn replace_all(self, text: str, replacement: any) -> str
+        let mut out = ""
+        let mut at = 0
+        for m in self.find_all(text) do
+            out += text[at..m.start] + _expand(m, replacement)
+            at = m.end
+        return out + text[at..]
+
+    ## The parts of a text between the matches.
+    fn split(self, text: str) -> Vec(str)
+        let mut parts: Vec(str) = []
+        let mut at = 0
+        for m in self.find_all(text) do
+            if m.end == m.start and (m.start == 0 or m.start == text.len()) then continue
+            parts.push(text[at..m.start])
+            at = m.end
+        parts.push(text[at..])
+        return parts
+
+impl Regex as Printable
+    fn print(self) -> str = self.pattern
+
+fn _expand(m: Match, replacement: any) -> str
+    if type_of(replacement) != str then return replacement(m).to_string()
+    if not replacement.contains("$") then return replacement
+    let mut out = ""
+    let mut at = 0
+    loop do
+        let next = replacement.scan("$", at)
+        out += replacement[at..next]
+        if next == replacement.len() then return out
+        at = next + 1
+        if replacement[at..].starts_with("$") then
+            out += "$"
+            at += 1
+        else if replacement[at..].starts_with("{") then
+            let end = replacement.scan("}", at)
+            let name = replacement[at + 1..end]
+            out += m.group(if name.is_digit() then name.parse(int).unwrap() else name)
+            at = min(end + 1, replacement.len())
+        else
+            let end = replacement.scan("0123456789", at, true)
+            if end == at then
+                out += "$"
+            else
+                out += m.group(replacement[at..end].parse(int).unwrap())
+                at = end
+
+## The text with a backslash before every character that has a meaning in
+## patterns.
+fn escape(text: str) -> str
+    return text.chars().map(c => if "\\^$.|?*+()[]{}-".contains(c) then "\\" + c else c).join("")
+
+let mut _cache: Map(str, Regex) = {}
+
+## Compiles a pattern, or returns it if it was used before; panics if it is not
+## valid.
+fn compile(pattern: str) -> Regex
+    if let Some(found) = _cache.get(pattern) then return found
+    let re = match Regex.new(pattern) do
+        case Ok(re) then re
+        case Err(message) then panic(message)
+    if _cache.len() >= 200 then _cache.clear()
+    _cache.insert(pattern, re)
+    return re
+
+## Does a pattern match anywhere in a text?
+fn is_match(pattern: str, text: str) -> bool = compile(pattern).is_match(text)
+
+## The first match of a pattern.
+fn find(pattern: str, text: str) -> Match? = compile(pattern).find(text)
+
+## All matches of a pattern.
+fn find_all(pattern: str, text: str) -> Vec(Match) = compile(pattern).find_all(text)
+
+## Replaces all matches of a pattern; see `Regex.replace`.
+fn replace(pattern: str, text: str, replacement: any) -> str = compile(pattern).replace_all(text, replacement)
+
+## The parts of a text between the matches of a pattern.
+fn split(pattern: str, text: str) -> Vec(str) = compile(pattern).split(text)

@@ -1,0 +1,138 @@
+## Web addresses and their parts.
+
+const _UNRESERVED = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+
+## Replaces characters with a special meaning in addresses by `%` codes.
+fn encode(text: str, safe: str = "") -> str
+    let allowed = _UNRESERVED + safe
+    let mut out = ""
+    let mut at = 0
+    while at < text.len() do
+        let end = text.scan(allowed, at, true)
+        out += str.from_utf8_lossy(text.bytes()[at..end])
+        if end < text.len() then out += f"%{text.byte_at(end):02X}"
+        at = end + 1
+    return out
+
+## The opposite of `encode`.
+fn decode(text: str) -> str
+    if not text.contains("%") then return text
+    let mut out = Vec.zeros(0)
+    let mut at = 0
+    let bytes = text.bytes()
+    while at < bytes.len() do
+        let end = text.scan("%", at)
+        out.extend(bytes[at..end])
+        at = end
+        if at == bytes.len() then break
+        let code = if at + 2 < bytes.len() + 0 and str.from_utf8_lossy(bytes[at + 1..at + 3]).is_hex() then str.from_utf8_lossy(bytes[at + 1..at + 3]).parse_radix(16).unwrap_or(-1) else -1
+        if code < 0 then
+            out.push(37_u8)
+            at += 1
+        else
+            out.push(code as uint8)
+            at += 3
+    return str.from_utf8_lossy(out)
+
+## Reads `a=1&b=x+y` as pairs of names and values.
+fn parse_query(text: str) -> Vec((str, str))
+    let mut pairs: Vec((str, str)) = []
+    for part in text.split("&") do
+        if part.is_empty() then continue
+        let (name, value) = part.split_once("=").unwrap_or((part, ""))
+        pairs.push((decode(name.replace("+", " ")), decode(value.replace("+", " "))))
+    return pairs
+
+## Writes names and values as `a=1&b=x+y`. Takes a map or a list of pairs.
+fn build_query(values: any) -> str
+    let mut parts: Vec(str) = []
+    for (name, value) in values do
+        parts.push(encode(name.to_string()).replace("%20", "+") + "=" + encode(value.to_string()).replace("%20", "+"))
+    return parts.join("&")
+
+## A web address: `scheme://host:port/path?query#fragment`.
+struct Url
+    scheme: str
+    host: str
+    port: int
+    path: str = "/"
+    query: str = ""
+    fragment: str = ""
+    user: str = ""
+    password: str = ""
+
+impl Url
+    fn parse(text: str) -> Url!str
+        let (scheme, rest) = try text.trim().split_once("://").ok_or(f"`{text}` is not a web address")
+        let lower = scheme.to_lower()
+        let end = rest.scan("/?#")
+        let mut authority = rest[0..end]
+        let mut tail = rest[end..]
+        let (before, fragment) = tail.split_once("#").unwrap_or((tail, ""))
+        let (path, query) = before.split_once("?").unwrap_or((before, ""))
+        let mut user = ""
+        let mut password = ""
+        if let Some(at) = authority.rfind("@") then
+            let (name, secret) = authority[0..at].split_once(":").unwrap_or((authority[0..at], ""))
+            user = decode(name)
+            password = decode(secret)
+            authority = authority[at + 1..]
+        let mut host = authority
+        let mut port = default_port(lower)
+        let colon = authority.rfind(":").unwrap_or(-1)
+        if colon > authority.rfind("]").unwrap_or(-1) then
+            host = authority[0..colon]
+            if colon + 1 < authority.len() then
+                port = authority[colon + 1..].parse(int).unwrap_or(-1)
+                if port < 0 or port > 65535 then return Err(f"`{text}` has no valid port")
+        if host.is_empty() then return Err(f"`{text}` has no host")
+        return Ok(Url{ scheme: lower, host: host.trim("[]").to_lower(), port: port, path: if path.is_empty() then "/" else path, query: query, fragment: fragment, user: user, password: password })
+
+    ## Host and port, without the port if it is the usual one.
+    fn authority(self) -> str
+        let host = if self.host.contains(":") then f"[{self.host}]" else self.host
+        return if self.port == default_port(self.scheme) then host else f"{host}:{self.port}"
+
+    ## Path and query, as they are sent to the server.
+    fn target(self) -> str = if self.query.is_empty() then self.path else f"{self.path}?{self.query}"
+
+    ## The names and values of the query.
+    fn params(self) -> Vec((str, str)) = parse_query(self.query)
+
+    ## Resolves an address relative to this one, as in a link or redirect.
+    fn join(self, link: str) -> Url!str
+        if link.find("://").is_some_and(i => not link[0..i].contains("/")) then return Url.parse(link)
+        if link.starts_with("//") then return Url.parse(f"{self.scheme}:{link}")
+        let mut out = self.clone()
+        let (before, fragment) = link.split_once("#").unwrap_or((link, ""))
+        let (path, query) = before.split_once("?").unwrap_or((before, ""))
+        out.fragment = fragment
+        if not path.is_empty() or before.contains("?") then out.query = query
+        if path.is_empty() then return Ok(out)
+        let full = if path.starts_with("/") then path else self.path[0..self.path.rfind("/").unwrap_or(0) + 1] + path
+        let mut parts: Vec(str) = []
+        let pieces = full.split("/")
+        for i in 1..pieces.len() do
+            let last = i == pieces.len() - 1
+            match pieces[i] do
+                case "." then
+                    if last then parts.push("")
+                case ".." then
+                    parts.pop()
+                    if last then parts.push("")
+                case part then parts.push(part)
+        out.path = "/" + parts.join("/")
+        return Ok(out)
+
+## The port that a kind of address uses when there is none in it.
+fn default_port(scheme: str) -> int = match scheme do
+    case "http" | "ws" then 80
+    case "https" | "wss" then 443
+    case "ftp" then 21
+    case _ then 0
+
+impl Url as Printable
+    fn print(self) -> str
+        let login = if self.user.is_empty() then "" else if self.password.is_empty() then encode(self.user) + "@" else f"{encode(self.user)}:{encode(self.password)}@"
+        let end = if self.fragment.is_empty() then "" else "#" + self.fragment
+        return f"{self.scheme}://{login}{self.authority()}{self.target()}{end}"

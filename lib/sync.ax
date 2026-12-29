@@ -1,0 +1,249 @@
+## Values shared between tasks.
+##
+## Tasks take turns: a switch from one task to another happens when a task
+## waits, and at any call or loop when its time slice is over. A `Mutex` or
+## `RwLock` keeps other tasks away from a value in the meantime.
+##
+##     let counts = Mutex.new({ "a": 0 })
+##     fn bump(counts: Mutex(Map(str, int)))
+##         let mut map = counts.lock()
+##         map["a"] += 1
+##
+## A lock is released at the end of the block that calls `lock`, `read`, or
+## `write` - no matter how the block ends.
+use task.{ current_id }
+
+extern fn _hold(release: fn() -> any) -> bool
+
+## A shared value. Cloning an `Arc` does not copy the value. The fields and
+## methods of the value can be used directly; `*arc` is the value itself.
+@transparent
+struct Arc(T)
+    value: T
+
+impl[T] Arc(T)
+    fn new(value: T) -> Arc(T) = Arc{ value: value }
+
+    ## Another reference to the same value.
+    fn clone(self) -> Arc(T) = self
+
+    ## Tells whether both refer to the same value in memory.
+    fn ptr_eq(self, other: Arc(T)) -> bool = same(self.value, other.value)
+
+impl[T] Arc(T) as Printable
+    fn print(self) -> str = self.value.to_string()
+
+## In AXON there is no difference between sharing inside a task and between
+## tasks.
+type Rc = Arc
+
+## A value that only one task can use at a time.
+struct Mutex(T)
+    value: T
+    turn: Channel(bool)
+    owner: int = 0
+    depth: int = 0
+
+impl[T] Mutex(T)
+    fn new(value: T) -> Mutex(T) = Mutex{ value: value, turn: Channel.new(buffer: 1) }
+
+    fn _acquire(mut self)
+        let me = current_id()
+        if self.owner != me then
+            self.turn.send(true)
+            self.owner = me
+        self.depth += 1
+
+    ## Waits until no other task uses the value, and returns it. A number or
+    ## string is returned as a reference: `*n += 1`. The lock is released at the
+    ## end of the block.
+    fn lock(mut self) -> mut ref T
+        self._acquire()
+        _hold(() => self.unlock())
+        return mut ref self.value
+
+    ## Like `lock`, but returns `none` instead of waiting.
+    fn try_lock(mut self) -> T?
+        if self.owner != current_id() and not self.turn.try_send(true) then return none
+        self.owner = current_id()
+        self.depth += 1
+        return Some(self.value)
+
+    ## Releases the lock before the end of the block, or after `try_lock`.
+    fn unlock(mut self)
+        if self.owner != current_id() then return
+        self.depth -= 1
+        if self.depth == 0 then
+            self.owner = 0
+            self.turn.try_recv()
+
+    ## Calls a function with the value while no other task can use it, and stores
+    ## what it returns.
+    fn update(mut self, f: fn(T) -> T) -> T
+        self._acquire()
+        defer self.unlock()
+        self.value = f(self.value)
+        return self.value
+
+    ## A copy of the value.
+    fn get(self) -> T
+        self._acquire()
+        defer self.unlock()
+        return self.value.clone()
+
+    fn set(mut self, value: T)
+        self._acquire()
+        defer self.unlock()
+        self.value = value
+
+    fn is_locked(self) -> bool = self.owner != 0
+
+## A value that many tasks can read at the same time, or a single one can
+## change.
+struct RwLock(T)
+    value: T
+    readers: Map(int, int)
+    writer: int = 0
+    depth: int = 0
+    writers_waiting: int = 0
+    waiting: Vec(Channel(bool))
+
+impl[T] RwLock(T)
+    fn new(value: T) -> RwLock(T) = RwLock{ value: value, readers: {}, waiting: [] }
+
+    fn _wait(mut self)
+        let wake: Channel(bool) = Channel.new(buffer: 1)
+        self.waiting.push(wake)
+        wake.recv()
+
+    fn _wake(mut self)
+        let sleeping = self.waiting
+        self.waiting = []
+        for wake in sleeping do
+            wake.try_send(true)
+
+    ## Waits until no other task changes the value, and returns it for reading.
+    ## The lock is released at the end of the block.
+    fn read(mut self) -> T
+        let me = current_id()
+        if self.writer == me then # whoever may change the value may read it, too
+            self.depth += 1
+            _hold(() => self._end_write())
+            return self.value
+        while self.writer != 0 or (self.writers_waiting > 0 and not self.readers.contains_key(me)) do
+            self._wait()
+        self.readers[me] = self.readers.get_or(me, 0) + 1
+        _hold(() => self._end_read(me))
+        return self.value
+
+    ## Waits until no other task uses the value, and returns it. The lock is
+    ## released at the end of the block.
+    fn write(mut self) -> mut ref T
+        let me = current_id()
+        if self.writer != me then
+            self.writers_waiting += 1
+            defer self.writers_waiting -= 1
+            while self.writer != 0 or not (self.readers.is_empty() or (self.readers.len() == 1 and self.readers.contains_key(me))) do
+                self._wait()
+            self.writer = me
+        self.depth += 1
+        _hold(() => self._end_write())
+        return mut ref self.value
+
+    fn _end_read(mut self, who: int)
+        let left = self.readers.get_or(who, 0) - 1
+        if left > 0 then self.readers[who] = left else self.readers.remove(who)
+        self._wake()
+
+    fn _end_write(mut self)
+        self.depth -= 1
+        if self.depth == 0 then
+            self.writer = 0
+            self._wake()
+
+## Lets a limited number of tasks proceed at the same time.
+struct Semaphore
+    places: Channel(bool)
+
+impl Semaphore
+    fn new(places: int) -> Semaphore = Semaphore{ places: Channel.new(buffer: places) }
+
+    ## Waits for a free place.
+    fn acquire(self)
+        self.places.send(true)
+
+    fn try_acquire(self) -> bool = self.places.try_send(true)
+
+    ## Gives a place back.
+    fn release(self)
+        self.places.try_recv()
+
+    ## Calls a function as soon as there is a free place.
+    fn with_place[T](self, f: fn() -> T) -> T
+        self.acquire()
+        defer self.release()
+        return f()
+
+## Waits for a number of things to happen.
+struct WaitGroup
+    count: int = 0
+    waiting: Vec(Channel(bool)) = []
+
+impl WaitGroup
+    fn new() -> WaitGroup = WaitGroup{}
+
+    ## Announces `n` more things to wait for.
+    fn add(mut self, n: int = 1)
+        self.count += n
+
+    ## One of them has happened.
+    fn done(mut self)
+        self.count -= 1
+        if self.count > 0 then return
+        for wake in self.waiting do
+            wake.try_send(true)
+        self.waiting = []
+
+    ## Waits until all of them have happened.
+    fn wait(mut self)
+        if self.count <= 0 then return
+        let wake: Channel(bool) = Channel.new(buffer: 1)
+        self.waiting.push(wake)
+        wake.recv()
+
+## A value that is computed when it is first needed.
+struct Lazy(T)
+    make: fn() -> T
+    value: Mutex(T?)
+
+impl[T] Lazy(T)
+    fn new(make: fn() -> T) -> Lazy(T) = Lazy{ make: make, value: Mutex.new(none) }
+
+    fn get(mut self) -> T
+        self.value._acquire()
+        defer self.value.unlock()
+        if self.value.value is none then self.value.value = Some((self.make)())
+        return self.value.value.unwrap()
+
+## A number that tasks change in single steps.
+struct AtomicInt
+    value: int
+
+impl AtomicInt
+    fn new(value: int = 0) -> AtomicInt = AtomicInt{ value: value }
+
+    fn load(self) -> int = self.value
+
+    fn store(mut self, value: int)
+        self.value = value
+
+    ## Adds a number and returns the new value.
+    fn add(mut self, n: int = 1) -> int
+        self.value += n
+        return self.value
+
+    ## Replaces the value if it is still `expected`.
+    fn compare_and_swap(mut self, expected: int, value: int) -> bool
+        if self.value != expected then return false
+        self.value = value
+        return true

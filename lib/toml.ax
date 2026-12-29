@@ -1,0 +1,346 @@
+## Reading and writing TOML, a format for configuration files
+## (https://toml.io, version 1.0).
+##
+## `parse` returns a `Map`. Dates and times become a `DateTime`, and times
+## without a date stay strings.
+##
+##     let config = try toml.parse(try read_file("axon.toml"))
+##     println(config["package"]["name"])
+use serde
+use json
+use time.{ DateTime }
+
+## Reads TOML text.
+fn parse(text: str) -> Map(str, any)!str
+    let mut p = _Parser{ text: text.replace("\r\n", "\n"), pos: 0, root: {}, closed: {} }
+    return p.document()
+
+## Returns a function that reads TOML text as a value of a type:
+## `toml.parse_as(Config)(text)`.
+fn parse_as(T: type) -> fn(str) -> any!str
+    fn read_text(text: str) -> any!str
+        let data = try parse(text)
+        return serde.read(T, data).map_err(e => f"invalid toml: {e}")
+    return read_text
+
+## Writes a map or struct as TOML.
+fn stringify(value: any) -> str
+    let data = _simple(value)
+    if type_of(data) != Map then panic(f"a value of type {type_of(value).name()} cannot be the top of a TOML file")
+    let mut out: Vec(str) = []
+    _write_table(mut ref out, "", data)
+    let text = out.join("\n").trim_start("\n")
+    return if text.is_empty() then "" else text + "\n"
+
+# ---------------------------------------------------------------- reading
+
+struct _Parser
+    text: str
+    pos: int
+    root: Map(str, any)
+    ## Tables that a header or an inline table has defined already.
+    closed: Map(str, bool)
+
+impl _Parser
+    fn fail(self, message: str) -> any!str
+        let line = self.text[0..min(self.pos, self.text.len())].count("\n") + 1
+        return Err(f"invalid toml: {message} in line {line}")
+
+    fn peek(self) -> int = self.text.byte_at(self.pos)
+
+    fn space(mut self)
+        self.pos = self.text.scan(" \t", self.pos, true)
+
+    ## Skips spaces, line breaks, and comments.
+    fn blank(mut self)
+        loop do
+            self.pos = self.text.scan(" \t\n", self.pos, true)
+            if self.peek() != 35 then return
+            self.pos = self.text.scan("\n", self.pos)
+
+    ## Expects nothing but a comment before the end of the line.
+    fn line_end(mut self) -> any!str
+        self.space()
+        if self.peek() == 35 then self.pos = self.text.scan("\n", self.pos)
+        if self.peek() != 10 and self.peek() != -1 then return self.fail(f"unexpected `{self.text.char_at(self.pos).unwrap_or("")}` at the end")
+        return Ok(true)
+
+    fn document(mut self) -> Map(str, any)!str
+        let mut table = self.root
+        let mut prefix = ""
+        loop do
+            self.blank()
+            let c = self.peek()
+            if c == -1 then return Ok(self.root)
+            if c == 91 and self.text.byte_at(self.pos + 1) == 91 then
+                self.pos += 2
+                let path = try self.path()
+                if self.text[self.pos..].starts_with("]]") then self.pos += 2 else return self.fail("expected `]]`")
+                table = try self.open(path, true)
+                prefix = path.join("\n") + "\n" + self.pos.to_string()
+            else if c == 91 then
+                self.pos += 1
+                let path = try self.path()
+                if self.peek() != 93 then return self.fail("expected `]`")
+                self.pos += 1
+                table = try self.open(path, false)
+                prefix = path.join("\n")
+            else
+                try self.pair(mut ref table, prefix)
+            try self.line_end()
+
+    ## Finds or creates the table for a header.
+    fn open(mut self, path: Vec(str), many: bool) -> Map(str, any)!str
+        let mut at = self.root
+        for i in 0..path.len() do
+            let key = path[i]
+            let last = i == path.len() - 1
+            let full = path[0..i + 1].join("\n")
+            let old = at.get(key)
+            if last and many then
+                if old is none then at.insert(key, [])
+                let list = at[key]
+                if type_of(list) != Vec or self.closed.contains_key(full) then return self.fail(f"`{path.join(".")}` is defined twice")
+                list.push({})
+                # the tables inside belong to the new element
+                for known in self.closed.keys() do
+                    if known.starts_with(full + "\n") then self.closed.remove(known)
+                return Ok(list.last().unwrap())
+            if old is none then at.insert(key, {})
+            let mut next = at[key]
+            if type_of(next) == Vec and not last and not next.is_empty() then next = next.last().unwrap()
+            if type_of(next) != Map or (self.closed.contains_key(full) and (last or self.closed[full])) then
+                return self.fail(f"`{path[0..i + 1].join(".")}` is defined twice")
+            at = next
+        self.closed.insert(path.join("\n"), false)
+        return Ok(at)
+
+    ## A dotted key.
+    fn path(mut self) -> Vec(str)!str
+        let mut parts: Vec(str) = []
+        loop do
+            self.space()
+            let c = self.peek()
+            if c == 34 or c == 39 then
+                parts.push(try self.string(false))
+            else
+                let end = self.text.scan("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-", self.pos, true)
+                if end == self.pos then return self.fail("expected a key")
+                parts.push(self.text[self.pos..end])
+                self.pos = end
+            self.space()
+            if self.peek() != 46 then return Ok(parts)
+            self.pos += 1
+
+    ## `key = value`
+    fn pair(mut self, table: mut ref Map(str, any), prefix: str) -> any!str
+        let path = try self.path()
+        if self.peek() != 61 then return self.fail(f"expected `=` after the key `{path.join(".")}`")
+        self.pos += 1
+        self.space()
+        let mut at = table
+        let mut full = prefix
+        for key in path[0..path.len() - 1] do
+            full = if full.is_empty() then key else full + "\n" + key
+            if not at.contains_key(key) then
+                at.insert(key, {})
+            else if type_of(at[key]) != Map or self.closed.contains_key(full) then
+                return self.fail(f"`{path.join(".")}` is defined twice")
+            at = at[key]
+        let key = path.last().unwrap()
+        if at.contains_key(key) then return self.fail(f"`{path.join(".")}` is defined twice")
+        let inline = self.peek() == 123
+        at.insert(key, try self.value())
+        if inline then self.closed.insert(if full.is_empty() then key else full + "\n" + key, true)
+        # later headers may not extend tables made by dotted keys
+        let mut made = prefix
+        for part in path[0..path.len() - 1] do
+            made = if made.is_empty() then part else made + "\n" + part
+            if not prefix.is_empty() or path.len() > 1 then self.closed.remove(made)
+        return Ok(true)
+
+    fn value(mut self) -> any!str
+        let c = self.peek()
+        if c == 34 or c == 39 then return self.string(true)
+        if c == 91 then return self.array()
+        if c == 123 then return self.inline_table()
+        let end = self.text.scan(",]}#\n", self.pos)
+        let word = self.text[self.pos..end].trim()
+        if word.is_empty() then return self.fail("expected a value")
+        let found = _scalar(word)
+        if found is none then return self.fail(f"`{word}` is not a value")
+        self.pos += word.len()
+        return Ok(found.unwrap())
+
+    fn array(mut self) -> any!str
+        self.pos += 1
+        let mut items = []
+        loop do
+            self.blank()
+            if self.peek() == 93 then
+                self.pos += 1
+                return Ok(items)
+            items.push(try self.value())
+            self.blank()
+            if self.peek() == 44 then
+                self.pos += 1
+            else if self.peek() != 93 then
+                return self.fail("expected `,` or `]` in an array")
+
+    fn inline_table(mut self) -> any!str
+        self.pos += 1
+        let mut inner = _Parser{ text: self.text, pos: self.pos, root: {}, closed: {} }
+        inner.space()
+        if inner.peek() == 125 then
+            self.pos = inner.pos + 1
+            return Ok(inner.root)
+        loop do
+            try inner.pair(mut ref inner.root, "")
+            inner.space()
+            let c = inner.peek()
+            inner.pos += 1
+            if c == 125 then
+                self.pos = inner.pos
+                return Ok(inner.root)
+            if c != 44 then
+                inner.pos -= 1
+                return inner.fail("expected `,` or `}` in an inline table")
+
+    ## A string in one of the four forms.
+    fn string(mut self, multiline: bool) -> str!str
+        let quote = self.peek()
+        let mark = if quote == 34 then "\"" else "'"
+        if multiline and self.text[self.pos..].starts_with(mark.repeat(3)) then return self.long_string(mark)
+        self.pos += 1
+        let mut out = ""
+        loop do
+            let end = self.text.scan(if quote == 34 then "\"\\\n" else "'\n", self.pos)
+            out += self.text[self.pos..end]
+            self.pos = end
+            let c = self.peek()
+            if c == quote then
+                self.pos += 1
+                return Ok(out)
+            if c != 92 then return self.fail(f"a string without `{mark}` at its end")
+            out += try self.escape()
+
+    fn long_string(mut self, mark: str) -> str!str
+        self.pos += 3
+        if self.peek() == 10 then self.pos += 1
+        let end = mark.repeat(3)
+        let mut out = ""
+        loop do
+            let at = self.text.scan(if mark == "\"" then "\"\\" else "'", self.pos)
+            out += self.text[self.pos..at]
+            self.pos = at
+            if self.peek() == -1 then return self.fail(f"a string without `{end}` at its end")
+            if self.peek() == 92 then
+                let after = self.text.scan(" \t", self.pos + 1, true)
+                if self.text.byte_at(after) == 10 then # a backslash at the end of a line
+                    self.pos = self.text.scan(" \t\n", after, true)
+                else
+                    out += try self.escape()
+            else if self.text[self.pos..].starts_with(end) then
+                self.pos += 3
+                # up to two quotes may stand before the closing ones
+                while self.text[self.pos..].starts_with(mark) and self.text[self.pos - 3..self.pos + 1] == mark.repeat(4) do
+                    out += mark
+                    self.pos += 1
+                return Ok(out)
+            else
+                out += mark
+                self.pos += 1
+
+    fn escape(mut self) -> str!str
+        let c = self.text.char_at(self.pos + 1).unwrap_or("")
+        self.pos += 1 + c.len()
+        let size = match c do
+            case "b" then return Ok("\x08")
+            case "t" then return Ok("\t")
+            case "n" then return Ok("\n")
+            case "f" then return Ok("\x0c")
+            case "r" then return Ok("\r")
+            case "\"" then return Ok("\"")
+            case "\\" then return Ok("\\")
+            case "u" then 4
+            case "U" then 8
+            case _ then return self.fail(f"`\\{c}` is not an escape sequence")
+        let digits = self.text[self.pos..min(self.pos + size, self.text.len())]
+        let code = digits.parse_radix(16).unwrap_or(-1)
+        if digits.len() != size or code < 0 or code > 0x10ffff or (code >= 0xd800 and code < 0xe000) then return self.fail(f"`\\{c}{digits}` is not a character")
+        self.pos += size
+        return Ok(str.from_code(code))
+
+## Numbers, bools, and dates.
+fn _scalar(word: str) -> any?
+    if word == "true" then return Some(true)
+    if word == "false" then return Some(false)
+    let digits = word.strip_prefix("-").or(word.strip_prefix("+")).unwrap_or(word)
+    if digits == "inf" then return Some(if word.starts_with("-") then -1e999 else 1e999)
+    if digits == "nan" then return Some(1e999 - 1e999)
+    let first = digits.byte_at(0)
+    if first < 48 or first > 57 then return none
+    if word.len() > 4 and (word[4..5] == "-" or word[2..3] == ":") and digits == word then
+        if word[2..3] == ":" then return if DateTime.parse("2000-01-01T" + word).is_ok() then Some(word) else none
+        return DateTime.parse(word).ok()
+    if digits.starts_with("_") or digits.ends_with("_") or digits.contains("__") then return none
+    let clean = digits.replace("_", "")
+    for (prefix, base) in [("0x", 16), ("0o", 8), ("0b", 2)] do
+        if clean.starts_with(prefix) then return if digits == word then clean[2..].parse_radix(base).ok() else none
+    if clean.len() > 1 and first == 48 and clean.is_digit() then return none
+    let text = if word.starts_with("-") then "-" + clean else clean
+    if clean.is_digit() then return text.parse(int).ok()
+    let dot = clean.find(".")
+    if dot is not none and (clean.len() == dot.unwrap() + 1 or not clean[dot.unwrap() + 1..dot.unwrap() + 2].is_digit()) then return none
+    return text.parse(float).ok()
+
+# ---------------------------------------------------------------- writing
+
+## Keeps dates, and converts everything else to plain data.
+fn _simple(value: any) -> any
+    let T = type_of(value)
+    if T == DateTime then return value
+    let data = serde.simplify(value)
+    if type_of(data) == Map or type_of(data) == T then return data
+    return _simple(data)
+
+fn _is_table(value: any) -> bool = type_of(value) == Map
+
+fn _is_table_list(value: any) -> bool
+    return type_of(value) == Vec and not value.is_empty() and value.all(x => _is_table(_simple(x)))
+
+fn _write_table(out: mut ref Vec(str), path: str, table: Map(any, any))
+    let mut later: Vec((str, any)) = []
+    for (name, item) in table do
+        let key = _key(name.to_string())
+        let value = _simple(item)
+        if value is none then continue
+        if _is_table(value) or _is_table_list(value) then later.push((key, value)) else out.push(f"{key} = {_inline(value)}")
+    for (key, value) in later do
+        let full = if path.is_empty() then key else f"{path}.{key}"
+        if _is_table(value) then
+            if value.is_empty() or not value.values().all(x => _is_table(_simple(x)) or _is_table_list(_simple(x))) then
+                out.push(f"\n[{full}]")
+            _write_table(mut ref out, full, value)
+        else
+            for element in value do
+                out.push(f"\n[[{full}]]")
+                _write_table(mut ref out, full, _simple(element))
+
+fn _key(name: str) -> str
+    let plain = name.scan("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-", 0, true) == name.len()
+    return if plain and not name.is_empty() then name else _quote(name)
+
+fn _quote(text: str) -> str = json.quote(text)
+
+fn _inline(value: any) -> str
+    let data = _simple(value)
+    let T = type_of(data)
+    if T == str then return _quote(data)
+    if T == float64 or T == float32 then
+        return if data.is_nan() then "nan" else if data.is_infinite() then (if data > 0.0 then "inf" else "-inf") else data.to_string()
+    if T == Vec then return "[" + data.filter(x => x is not none).map(x => _inline(x)).join(", ") + "]"
+    if T == Map then
+        let pairs = data.entries().filter(e => e.1 is not none).map(e => f"{_key(e.0.to_string())} = {_inline(e.1)}")
+        return if pairs.is_empty() then "{}" else "{ " + pairs.join(", ") + " }"
+    return data.to_string()
