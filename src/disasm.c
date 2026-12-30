@@ -42,7 +42,7 @@ static void function(Proto *p, SB *b) {
     for (int i = 0; i < p->ncode; i++) {
         Instr in = p->code[i];
         int line = 0, col = 0;
-        if (p->module) source_pos(p->module->src, p->pos[i], &line, &col);
+        if (p->module) source_pos(p->src ? p->src : p->module->src, p->pos[i], &line, &col);
         if (line != last) sb_printf(b, "%5d ", line);
         else sb_puts(b, "      ");
         last = line;

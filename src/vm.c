@@ -618,7 +618,7 @@ static void trace_frame(SB *b, const Frame *fr) {
     if (!p->name) return; /* a stub */
     int line = 0, col = 0;
     ptrdiff_t at = fr->pc - p->code;
-    if (at > 0 && at <= p->ncode && p->module) source_pos(p->module->src, p->pos[at - 1], &line, &col);
+    if (at > 0 && at <= p->ncode && p->module) source_pos(p->src ? p->src : p->module->src, p->pos[at - 1], &line, &col);
     sb_puts(b, "  at ");
     if (p->owner && p->owner->name && !(p->node && p->node->flags & NF_LAMBDA)) sb_printf(b, "%.*s.", STRARG(p->owner->name));
     sb_printf(b, "%.*s", STRARG(p->name));
@@ -670,7 +670,7 @@ void vm_panic(const char *fmt, ...) {
 }
 
 void vm_report_panic(void) {
-    out_flush();
+    out_release();
     SB b = {0};
     if (vm.stopping) { /* Ctrl-C is no mistake of the program */
         sb_puts(&b, "axon: interrupted\n");
@@ -1851,6 +1851,10 @@ do_return: {
         LOAD();
         NEXT();
     }
+    CASE(COVER) {
+        fr->cl->p->module->cover[I.imm][1]++;
+        NEXT();
+    }
     CASE(GROUP) {
         SAVE();
         if (!I.x) {
@@ -2067,8 +2071,8 @@ bool vm_run(Value fn, int nargs, const Value *args, Value *result) {
 }
 
 void vm_exit(int code) {
+    out_release();
     task_report_unobserved();
-    out_flush();
     exit(code);
 }
 
@@ -2077,7 +2081,7 @@ static int report_error(Value err) {
     sb_puts(&b, "error: ");
     format_value(&b, LAYER(err) ? v_unwrap(err) : err);
     sb_putc(&b, '\n');
-    out_flush();
+    out_release();
     out_write(2, b.data, b.len);
     sb_free(&b);
     return 1;

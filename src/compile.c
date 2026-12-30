@@ -1316,17 +1316,32 @@ static bool has_value(const Node *n) {
     }
 }
 
+/* Counts how often a statement runs, for `axc test --coverage`. */
+static void cover(Fn *f, const Node *n) {
+    Module *m = f->m;
+    if (!vm.coverage || m->is_std || n->kind == N_ERROR) return;
+    int line, col;
+    source_pos(m->src, n->pos, &line, &col);
+    if ((m->ncover & (m->ncover - 1)) == 0) m->cover = xrealloc(m->cover, (size_t)(m->ncover ? m->ncover * 2 : 1) * sizeof *m->cover);
+    m->cover[m->ncover][0] = line;
+    m->cover[m->ncover][1] = 0;
+    f->pos = n->pos;
+    emit_imm(f, OP_COVER, 0, 0, m->ncover++);
+}
+
 /* A block, or the single statement that stands in for one. */
 static void block(Fn *f, Node *n, int dst) {
     Scope s = scope_enter(f);
     begin_locks(f, n);
     if (n->kind != N_BLOCK) {
+        cover(f, n);
         if (dst >= 0 && has_value(n)) expr(f, n, dst);
         else stmt(f, n);
         if (dst >= 0 && !has_value(n) && n->kind != N_RETURN && n->kind != N_BREAK && n->kind != N_CONTINUE) load(f, v_void(), dst);
     } else {
         for (int i = 0; i < n->n; i++) {
             Node *st = n->list[i];
+            cover(f, st);
             if (dst >= 0 && i == n->n - 1 && has_value(st)) expr(f, st, dst);
             else stmt(f, st);
         }
@@ -1964,6 +1979,7 @@ static void closure(Fn *f, Node *n, int dst, Str *name) {
     Proto *p = gc_new(sizeof(Proto), T_PROTO);
     p->name = name;
     p->module = f->m;
+    p->src = f->p->src;
     p->owner = f->p->owner;
     p->node = n;
     Fn g = {.outer = f, .p = p, .m = f->m, .node = n, .self = f->self, .generics = {n->a}, .alternative = INT32_MAX};
@@ -2692,6 +2708,7 @@ static Closure *toplevel(Module *m, Node **items, int n, bool value) {
     Proto *p = gc_new(sizeof(Proto), T_PROTO);
     p->name = str_intern_c("<module>");
     p->module = m;
+    p->src = m->src;
     p->compiled = p->simple = true;
     p->node = m->ast;
     Fn f = {.p = p, .m = m, .node = m->ast, .alternative = INT32_MAX, .toplevel = true};
@@ -2743,6 +2760,7 @@ bool session_compile(Module *m, const char *text, size_t len, Closure **code, St
     m->started = true;
     vm.immortal++;
     m->src = source_new(m->src->path, text, len);
+    module_take_hints(m);
     Node *ast = parse_module(m->src, m->arena, &m->diags);
     m->ast = ast;
     *code = NULL;

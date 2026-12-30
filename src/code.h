@@ -98,6 +98,7 @@ enum { F_NONE, F_A, F_AB, F_ABC, F_ABI, F_AI, F_AK, F_ABK, F_ABF, F_AFC, F_J, F_
     X(RETC, F_AI)       /* return R[a] converted by the CO_* code imm */                              \
     X(DEFER, F_A)       /* run R[a] at the end of the block; x = 1: what `hold` will register */      \
     X(RUNDEFER, F_NONE)                                                                               \
+    X(COVER, F_AI)      /* count that statement imm of the module has been reached */                 \
     X(GROUP, F_NONE)    /* x = 0: open a task group, x = 1: wait for it and close it */               \
     X(SPAWN, F_AB)      /* R[a] = a new task that calls R[b]; x = 1: nobody keeps R[a] */             \
     X(SELECT, F_ABC)    /* wait for one of c operations; see select_expr in compile.c */              \

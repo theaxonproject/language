@@ -47,6 +47,11 @@ char *file_read_all(const char *path, size_t *len) {
     return text;
 }
 
+#ifdef AXON_STAGE1 /* the interpreter that generates the embedded files; see Makefile */
+const EmbeddedFile embedded_files[] = {{NULL, NULL, 0}};
+const int embedded_count = 0;
+#endif
+
 char *stdlib_read(const char *path, size_t *len) {
     const char *home = getenv("AXON_HOME");
     if (home && *home) {
@@ -73,13 +78,23 @@ char *stdlib_read(const char *path, size_t *len) {
 /* `axc compile` appends a program to a copy of the executable:
  *
  *   for each file: path length (4 bytes), path, content length (4), content
- *   the length of all that (4 bytes), then the 8 bytes "AXBUNDLE" */
+ *   the length of all that (4 bytes), then the 8 bytes "AXBUNDLE"
+ *
+ * The file `main` contains the path of the main program, `release` exists if
+ * overflows wrap around, and `x.ax#hints` holds what the type checker found
+ * out about `x.ax`. Programs can add files that only exist in memory with
+ * runtime.provide. */
 static char *bundle;
 static size_t bundle_len;
+static bool compiled; /* this is a compiled program: its files are complete */
 
 static uint32_t get32(const char *p) {
     const unsigned char *u = (const unsigned char *)p;
     return u[0] | (uint32_t)u[1] << 8 | (uint32_t)u[2] << 16 | (uint32_t)u[3] << 24;
+}
+
+static void put32(char *p, size_t n) {
+    for (int i = 0; i < 4; i++) p[i] = (char)(n >> (8 * i));
 }
 
 bool bundle_load(void) {
@@ -94,7 +109,24 @@ bool bundle_load(void) {
     }
     fclose(f);
     if (!ok) bundle_len = 0;
+    compiled = ok;
     return ok;
+}
+
+bool bundle_complete(void) { return compiled; }
+
+/* Adds a file that is found before the ones with the same name. */
+void bundle_add(const char *path, const char *text, size_t len) {
+    size_t n = strlen(path), size = 8 + n + len;
+    char *all = xmalloc(size + bundle_len + 1);
+    put32(all, n);
+    memcpy(all + 4, path, n);
+    put32(all + 4 + n, len);
+    memcpy(all + 8 + n, text, len);
+    if (bundle_len) memcpy(all + size, bundle, bundle_len);
+    free(bundle);
+    bundle = all;
+    bundle_len += size;
 }
 
 char *bundle_read(const char *path, size_t *len) {
@@ -226,8 +258,10 @@ int main(int argc, char **argv) {
     vm_init();
     int first = 1;
     if (bundle_load()) {
-        vm.wrapping = bundle_read("release", &(size_t){0}) != NULL;
-        status = run_file("main.ax", arg_list(argv + 1, argc - 1));
+        size_t len;
+        vm.wrapping = bundle_read("release", &len) != NULL;
+        char *program = bundle_read("main", &len);
+        status = run_file(program ? program : "main.ax", arg_list(argv + 1, argc - 1));
     } else if (argc > 2 && strcmp(argv[1], "--unchecked") == 0) { /* for bootstrapping and debugging */
         status = run_file(argv[2], arg_list(argv + 3, argc - 3));
     } else {

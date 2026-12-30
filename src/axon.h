@@ -421,6 +421,7 @@ struct Proto {
     Obj h;
     Str *name;
     Module *module;
+    Source *src; /* the text that `pos` refers to; NULL = that of the module */
     Type *owner; /* the type a method belongs to, or NULL */
     NativeFn native;
     Instr *code;
@@ -515,6 +516,8 @@ struct Module {
     int nhints;
     Proto **protos; /* everything with code in this module */
     int nprotos, capprotos;
+    int64_t (*cover)[2]; /* with vm.coverage: line of a statement, how often it ran */
+    int ncover;
 };
 
 /* ------------------------------------------------------------------ */
@@ -617,6 +620,7 @@ typedef struct VM {
     Str *panic_trace;
     volatile int interrupted; /* Ctrl-C was pressed */
     bool wrapping;            /* --release: integer overflow wraps */
+    bool coverage;            /* count how often statements run */
     int exit_code;
     bool stopping; /* unwinding because of Ctrl-C */
 
@@ -851,6 +855,7 @@ void module_declare_items(Module *m, Node **items, int n);
 bool module_check_errors(Module *m); /* prints diagnostics; true when there are none */
 bool module_compile_all(Module *m);  /* the module and what it imports; false on errors */
 void module_set_hints(const char *path, Hint *hints, int n); /* takes ownership */
+void module_take_hints(Module *m);
 Decl *module_get(Module *m, const char *name);
 Value module_value(Module *m, const char *name);
 Value decl_value(Decl *d); /* evaluates constants */
@@ -968,6 +973,7 @@ bool data_bytes(Value v, const char **data, int64_t *len); /* of a str or Vec(ui
 bool random_fill(void *out, size_t n);
 void out_write(int stream, const char *data, size_t len); /* 1 = stdout, 2 = stderr */
 void out_flush(void);
+void out_release(void);
 char *file_read_all(const char *path, size_t *len);
 
 /* The embedded copy of lib/ and tools/ (generated at build time). */
@@ -983,6 +989,8 @@ extern const int embedded_count;
 char *stdlib_read(const char *path, size_t *len);
 /* Files appended to the executable by `axc compile`. */
 char *bundle_read(const char *path, size_t *len);
+void bundle_add(const char *path, const char *text, size_t len);
 bool bundle_load(void);
+bool bundle_complete(void);
 
 #endif

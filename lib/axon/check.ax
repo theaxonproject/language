@@ -2028,11 +2028,35 @@ fn check(path: str, texts: Map(str, str) = {}, record: bool = false) -> Report!s
     if program.open(path) is none then return Err(f"cannot read `{path}`")
     return Ok(check_modules(program.modules.values(), record))
 
+## Checks several files and everything that they use.
+fn check_files(paths: Vec(str), texts: Map(str, str) = {}, record: bool = false) -> Report
+    let mut program = Program{ texts: texts }
+    for path in paths do program.open(path)
+    return check_modules(program.modules.values(), record)
+
 ## Checks a program that is given as text.
 fn check_text(text: str, path: str = "program.ax", record: bool = false) -> Report
     let mut program = Program{}
     program.load(path, text)
     return check_modules(program.modules.values(), record)
+
+## A program that grows bit by bit, as in the REPL. Names can be defined again.
+struct Session
+    path: str
+    program: Program = Program{}
+    earlier: Module? = none
+
+impl Session
+    fn new(path: str = "<repl>") -> Session = Session{ path: path }
+
+    ## Checks more text, which only becomes part of the program with `keep`.
+    fn check(mut self, text: str) -> Report
+        self.program.load(self.path, text, self.earlier)
+        return check_modules(self.program.modules.values(), true)
+
+    ## The text of a report was run: from now on, what it defines is known.
+    fn keep(mut self, report: Report)
+        self.earlier = Some(report.modules.find(m => m.path == self.path).unwrap())
 
 ## Checks the standard library itself.
 fn check_library() -> Report = check_modules(modules.whole_library())

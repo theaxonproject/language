@@ -392,6 +392,7 @@ static Proto *proto_for(Module *m, Str *name, Node *node, Type *owner, Node *gen
     Proto *p = gc_new(sizeof(Proto), T_PROTO);
     p->name = name;
     p->module = m;
+    p->src = m->src;
     p->node = node;
     p->owner = owner;
     p->generics = generics;
@@ -994,6 +995,8 @@ char *path_join(const char *a, const char *b) {
     return out;
 }
 
+static bool bundled; /* a module of a compiled program looks for others */
+
 static char *dir_name(const char *path) {
     const char *end = path + strlen(path);
     while (end > path && end[-1] != '/' && end[-1] != '\\') end--;
@@ -1012,6 +1015,7 @@ static bool readable(const char *path) {
         free(text);
         return true;
     }
+    if (bundled) return false; /* never pick up strange files from the current directory */
     FILE *f = fopen(path, "rb");
     if (!f) return false;
     bool ok = fgetc(f) != EOF || !ferror(f); /* a directory opens, but cannot be read */
@@ -1081,7 +1085,10 @@ static char *find_local(const char *from, const char *file) {
 #define STD_PREFIX "axstd/"
 
 char *module_find(Str *name, Module *from) {
-    char *found = NULL;
+    size_t length;
+    char *found = NULL, *source = from && bundle_complete() ? bundle_read(from->src->path, &length) : NULL;
+    bundled = source != NULL;
+    free(source);
     const char *std = NULL;
     Str *rest = name;
     if (SLEN(name) > 6 && memcmp(name->data, "axstd.", 6) == 0) rest = str_slice(name, 6, SLEN(name));
@@ -1142,11 +1149,37 @@ static PathHints *pending;
 static int npending;
 
 void module_set_hints(const char *path, Hint *hints, int n) {
-    pending = xrealloc(pending, (size_t)(npending + 1) * sizeof *pending);
-    pending[npending++] = (PathHints){path_join(path, ""), hints, n};
+    char *key = path_join(path, "");
+    int i = 0;
+    while (i < npending && strcmp(pending[i].path, key) != 0) i++;
+    if (i == npending) {
+        pending = xrealloc(pending, (size_t)(npending + 1) * sizeof *pending);
+        npending++;
+    }
+    pending[i] = (PathHints){key, hints, n};
 }
 
-static void take_hints(Module *m) {
+/* The hints of a compiled program: three numbers of 4 bytes for each. */
+static void read_hints(Module *m) {
+    SB name = {0};
+    sb_printf(&name, "%s#hints", m->src->path);
+    size_t len;
+    char *data = bundle_read(sb_cstr(&name), &len);
+    sb_free(&name);
+    if (!data) return;
+    m->nhints = (int)(len / 12);
+    m->hints = xcalloc((size_t)m->nhints, sizeof(Hint));
+    for (int i = 0; i < m->nhints; i++) {
+        uint32_t part[3] = {0};
+        for (int j = 0; j < 12; j++) part[j / 4] |= (uint32_t)(uint8_t)data[12 * i + j] << (j % 4 * 8);
+        m->hints[i] = (Hint){part[0], part[1], (Coerce)part[2]};
+    }
+    free(data);
+}
+
+void module_take_hints(Module *m) {
+    m->nhints = 0;
+    read_hints(m);
     char *path = path_join(m->src->path, "");
     for (int i = 0; i < npending; i++) {
         if (strcmp(pending[i].path, path) != 0) continue;
@@ -1163,7 +1196,7 @@ Module *module_open(const char *path, Str *name) {
     if (!text) return NULL;
     Module *m = module_from_text(name, path, text, len, false);
     free(text);
-    take_hints(m);
+    module_take_hints(m);
     return m;
 }
 

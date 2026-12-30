@@ -22,7 +22,9 @@
 #include <dirent.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/ioctl.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <unistd.h>
 #if defined(__linux__)
 #include <sys/syscall.h>
@@ -578,6 +580,19 @@ N(process_platform) {
 #else
     RETURN(v_str(str_intern_c("unix")));
 #endif
+}
+
+/* process.cpu_count() -> int */
+N(process_cpu_count) {
+    UNUSED;
+#ifdef _WIN32
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    long n = (long)info.dwNumberOfProcessors;
+#else
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
+    RETURN(v_int(n > 0 ? n : 1));
 }
 
 N(process_arch) {
@@ -1170,10 +1185,101 @@ N(crypto_from_hex) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Terminals                                                           */
+/* ------------------------------------------------------------------ */
+
+#ifdef _WIN32
+static DWORD console_mode;
+#else
+static struct termios console_mode;
+#endif
+static bool is_raw;
+
+static void leave_raw_mode(void) {
+    if (!is_raw) return;
+    is_raw = false;
+#ifdef _WIN32
+    SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), console_mode);
+#else
+    tcsetattr(0, TCSADRAIN, &console_mode);
+#endif
+}
+
+/* io.raw_mode(on) -> bool: every key arrives at once and is not shown; false
+ * if there is no terminal */
+N(io_raw_mode) {
+    UNUSED;
+    static bool registered;
+    if (!args[0].i) {
+        leave_raw_mode();
+        RETURN(v_bool(true));
+    }
+    if (is_raw) RETURN(v_bool(true));
+#ifdef _WIN32
+    HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+    if (!GetConsoleMode(in, &console_mode)) RETURN(v_bool(false));
+    DWORD mode = console_mode & ~(DWORD)(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT);
+    SetConsoleCP(CP_UTF8);
+    if (!SetConsoleMode(in, mode | 0x0200 /* ENABLE_VIRTUAL_TERMINAL_INPUT */)) RETURN(v_bool(false));
+#else
+    if (tcgetattr(0, &console_mode) != 0) RETURN(v_bool(false));
+    struct termios raw = console_mode;
+    raw.c_lflag &= ~(tcflag_t)(ICANON | ECHO | IEXTEN | ISIG);
+    raw.c_iflag &= ~(tcflag_t)(IXON | ICRNL | INLCR);
+    raw.c_cc[VMIN] = 1;
+    raw.c_cc[VTIME] = 0;
+    if (tcsetattr(0, TCSADRAIN, &raw) != 0) RETURN(v_bool(false));
+#endif
+    if (!registered) atexit(leave_raw_mode);
+    registered = is_raw = true;
+    RETURN(v_bool(true));
+}
+
+/* io.terminal_size() -> (int, int)?: columns and lines */
+N(io_terminal_size) {
+    UNUSED;
+#ifdef _WIN32
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    if (!GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &info)) RETURN(v_none());
+    int columns = info.srWindow.Right - info.srWindow.Left + 1, lines = info.srWindow.Bottom - info.srWindow.Top + 1;
+#else
+    struct winsize size;
+    if ((ioctl(1, TIOCGWINSZ, &size) != 0 && ioctl(0, TIOCGWINSZ, &size) != 0) || !size.ws_col) RETURN(v_none());
+    int columns = size.ws_col, lines = size.ws_row;
+#endif
+    Value parts[2] = {v_int(columns), v_int(lines)};
+    RETURN(v_some(tuple_of(2, parts)));
+}
+
+/* ------------------------------------------------------------------ */
 /* The interpreter                                                     */
 /* ------------------------------------------------------------------ */
 
 N(runtime_version) { UNUSED; RETURN(v_str(str_intern_c(AXON_VERSION))); }
+/* runtime.target() -> str: what this interpreter has been compiled for */
+N(runtime_target) {
+    UNUSED;
+#if defined(__aarch64__) || defined(_M_ARM64)
+#define ARCH "aarch64"
+#elif defined(__x86_64__) || defined(_M_X64)
+#define ARCH "x86_64"
+#else
+#define ARCH "unknown"
+#endif
+#if defined(_WIN32)
+#define SYSTEM "pc-windows-gnu"
+#elif defined(__APPLE__)
+#define SYSTEM "apple-darwin"
+#elif defined(__linux__) && defined(__GLIBC__)
+#define SYSTEM "unknown-linux-gnu"
+#elif defined(__linux__)
+#define SYSTEM "unknown-linux-musl"
+#else
+#define SYSTEM "unknown-unix"
+#endif
+    RETURN(v_str(str_intern_c(ARCH "-" SYSTEM)));
+}
+
 N(runtime_executable) { UNUSED; RETURN(v_str(str_c(vm.exe_path))); }
 
 N(runtime_collect) {
@@ -1194,6 +1300,41 @@ N(runtime_set_wrapping) {
     UNUSED;
     vm.wrapping = args[0].i;
     return NR_OK;
+}
+
+/* runtime.provide(path, text): a file that only exists in memory */
+N(runtime_provide) {
+    UNUSED;
+    char *path = xstrdup(cpath(args[0].s));
+    bundle_add(path, args[1].s->data, (size_t)SLEN(args[1].s));
+    free(path);
+    return NR_OK;
+}
+
+N(runtime_set_coverage) {
+    UNUSED;
+    vm.coverage = args[0].i;
+    return NR_OK;
+}
+
+/* runtime.coverage(module) -> Vec((line, count)): one entry for each statement */
+N(runtime_coverage) {
+    UNUSED;
+    Module *m = args[0].mod;
+    Vec *out = vec_new(m->ncover);
+    gc_root(v_obj(out));
+    for (int i = 0; i < m->ncover; i++) {
+        Value parts[2] = {v_int(m->cover[i][0]), v_int(m->cover[i][1])};
+        vec_push(out, tuple_of(2, parts));
+    }
+    gc_unroot(1);
+    RETURN(v_obj(out));
+}
+
+/* runtime.path_of(module) -> str */
+N(runtime_path_of) {
+    UNUSED;
+    RETURN(v_str(args[0].mod->path));
 }
 
 /* runtime.read_source(path): a file of the distribution, like "lib/json.ax" */
@@ -1398,6 +1539,9 @@ static const NativeDef defs[] = {
     {"process.pid", process_pid},
     {"process.platform", process_platform},
     {"process.arch", process_arch},
+    {"process.cpu_count", process_cpu_count},
+    {"io.raw_mode", io_raw_mode},
+    {"io.terminal_size", io_terminal_size},
     {"process.start_process", process_start},
     {"process.wait_process", process_wait},
     {"process.kill_process", process_kill},
@@ -1416,12 +1560,17 @@ static const NativeDef defs[] = {
 
     {"runtime.version", runtime_version},
     {"runtime.executable", runtime_executable},
+    {"runtime.target", runtime_target},
     {"runtime.collect_garbage", runtime_collect},
     {"runtime.memory", runtime_memory},
     {"runtime.set_wrapping", runtime_set_wrapping},
     {"runtime.read_source", runtime_read_source},
     {"runtime.sources", runtime_sources},
     {"runtime.exec", runtime_exec},
+    {"runtime.provide", runtime_provide},
+    {"runtime.set_coverage", runtime_set_coverage},
+    {"runtime.coverage", runtime_coverage},
+    {"runtime.path_of", runtime_path_of},
     {"runtime.set_hints", runtime_set_hints},
     {"runtime.load", runtime_load},
     {"runtime.start", runtime_start},

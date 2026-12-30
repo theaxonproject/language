@@ -245,7 +245,7 @@ fn _attempt(test: TestCase) -> Outcome
         runtime.guard(work)
     return match result do
         case Err(message) then Outcome.Failed(message, runtime.last_trace())
-        case Ok(Err(error)) then Outcome.Failed(error.to_string(), "")
+        case Ok(Err(error)) then Outcome.Failed(f"returned Err({error})", "")
         case Ok(time) if test.kind == TestKind.Benchmark then Outcome.Measured(time)
         case Ok(status) if test.kind == TestKind.Program and _status(status) != 0 then
             Outcome.Failed(f"main returned the exit status {_status(status)}", "")

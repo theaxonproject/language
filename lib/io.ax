@@ -63,6 +63,30 @@ extern fn flush()
 ## connected to a terminal.
 extern fn is_terminal(stream: int) -> bool
 
+## With `true`, every key press can be read from the standard input at once and
+## is not shown, not even Ctrl-C. Returns false if there is no terminal.
+extern fn raw_mode(on: bool) -> bool
+
+## The number of columns and lines of the terminal.
+extern fn terminal_size() -> (int, int)?
+
+extern fn _start_capture() -> int
+
+extern fn _end_capture(start: int) -> str
+
+## Calls a function and collects what it writes to the standard output and
+## standard error output with `print` and its relatives. Returns the output and
+## the result.
+fn capture[T](f: fn() -> T) -> (str, T)
+    let start = _start_capture()
+    let result = catch_panic(f)
+    let text = _end_capture(start)
+    return match result do
+        case Ok(value) then (text, value)
+        case Err(message) then
+            print(text)
+            panic(message)
+
 # ---------------------------------------------------------------- errors
 
 ## Why an operation on a file, a process, or a connection failed.

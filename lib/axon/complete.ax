@@ -1,0 +1,102 @@
+## What could come next in a program: names, members of values and modules.
+## For the REPL and for editors.
+use axstd.axon.check
+use axstd.axon.modules
+use axstd.axon.types.{ Decl, Member, Module, Type }
+use axstd.axon.types
+use axstd.runtime
+
+struct Candidate
+    name: str
+    ## "function", "method", "field", "variable", "constant", "type", "variant",
+    ## "module", or "keyword".
+    kind: str
+    ## A signature or type, for showing it.
+    detail: str = ""
+    doc: str = ""
+
+const KEYWORDS = [
+    "and", "as", "break", "case", "catch", "const", "continue", "defer", "do", "else", "enum", "extern", "false", "fn", "for",
+    "if", "impl", "in", "is", "let", "loop", "match", "mut", "none", "not", "or", "ref", "return", "select", "struct", "task",
+    "task_group", "then", "trait", "true", "try", "type", "use", "while", "with"
+]
+
+## The word at the end of a text, and the start of it.
+fn word_before(text: str) -> str = text[_word_start(text)..]
+
+fn _word_start(text: str) -> int
+    let mut at = text.len()
+    while at > 0 and _is_word_byte(text.byte_at(at - 1)) do at -= 1
+    return at
+
+fn _is_word_byte(b: int) -> bool = (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95 or b >= 128
+
+## The names that are known in a module, without those of the local variables.
+fn names_in(m: Module) -> Vec(Candidate)
+    let mut out: Vec(Candidate) = []
+    let mut seen: Map(str, bool) = {}
+    for name in m.known() do
+        if name.starts_with("_") and modules.core().names.contains_key(name) or seen.contains_key(name) then continue
+        seen[name] = true
+        if let Some(d) = m.lookup(name) then out.push(Candidate{ name: name, kind: kind_of(d) })
+    return out
+
+fn kind_of(d: Decl) -> str = match d do
+    case Decl.Function(_) then "function"
+    case Decl.Named(_) | Decl.Alias(_) then "type"
+    case Decl.Variable(g) then if g.mutable then "variable" else "constant"
+    case Decl.Case(_) then "variant"
+    case Decl.Namespace(_) then "module"
+
+## What a module offers to others.
+fn members_of_module(m: Module) -> Vec(Candidate)
+    return m.names.entries().filter(e => not e.0.starts_with("_") and _is_own(e.1, m)).map(e => Candidate{ name: e.0, kind: kind_of(e.1) })
+
+fn _is_own(d: Decl, m: Module) -> bool = match d do
+    case Decl.Namespace(_) then false
+    case Decl.Function(f) then same(f.module, m)
+    case Decl.Named(t) then t.module is not none and same(t.module, m)
+    case Decl.Case(w) then same(w.variant.decl.module, m)
+    case _ then true
+
+## Fields and methods of a value; with `inside`, also those whose names start
+## with `_`.
+fn members_of_value(t: Type, inside: bool = false) -> Vec(Candidate)
+    let mut out: Vec(Candidate) = []
+    for name in check.members_of(t) do
+        if name.starts_with("_") and not inside then continue
+        let field = check.field_type(t, name)
+        if let Some(of) = field then
+            out.push(Candidate{ name: name, kind: "field", detail: show(of) })
+            continue
+        if let Some(found) = check.find(t, name) then
+            if let Member.Method(f) = found.member then
+                if f.has_self then out.push(Candidate{ name: name, kind: "method" })
+    return out
+
+## What can follow a type and a dot: variants, constants, and functions that do
+## not need a value.
+fn members_of_type(t: Type) -> Vec(Candidate)
+    let mut out: Vec(Candidate) = t.decl.variants.map(v => Candidate{ name: v.name, kind: "variant" })
+    for name in check.members_of(t) do
+        if name.starts_with("_") then continue
+        if t.decl.statics.contains_key(name) then
+            out.push(Candidate{ name: name, kind: "function" })
+            continue
+        if let Some(found) = check.find(t, name) then
+            match found.member do
+                case Member.Method(f) if not f.has_self then out.push(Candidate{ name: name, kind: "function" })
+                case Member.Constant(_) then out.push(Candidate{ name: name, kind: "constant" })
+                case _ then ()
+    return out
+
+## The modules that begin with a path such as "axstd.ne".
+fn module_names(start: str) -> Vec(Candidate)
+    let prefix = "axstd."
+    if not start.starts_with(prefix) then return if prefix.starts_with(start) then [Candidate{ name: "axstd", kind: "module" }] else []
+    let rest = start[prefix.len()..]
+    let depth = rest.count(".")
+    let known = runtime.sources().filter(p => p.starts_with("lib/")).map(p => p[4..].strip_suffix(".ax").unwrap().replace("/", "."))
+    return known.filter(n => n.starts_with(rest)).map(n => n.split(".")[depth]).unique().map(n => Candidate{ name: n, kind: "module" })
+
+fn show(t: Type) -> str = types.show(t)

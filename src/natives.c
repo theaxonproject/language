@@ -75,6 +75,8 @@ NativeFn native_find(const char *name) {
 static char out_buf[1 << 16];
 static size_t out_len;
 static int out_tty = -1;
+static SB captured;    /* while `capturing`, output is collected here */
+static int capturing;
 
 static void write_all(int fd, const char *data, size_t len) {
     while (len > 0) {
@@ -103,6 +105,10 @@ void out_flush(void) {
 }
 
 void out_write(int stream, const char *data, size_t len) {
+    if (capturing) {
+        sb_put(&captured, data, len);
+        return;
+    }
     if (stream != 1) {
         out_flush(); /* keep the two streams in order */
         write_all(stream, data, len);
@@ -117,6 +123,14 @@ void out_write(int stream, const char *data, size_t len) {
     memcpy(out_buf + out_len, data, len);
     out_len += len;
     if (out_tty && memchr(data, '\n', len)) out_flush();
+}
+
+/* The program ends or fails: nothing that was captured gets lost. */
+void out_release(void) {
+    capturing = 0;
+    if (captured.len) out_write(1, captured.data, captured.len);
+    sb_free(&captured);
+    out_flush();
 }
 
 /* Writes the arguments of print and its relatives, separated by spaces. */
@@ -147,6 +161,25 @@ N(n_flush) {
     UNUSED;
     out_flush();
     return NR_OK;
+}
+
+/* io.start_capture() -> int: where the captured output begins */
+N(n_start_capture) {
+    UNUSED;
+    capturing++;
+    RETURN(v_int((int64_t)captured.len));
+}
+
+/* io.end_capture(start) -> str */
+N(n_end_capture) {
+    UNUSED;
+    if (!capturing) RETURN(v_str(str_c("")));
+    size_t from = (size_t)args[0].i;
+    if (from > captured.len) from = captured.len;
+    Str *text = str_lossy(captured.data ? captured.data + from : "", (int64_t)(captured.len - from));
+    captured.len = from;
+    if (--capturing == 0) sb_free(&captured);
+    RETURN(v_str(text));
 }
 
 static SB in_buf;
@@ -1789,6 +1822,8 @@ static const NativeDef defs[] = {
     {"io.read_input", n_read_input},
     {"io.read_stdin", n_read_stdin},
     {"io.is_terminal", n_is_terminal},
+    {"io.start_capture", n_start_capture},
+    {"io.end_capture", n_end_capture},
 
     {"core.str.len", str_len},
     {"core.str.is_empty", str_is_empty},

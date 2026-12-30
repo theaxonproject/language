@@ -31,6 +31,7 @@ impl Program
     ## Loads the file at a path with everything that it imports; `none` if it
     ## cannot be read.
     fn open(mut self, path: str) -> Module?
+        let path = io.Path.new(path).normalize().text
         if let Some(m) = self.modules.get(path) then return Some(m)
         let text = match self.texts.get(path) do
             case Some(text) then text
@@ -41,8 +42,9 @@ impl Program
         return Some(self.load(path, text))
 
     ## Declares the names of a module whose text is given.
-    fn load(mut self, path: str, text: str) -> Module
-        let m = _parse(path.split("/").last().unwrap().strip_suffix(".ax").unwrap_or(path), path, text, false, true)
+    fn load(mut self, path: str, text: str, earlier: Module? = none) -> Module
+        let mut m = _parse(path.split("/").last().unwrap().strip_suffix(".ax").unwrap_or(path), path, text, false, true)
+        m.earlier = earlier
         self.modules.insert(path, m)
         self._declare(m)
         return m
@@ -165,18 +167,27 @@ let _prelude: Map(str, (str, str)) = {
 impl Module
     ## What a name means in this module.
     fn lookup(self, name: str) -> Decl?
-        let own = self.names.get(name)
-        match own do
-            case none | Some(Decl.Case(_)) then # a variant named `Map` does not hide the type
-                if let Some(d) = core().names.get(name) then return Some(d)
-            case _ then ()
-        if own is not none then return own
+        let mut weak: Decl? = none
+        let mut m = Some(self)
+        while m is not none do
+            match m.unwrap().names.get(name) do
+                case none then ()
+                case Some(Decl.Case(v)) then # a variant named `Map` does not hide the type
+                    if weak is none then weak = Some(Decl.Case(v))
+                case Some(d) then return Some(d)
+            m = m.unwrap().earlier
+        if let Some(d) = core().names.get(name) then return Some(d)
+        if weak is not none then return weak
         let (module, member) = try _prelude.get(name)
         let m = library(f"axstd/{module}.ax")
         return if member == "" then Some(Decl.Namespace(m)) else m.names.get(member)
 
     ## All names that can be used, for suggestions.
-    fn known(self) -> Vec(str) = self.names.keys().concat(core().names.keys()).concat(_prelude.keys())
+    fn known(self) -> Vec(str)
+        let own = match self.earlier do
+            case Some(m) then self.names.keys().concat(m.known())
+            case none then self.names.keys().concat(core().names.keys()).concat(_prelude.keys())
+        return own.unique()
 
     ## The surroundings of declarations at the top level.
     fn env(self) -> Env = Env{ module: self, names: {}, self_type: none }

@@ -1,0 +1,156 @@
+## axc - runs, checks, tests, and compiles AXON programs.
+use axstd.axon.bundle
+use axstd.axon.check.{ Report }
+use axstd.axon.check
+use axstd.axon.project
+use axstd.axon.runner
+use axstd.cli
+use axstd.io
+use axstd.json
+use axstd.process
+use axstd.runtime
+
+fn _app() -> cli.App
+    return cli.App.new(name: "axc", version: runtime.version(), about: "Runs, checks, tests, and compiles AXON programs.\n\n`axon FILE [args]` runs a program, too; `axon` alone starts the REPL.")
+        .command(cli.App.new("run", about: "Run a program")
+            .arg("file", help: "The program; - reads it from the standard input")
+            .arg("args", help: "Arguments for the program", many: true, required: false)
+            .flag("release", help: "Integer overflow wraps around instead of being an error"))
+        .command(cli.App.new("eval", about: "Run a program that is given as text")
+            .arg("text", help: "The program, such as 'println(1 + 2)'")
+            .arg("args", help: "Arguments for the program", many: true, required: false))
+        .command(cli.App.new("check", about: "Look for mistakes without running anything")
+            .arg("paths", help: "Files, or directories with files", many: true))
+        .command(test_options(cli.App.new("test", about: "Run the functions marked with @test")))
+        .command(cli.App.new("compile", about: "Make an executable that runs without AXON")
+            .arg("file", help: "The program")
+            .option("output", short: "o", help: "Path of the executable")
+            .option("target", help: "Make it for another system", default: "")
+            .flag("release", help: "Integer overflow wraps around instead of being an error"))
+        .command(cli.App.new("disassemble", about: "Show the bytecode of a program")
+            .arg("file", help: "The program"))
+
+## The options of `axc test`, which are also those of `axbuild test`.
+fn test_options(mut app: cli.App) -> cli.App
+    return app.arg("paths", help: "Files, or directories with files", many: true, required: false)
+        .option("filter", short: "f", help: "Only tests whose name contains this text", default: "")
+        .flag("bench", help: "Run the functions marked with @bench instead")
+        .flag("coverage", help: "Show which lines the tests reach")
+        .flag("release", help: "Integer overflow wraps around instead of being an error")
+        .flag("show-output", help: "Also show what successful tests print")
+        .option("jobs", short: "j", help: "How many files to test at the same time", default: "0")
+
+fn main(args: Vec(str)) -> int
+    # what the test runner calls; see lib/axon/runner.ax
+    if args.len() == 4 and args[0] == "test-file" then
+        runner.run_file(args[3], args[2], json.parse_as(runner.Options)(args[1]).unwrap())
+        return 0
+    let mut args = args
+    if args.is_empty() then args = ["--help"]
+    # `axon file.ax` is short for `axon run file.ax`
+    let commands = _app().commands.map(c => c.name)
+    if not commands.contains(args[0]) and (args[0].ends_with(".ax") or args[0] == "-" or io.is_file(args[0])) then args = ["run"].concat(args)
+    if args[0] == "-e" then args = ["eval"].concat(args.skip(1))
+    let matches = match _app().parse_from(args) do
+        case Ok(matches) then matches
+        case Err(message) then
+            eprintln(f"error: {message}")
+            return 2
+    let (command, m) = matches.command.unwrap()
+    return match command do
+        case "run" then run(m.value("file").unwrap(), m.values("args"), m.flag("release"))
+        case "eval" then
+            runtime.provide("<command>", m.value("text").unwrap() + "\n")
+            run("<command>", m.values("args"), false, { "<command>": m.value("text").unwrap() + "\n" })
+        case "check" then check_files(m.values("paths"))
+        case "test" then test_files(m)
+        case "compile" then compile(m)
+        case _ then disassemble(m.value("file").unwrap())
+
+## Checks a program; prints the messages, and returns none if there are errors.
+fn checked(path: str, texts: Map(str, str) = {}) -> Report?
+    let report = match check.check(path, texts) do
+        case Ok(report) then report
+        case Err(message) then
+            eprintln(f"axon: {message}")
+            return none
+    eprint(report.render(cli.has_colors(2)))
+    return if report.is_ok() then Some(report) else none
+
+fn run(path: str, args: Vec(str), release: bool, texts: Map(str, str) = {}) -> int
+    let mut path = path
+    let mut texts = texts
+    if path == "-" then
+        path = "<input>"
+        texts[path] = io.stdin().read_all_text().expect("cannot read the program")
+        runtime.provide(path, texts[path])
+    match checked(path, texts) do
+        case None then return if io.exists(path) or texts.contains_key(path) then 1 else 2
+        case Some(report) then report.apply()
+    runtime.set_wrapping(release)
+    runtime.exec(path, args)
+    return 0
+
+fn check_files(paths: Vec(str)) -> int
+    let files = match project.source_files(paths) do
+        case Ok(files) then files
+        case Err(message) then
+            eprintln(f"axc: {message}")
+            return 2
+    let report = check.check_files(files)
+    eprint(report.render(cli.has_colors(2)))
+    return if report.is_ok() then 0 else 1
+
+fn test_files(m: cli.Matches) -> int
+    let files = match project.test_files(m.values("paths")) do
+        case _ if m.contains("paths") and m.values("paths").all(p => io.is_file(p)) then m.values("paths")
+        case Ok(files) then files
+        case Err(message) then
+            eprintln(f"axc: {message}")
+            return 2
+    let options = runner.Options{
+        filter: m.value("filter").unwrap(),
+        bench: m.flag("bench"),
+        coverage: m.flag("coverage"),
+        release: m.flag("release"),
+        show_output: m.flag("show-output"),
+        jobs: m.value("jobs").unwrap().parse(int).unwrap_or(0),
+        color: cli.has_colors(1),
+    }
+    let summary = runner.run_files(files, options)
+    if options.coverage then
+        if let Err(message) = runner.report_coverage(summary.coverage, "target/coverage") then
+            eprintln(f"axc: {message}")
+            return 1
+    return if summary.failed == 0 then 0 else 1
+
+fn compile(m: cli.Matches) -> int
+    let path = m.value("file").unwrap()
+    let target = m.value("target").unwrap()
+    let report = match checked(path) do
+        case Some(report) then report
+        case None then return 1
+    let name = m.get("output").unwrap_or(io.Path.new(path).with_extension("").text)
+    let output = bundle.executable_name(name, if target == "" then runtime.target() else target)
+    if output == path then
+        eprintln("axc: the program would be overwritten; use `-o` to choose another name")
+        return 2
+    match bundle.interpreter_for(target).and_then(i => bundle.write(report, output, m.flag("release"), i)) do
+        case Ok(size) then
+            println(f"wrote {output} ({bundle.size_text(size)})")
+            return 0
+        case Err(message) then
+            eprintln(f"axc: {message}")
+            return 1
+
+fn disassemble(path: str) -> int
+    let report = match checked(path) do
+        case Some(report) then report
+        case None then return 1
+    report.apply()
+    match runtime.load(path) do
+        case Ok(module) then print(runtime.disassemble(module))
+        case Err(message) then
+            eprint(message)
+            return 1
+    return 0

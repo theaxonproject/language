@@ -830,6 +830,14 @@ impl[T] Vec(T)
     ## A copy without the first `n` elements.
     extern fn skip(self, n: int) -> Vec(T)
 
+    ## The elements before the first one for which a function returns false.
+    fn take_while(self, f: fn(T) -> bool) -> Vec(T)
+        return self.take(self.position(x => not f(x)).unwrap_or(self.len()))
+
+    ## The elements from the first one on for which a function returns false.
+    fn skip_while(self, f: fn(T) -> bool) -> Vec(T)
+        return self.skip(self.position(x => not f(x)).unwrap_or(self.len()))
+
     ## A copy of the list. The elements themselves are shared; `clone` copies
     ## them, too.
     extern fn to_vec(self) -> Vec(T)

@@ -1,0 +1,301 @@
+## Reading lines from a terminal, with editing, a history, and completion.
+##
+##     let mut editor = readline.Editor.new(history: "~/.myapp_history")
+##     loop do
+##         match editor.read_line("> ") do
+##             case Line(text) then println("you wrote", text)
+##             case Interrupted then continue # Ctrl-C
+##             case End then break            # Ctrl-D
+##
+## The keys are those of most shells: arrows, Home, End, Ctrl-A/E (start and
+## end), Ctrl-W (delete a word), Ctrl-U/K (delete to the start or end), Ctrl-Y
+## (insert what was deleted), Alt-B/F (move by words), Ctrl-R (search the
+## history), and Tab. If the input is not a terminal, lines are simply read.
+use io
+use process
+
+enum Input
+    Line(str)
+    ## Ctrl-C was pressed.
+    Interrupted
+    ## The end of the input, or Ctrl-D on an empty line.
+    End
+
+struct Editor
+    history: Vec(str) = []
+    _file: str = ""
+    ## How many lines the history may have.
+    limit: int = 1000
+    ## Receives the text before the cursor and returns how many bytes at its end
+    ## are to be completed, and what they can be replaced with.
+    complete: (fn(str) -> (int, Vec(str)))? = none
+    _text: str = ""
+    _cursor: int = 0
+    ## The line of the screen on which the cursor is, relative to the prompt.
+    _row: int = 0
+    _deleted: str = ""
+    _pending: Vec(uint8) = []
+
+impl Editor
+    ## With the path of a history file, the history outlives the program.
+    fn new(history: str = "") -> Editor
+        let home = process.env("HOME").or(process.env("USERPROFILE")).unwrap_or(".")
+        let path = if history.starts_with("~/") then io.join(home, history[2..]) else history
+        let lines = if path == "" then [] else io.read_file(path).unwrap_or("").lines()
+        return Editor{ history: lines, _file: path }
+
+    ## Shows a prompt and reads a line.
+    fn read_line(mut self, prompt: str = "") -> Input
+        if not io.is_terminal(0) or not io.is_terminal(1) or not io.raw_mode(true) then
+            return match read_line() do
+                case Some(line) then Input.Line(line)
+                case None then Input.End
+        defer io.raw_mode(false)
+        self._text = ""
+        self._cursor = 0
+        self._row = 0
+        self._draw(prompt)
+        let result = self._edit(prompt)
+        self._cursor = self._text.len()
+        self._draw(prompt)
+        println()
+        return result
+
+    ## Adds a line to the history.
+    fn remember(mut self, line: str)
+        if line.trim() == "" or self.history.last() == Some(line) or line.contains("\n") then return
+        self.history.push(line)
+        if self.history.len() > self.limit then self.history = self.history.skip(self.history.len() - self.limit)
+        if self._file == "" then return
+        # it does not matter much if the history cannot be saved
+        try io.create_dir_all(io.Path.new(self._file).parent().text) catch _ then return
+        try io.write_file(self._file, self.history.join("\n") + "\n") catch _ then return
+
+    ## The next byte that was typed; -1 at the end of the input.
+    fn _byte(mut self) -> int
+        if self._pending.is_empty() then self._pending = io._read_stdin(256)
+        if self._pending.is_empty() then return -1
+        return self._pending.remove(0) as int
+
+    ## The next key: a character, or a name such as "left", "ctrl-a", "alt-b".
+    fn _key(mut self) -> str
+        let b = self._byte()
+        if b < 0 then return "end-of-input"
+        if b == 27 then return self._escape()
+        if b == 127 or b == 8 then return "backspace"
+        if b == 13 or b == 10 then return "enter"
+        if b == 9 then return "tab"
+        if b < 32 then return "ctrl-" + str.from_code(b + 96)
+        let more = if b >= 0xF0 then 3 else if b >= 0xE0 then 2 else if b >= 0xC0 then 1 else 0
+        let mut bytes = [b as uint8]
+        for _ in 0..more do bytes.push(max(self._byte(), 63) as uint8)
+        return str.from_utf8_lossy(bytes)
+
+    fn _escape(mut self) -> str
+        let b = self._byte()
+        if b != 91 and b != 79 then # Alt together with another key
+            return if b == 127 then "alt-backspace" else "alt-" + str.from_code(max(b, 32))
+        let mut code = ""
+        loop do
+            let c = self._byte()
+            if c < 0 then return "end-of-input"
+            code += str.from_code(c)
+            if c >= 64 then break
+        return match code do
+            case "A" then "up"
+            case "B" then "down"
+            case "C" then "right"
+            case "D" then "left"
+            case "H" | "1~" | "7~" then "home"
+            case "F" | "4~" | "8~" then "end"
+            case "3~" then "delete"
+            case "1;5C" | "1;3C" then "alt-f"
+            case "1;5D" | "1;3D" then "alt-b"
+            case _ then "unknown"
+
+    fn _edit(mut self, prompt: str) -> Input
+        let mut at = self.history.len() # the shown line of the history
+        let mut draft = ""
+        loop do
+            let key = self._key()
+            match key do
+                case "enter" then return Input.Line(self._text)
+                case "end-of-input" then return if self._text == "" then Input.End else Input.Line(self._text)
+                case "ctrl-c" then return Input.Interrupted
+                case "ctrl-d" if self._text == "" then return Input.End
+                case "ctrl-d" | "delete" then self._delete(self._cursor, self._next())
+                case "backspace" | "ctrl-h" then self._delete(self._previous(), self._cursor)
+                case "left" | "ctrl-b" then self._cursor = self._previous()
+                case "right" | "ctrl-f" then self._cursor = self._next()
+                case "home" | "ctrl-a" then self._cursor = 0
+                case "end" | "ctrl-e" then self._cursor = self._text.len()
+                case "alt-b" then self._cursor = self._word_start()
+                case "alt-f" then self._cursor = self._word_end()
+                case "ctrl-u" then self._cut(0, self._cursor)
+                case "ctrl-k" then self._cut(self._cursor, self._text.len())
+                case "ctrl-w" | "alt-backspace" then self._cut(self._word_start(), self._cursor)
+                case "alt-d" then self._cut(self._cursor, self._word_end())
+                case "ctrl-y" then self._insert(self._deleted)
+                case "ctrl-l" then
+                    print("\x1b[H\x1b[2J")
+                    self._row = 0
+                case "up" | "ctrl-p" | "down" | "ctrl-n" then
+                    if at == self.history.len() then draft = self._text
+                    let next = if key == "up" or key == "ctrl-p" then at - 1 else at + 1
+                    if next >= 0 and next <= self.history.len() then
+                        at = next
+                        self._text = if at == self.history.len() then draft else self.history[at]
+                        self._cursor = self._text.len()
+                case "ctrl-r" then
+                    if self._search() then return Input.Line(self._text)
+                case "tab" then self._complete()
+                case _ if key.starts_with("ctrl-") or key.starts_with("alt-") or key == "unknown" then ()
+                case _ then self._insert(key)
+            self._draw(prompt)
+
+    fn _insert(mut self, text: str)
+        self._text = self._text[0..self._cursor] + text + self._text[self._cursor..]
+        self._cursor += text.len()
+
+    fn _delete(mut self, from: int, to: int)
+        self._text = self._text[0..from] + self._text[to..]
+        self._cursor = from
+
+    fn _cut(mut self, from: int, to: int)
+        if from < to then self._deleted = self._text[from..to]
+        self._delete(from, to)
+
+    ## The start of the character before the cursor.
+    fn _previous(self) -> int = self._cursor - (self._text[0..self._cursor].chars().last().unwrap_or("").len())
+
+    fn _next(self) -> int = self._cursor + (self._text[self._cursor..].char_at(0).unwrap_or("").len())
+
+    fn _word_start(self) -> int
+        let before = self._text[0..self._cursor].trim_end()
+        let word = before.chars().reverse().take_while(_in_word)
+        return if word.is_empty() then before.len() - before.chars().last().unwrap_or("").len() else before.len() - word.join("").len()
+
+    fn _word_end(self) -> int
+        let after = self._text[self._cursor..]
+        let gap = after.chars().take_while(c => not _in_word(c)).join("").len()
+        return self._cursor + gap + after[gap..].chars().take_while(_in_word).join("").len()
+
+    fn _complete(mut self)
+        let before = self._text[0..self._cursor]
+        if self.complete is none or before.trim() == "" then return self._insert("    ")
+        let complete = self.complete.unwrap()
+        let (length, found) = complete(before)
+        if found.is_empty() then return
+        let mut common = found[0]
+        for text in found do
+            while not text.starts_with(common) do common = common[0..common.len() - common.chars().last().unwrap().len()]
+        if common.len() > length then
+            self._delete(self._cursor - length, self._cursor)
+            self._insert(common)
+        if found.len() > 1 and common.len() <= length then # show what is possible
+            self._end_of_text()
+            print("\r\n" + _in_columns(found, _columns()).replace("\n", "\r\n") + "\r\n")
+            self._row = 0
+
+    ## Searches the history for a text. Returns true if the line is to be used
+    ## at once.
+    fn _search(mut self) -> bool
+        let mut wanted = ""
+        let before = (self._text, self._cursor)
+        let mut at = self.history.len()
+        loop do
+            let found = (0..min(at + 1, self.history.len())).rev().find(i => self.history[i].contains(wanted))
+            if let Some(i) = found then
+                at = i
+                self._text = self.history[i]
+                self._cursor = self._text.find(wanted).unwrap_or(0)
+            self._draw(f"(search) {wanted}{if found is none then " - nothing found" else ""}: ")
+            let key = self._key()
+            match key do
+                case "ctrl-r" then at = max(at - 1, 0)
+                case "backspace" then
+                    wanted = wanted[0..wanted.len() - wanted.chars().last().unwrap_or("").len()]
+                    at = self.history.len()
+                case "enter" then return true
+                case "ctrl-c" | "ctrl-g" then
+                    self._text = before.0
+                    self._cursor = before.1
+                    return false
+                case _ if key.char_count() == 1 then
+                    wanted += key
+                    at = self.history.len()
+                case _ then return false
+
+    fn _end_of_text(mut self)
+        let (row, _) = _position(self._text[self._cursor..], 0, 0, _columns())
+        print("\x1b[0m")
+        if row > 0 then print(f"\x1b[{row}B")
+
+    ## Draws the prompt and the text again, and puts the cursor into its place.
+    fn _draw(mut self, prompt: str)
+        let columns = _columns()
+        let (row, column) = _position(self._text[0..self._cursor], 0, _width(prompt), columns)
+        let (last_row, last_column) = _position(self._text, 0, _width(prompt), columns)
+        let mut out = if self._row > 0 then f"\x1b[{self._row}A" else ""
+        out += "\r\x1b[J" + prompt + self._text
+        if last_column == 0 and last_row > 0 then out += "\r\n" # the terminal waits at the end of a full line
+        if last_row > row then out += f"\x1b[{last_row - row}A"
+        out += "\r"
+        if column > 0 then out += f"\x1b[{column}C"
+        self._row = row
+        print(out)
+        io.flush()
+
+fn _in_word(c: str) -> bool = c.is_alpha() or c.is_digit() or c == "_"
+
+fn _columns() -> int = match io.terminal_size() do
+    case Some((columns, _)) then columns
+    case None then 80
+
+## Where the cursor is after a text that starts at a row and column.
+fn _position(text: str, row: int, column: int, columns: int) -> (int, int)
+    let mut row = row + column / columns
+    let mut column = column % columns
+    for c in text.chars() do
+        let width = char_width(c)
+        if column + width > columns then # a wide character does not fit any more
+            row += 1
+            column = 0
+        column += width
+        if column == columns then
+            row += 1
+            column = 0
+    return (row, column)
+
+fn _width(text: str) -> int
+    let mut width = 0
+    let mut escape = false
+    for c in text.chars() do
+        if c == "\x1b" then escape = true
+        else if escape then escape = not c.is_alpha()
+        else width += char_width(c)
+    return width
+
+const _COMBINING = [(0x300, 0x36F), (0x483, 0x489), (0x591, 0x5BD), (0x610, 0x61A), (0x64B, 0x65F), (0x200B, 0x200F), (0x20D0, 0x20F0), (0xFE00, 0xFE0F), (0xFE20, 0xFE2F)]
+
+const _WIDE = [(0x1100, 0x115F), (0x2E80, 0xA4CF), (0xAC00, 0xD7A3), (0xF900, 0xFAFF), (0xFE30, 0xFE6F), (0xFF00, 0xFF60), (0xFFE0, 0xFFE6), (0x1F300, 0x1F64F), (0x1F680, 0x1F6FF), (0x1F900, 0x1FAFF), (0x20000, 0x3FFFD)]
+
+## How many columns a character takes in a terminal: 0 for marks that combine
+## with others, 2 for wide ones such as "漢" and "🐱".
+fn char_width(c: str) -> int
+    let code = c.code()
+    if code < 0x300 then return 1
+    if _COMBINING.any(range => code >= range.0 and code <= range.1) then return 0
+    return if _WIDE.any(range => code >= range.0 and code <= range.1) then 2 else 1
+
+## Texts side by side, sorted downwards.
+fn _in_columns(items: Vec(str), width: int) -> str
+    let shown = items.take(200)
+    let cell = shown.map(i => i.char_count()).max().unwrap_or(0) + 2
+    let count = max(width / cell, 1)
+    let rows = (shown.len() + count - 1) / count
+    let mut out: Vec(str) = []
+    for row in 0..rows do
+        out.push((0..count).to_vec().filter_map(c => shown.get(c * rows + row)).map(i => i + " ".repeat(cell - i.char_count())).join("").trim_end())
+    if shown.len() < items.len() then out.push(f"... and {items.len() - shown.len()} more")
+    return out.join("\n")

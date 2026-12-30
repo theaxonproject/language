@@ -1,0 +1,31 @@
+## Texts in HTML.
+##
+##     html.escape("1 < 2")        # "1 &lt; 2"
+##     html.unescape("&eacute;")   # "&eacute;": only the most common names are known
+##     html.unescape("&#233;&gt;") # "é>"
+
+## Replaces the characters that have a meaning in HTML, also inside attributes.
+fn escape(text: str) -> str
+    if text.scan("&<>\"'", 0) == text.len() then return text
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+
+const _NAMES = { "amp": "&", "lt": "<", "gt": ">", "quot": "\"", "apos": "'", "nbsp": "\u{A0}", "copy": "©", "reg": "®", "hellip": "…", "ndash": "–", "mdash": "—", "laquo": "«", "raquo": "»", "times": "×", "middot": "·", "euro": "€" }
+
+## The characters that references such as `&lt;` and `&#8364;` stand for.
+## Unknown ones stay as they are.
+fn unescape(text: str) -> str
+    let parts = text.split("&")
+    let mut out = parts[0]
+    for part in parts.skip(1) do
+        match part.split_once(";") do
+            case Some((name, rest)) if _character(name) is not none then out += _character(name).unwrap() + rest
+            case _ then out += "&" + part
+    return out
+
+fn _character(name: str) -> str?
+    if not name.starts_with("#") then return _NAMES.get(name)
+    let digits = name[1..]
+    let code = if digits.to_lower().starts_with("x") then digits[1..].parse_radix(16).ok() else digits.parse(int).ok()
+    return match code do
+        case Some(n) if n > 0 and n < 0x110000 and not (n >= 0xD800 and n < 0xE000) then Some(str.from_code(n))
+        case _ then none

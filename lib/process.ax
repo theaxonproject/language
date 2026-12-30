@@ -53,6 +53,9 @@ extern fn platform() -> str
 ## The type of the processor: "x86_64" or "aarch64".
 extern fn arch() -> str
 
+## How many processors are available.
+extern fn cpu_count() -> int
+
 # ---------------------------------------------------------------- other programs
 
 const _INHERIT = 0

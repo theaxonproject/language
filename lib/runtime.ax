@@ -8,6 +8,9 @@ extern fn version() -> str
 ## The path of the running executable.
 extern fn executable() -> str
 
+## The system that this interpreter was made for, like "x86_64-unknown-linux-gnu".
+extern fn target() -> str
+
 ## Removes values that are not used any more. This happens by itself; calling it
 ## only makes sense for measurements.
 extern fn collect_garbage()
@@ -29,6 +32,9 @@ extern fn read_source(path: str) -> str?
 
 extern fn _sources() -> Vec(str)
 
+## The number of files of AXON inside of the executable.
+fn embedded_count() -> int = _sources().len()
+
 ## The paths of all files that are part of AXON. With `AXON_HOME` they are read
 ## from that directory instead of from the executable.
 fn sources() -> Vec(str)
@@ -38,6 +44,21 @@ fn sources() -> Vec(str)
     for part in ["lib", "tools"] do
         out.extend(io.walk(io.join(home, part)).unwrap_or([]).filter(p => p.ends_with(".ax")))
     return out.map(p => p[home.len() + 1..].replace("\\", "/")).sort()
+
+## Makes a file known that only exists in memory: the interpreter finds it as if
+## it was on the disk.
+extern fn provide(path: str, text: str)
+
+## Whether modules that are loaded from now on count how often their statements
+## run; see `coverage`.
+extern fn set_coverage(on: bool)
+
+## The statements of a module as pairs: the line, and how often the statement
+## has run.
+extern fn coverage(module: any) -> Vec((int, int))
+
+## Where the source text of a module comes from.
+extern fn path_of(module: any) -> str
 
 ## Runs a program as soon as the current one has ended.
 extern fn exec(path: str, args: Vec(str))

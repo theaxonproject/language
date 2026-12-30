@@ -194,6 +194,8 @@ struct Module
     funs: Vec(Fun) = []
     owners: Vec(Owner) = []
     checked: bool = false
+    ## In the REPL: the text that was entered before this one.
+    earlier: Module? = none
 
 impl Module
     fn report(mut self, code: str, at: Node, message: str, help: str = "")
