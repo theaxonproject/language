@@ -2,6 +2,8 @@
 use axstd.axon.bundle
 use axstd.axon.check
 use axstd.axon.driver
+use axstd.axon.errors
+use axstd.axon.lint
 use axstd.axon.project
 use axstd.axon.runner
 use axstd.cli
@@ -40,6 +42,11 @@ fn _app() -> cli.App
         )
         .command(cli.App.new("disassemble", about: "Show the bytecode of a program")
             .arg("file", help: "The program"))
+        .command(
+            cli.App.new("explain", about: "Explain an error or a warning, such as E110")
+                .arg("code", help: "The code; without it, all codes are listed", required: false)
+                .flag("markdown", help: "Print the explanations of all errors as a page"),
+        )
 
 fn main(args: Vec(str)) -> int
     # what the test runner calls; see lib/axon/runner.ax
@@ -70,7 +77,8 @@ fn main(args: Vec(str)) -> int
         case "check" then check_files(m.values("paths"))
         case "test" then driver.test("axc", m)
         case "compile" then compile(m)
-        case _ then disassemble(m.value("file").unwrap())
+        case "disassemble" then disassemble(m.value("file").unwrap())
+        case _ then explain(m.get("code"), m.flag("markdown"))
 
 fn run(path: str, args: Vec(str), release: bool, texts: Map(str, str) = {}) -> int
     let mut path = path
@@ -79,7 +87,7 @@ fn run(path: str, args: Vec(str), release: bool, texts: Map(str, str) = {}) -> i
         path = "<input>"
         texts[path] = io.stdin().read_all_text().expect("cannot read the program")
         runtime.provide(path, texts[path])
-    match driver.checked(path, texts) do
+    match driver.runnable(path, texts) do
         case None then return if io.exists(path) or texts.contains_key(path) then 1 else 2
         case Some(report) then report.apply()
     runtime.set_wrapping(release)
@@ -99,7 +107,7 @@ fn check_files(paths: Vec(str)) -> int
 fn compile(m: cli.Matches) -> int
     let path = m.value("file").unwrap()
     let target = m.value("target").unwrap()
-    let report = match driver.checked(path) do
+    let report = match driver.runnable(path) do
         case Some(report) then report
         case None then return 1
     let name = m.get("output").unwrap_or(io.Path.new(path).with_extension("").text)
@@ -126,4 +134,28 @@ fn disassemble(path: str) -> int
         case Err(message) then
             eprint(message)
             return 1
+    return 0
+
+fn explain(code: str?, markdown: bool) -> int
+    if markdown then
+        print(errors.page())
+        return 0
+    if code is none then
+        for e in errors.ALL do println(f"{e.code}  {e.title()}")
+        for r in lint.RULES do println(f"{r.id}  {r.title}")
+        return 0
+    let code = code.unwrap()
+    let text = match errors.find(code) do
+        case Some(e) then errors.show(e.code, e.title(), e.about, e.bad, e.good, cli.has_colors(1))
+        case None then
+            match lint.rule(code) do
+                case Some(r) then
+                    errors.show(r.id, r.title, r.about, r.bad, r.good, cli.has_colors(1))
+                case None then ""
+    if text == "" then
+        eprintln(
+            f"axc: there is no message with the code `{code}`; `axc explain` lists all of them",
+        )
+        return 2
+    print(text)
     return 0

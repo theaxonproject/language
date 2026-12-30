@@ -1,0 +1,149 @@
+## What depends on the system: functions in C, encrypted connections, and
+## changes of files.
+use axstd.ffi
+use axstd.html
+use axstd.http.{ HttpClient, HttpServer, Router }
+use axstd.io
+use axstd.io.{ TempDir }
+use axstd.process
+use axstd.process.{ Command }
+use axstd.reflect
+use axstd.time.{ Duration }
+use axstd.watch.{ ChangeKind, Watcher }
+use support.{ output, panic_of, run }
+
+@test
+fn functions_in_c()
+    let names = if process.platform() == "windows" then "msvcrt" else "C"
+    let math = if process.platform() == "windows" then "msvcrt" else "m"
+    let program = f"""use axstd.ffi
+extern "{names}"
+    fn strlen(s: str) -> int
+    fn abs(x: int32) -> int32
+    fn atof(s: str) -> float64
+    fn getenv(name: str) -> str?
+    fn memcpy(to: *mut uint8, from: *const uint8, n: int) -> *mut uint8
+
+extern "{math}"
+    fn cosf(x: float32) -> float32
+    fn pow(x: float64, y: float64) -> float64
+
+fn main()
+    println(strlen("hello"), abs(-5), atof("2.5"), getenv("NO_SUCH_VARIABLE"))
+    println(cosf(0.0), pow(2.0, 10.0))
+    let p = ffi.alloc(16)
+    memcpy(p, "abcdef", 6)
+    println(ffi.load(p, 3), ffi.text(p))
+    ffi.store(p, "xyz")
+    println(ffi.text(p))
+    ffi.free(p)
+"""
+    assert_eq(
+        output(program), "5 5 2.5 none\n1.0 1024.0\n[97, 98, 99] Some(abcdef)\nSome(xyzdef)\n",
+    )
+
+@test
+fn missing_functions_in_c()
+    let missing = run("extern \"C\"\n    fn no_such_function() -> int\n\nfn main() = println(no_such_function())\n")
+    assert_eq(missing.status, 101)
+    assert(missing.stderr.contains("no_such_function"), missing.stderr)
+    assert(not ffi.error_text(2).is_empty())
+
+@test
+fn encrypted_connections()
+    let dir = TempDir.new().unwrap()
+    defer dir.close()
+    let make = Command.new("openssl").args([
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-days",
+        "2",
+        "-subj",
+        "/CN=localhost",
+        "-addext",
+        "subjectAltName=DNS:localhost",
+        "-keyout",
+        dir.file("key.pem"),
+        "-out",
+        dir.file("cert.pem"),
+    ])
+    if not make.output().map(o => o.success()).unwrap_or(false) then
+        return
+    let router = Router.new()
+        .get("/", _ => "secret")
+        .post("/len", req => req.body.len().to_string())
+    let mut server = HttpServer.new(router)
+        .tls(dir.file("cert.pem"), dir.file("key.pem"))
+        .bind("127.0.0.1:0")
+    if let Err(e) = server.start() then
+        if e.to_string().contains("OpenSSL") then return # it is loaded when it is needed
+        panic(e.to_string())
+    let port = server.local_addr().split(":").last().unwrap()
+    let base = f"https://localhost:{port}/"
+    # nobody has signed the certificate
+    assert(HttpClient.new().get(base).is_err())
+    let client = HttpClient.new(ca_file: Some(dir.file("cert.pem")))
+    assert_eq(client.get(base).unwrap().body, "secret")
+    assert_eq(client.post(base + "len", "x".repeat(1000000)).unwrap().body, "1000000")
+    # it is made for another name
+    assert(client.get(f"https://127.0.0.1:{port}/").is_err())
+    assert_eq(
+        HttpClient.new(verify: false).get(f"https://127.0.0.1:{port}/").unwrap().body, "secret",
+    )
+    assert_eq(
+        (0..10).map(_ => task do client.get(base).unwrap().body).map(t => t.join()).unique(),
+        ["secret"],
+    )
+    server.stop()
+
+@test
+fn files_that_change()
+    let dir = TempDir.new().unwrap()
+    io.write_file(dir.file("a.txt"), "1").unwrap()
+    io.write_file(dir.file("b.txt"), "1").unwrap()
+    let mut w = Watcher.new([dir.path], interval: Duration.from_millis(5))
+    assert_eq(w.poll().len(), 0)
+    task do
+        sleep(20)
+        io.write_file(dir.file("a.txt"), "changed").unwrap()
+        io.write_file(dir.file("c.txt"), "new").unwrap()
+        io.remove_file(dir.file("b.txt")).unwrap()
+        io.write_file(dir.file(".hidden"), "").unwrap()
+    let changes = w.wait().sort_by_key(c => c.path)
+    assert_eq(changes.map(c => c.kind), [
+        ChangeKind.Modified, ChangeKind.Removed, ChangeKind.Created,
+    ])
+    assert(w.wait(Some(Duration.from_millis(20))).is_empty())
+    dir.close()
+
+struct Point
+    x: int
+    y: float64
+
+enum Shape
+    Circle(radius: float64)
+    Empty
+
+@test
+fn values_describe_themselves()
+    let p = reflect.make_struct(Point, { "x": 1, "y": 2.0 }).unwrap()
+    assert_eq((p as Point).x, 1)
+    assert_eq(
+        (reflect.to_map(p), reflect.type_name(p), reflect.get_field(p, "z")),
+        ({ "x": 1, "y": 2.0 }, "Point", none),
+    )
+    assert(reflect.make_struct(Point, { "x": 1 }).is_err())
+    let c = reflect.make_variant(Shape, "Circle", [2.0]).unwrap()
+    assert_eq((reflect.variant_name(c), reflect.values(c)), ("Circle", [2.0]))
+    assert_eq(panic_of(() => (p as Point).x / 0), "integer division by zero")
+
+@test
+fn text_in_html()
+    assert_eq(html.escape("<a href=\"x\">&'"), "&lt;a href=&quot;x&quot;&gt;&amp;&#39;")
+    assert_eq(
+        html.unescape("&lt;b&gt; &amp;amp; &eacute;&#233;&#xe9;&yuml;&copy; &nope;"),
+        "<b> &amp; éééÿ© &nope;",
+    )

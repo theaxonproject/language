@@ -16,7 +16,6 @@ static const struct {
 } titles[] = {
     {"E001", "invalid source text"},
     {"E002", "invalid indentation"},
-    {"E003", "unterminated literal"},
     {"E050", "syntax error"},
     {"E051", "unexpected token"},
     {"E052", "expected an indented block"},
@@ -28,7 +27,6 @@ static const struct {
     {"E110", "type mismatch"},
     {"E111", "wrong number of arguments"},
     {"E112", "non-exhaustive match"},
-    {"E113", "cannot infer type"},
     {"E120", "missing main function"},
     {"E121", "invalid return"},
     {"E122", "assignment to immutable binding"},
@@ -38,8 +36,6 @@ static const struct {
     {"E126", "missing trait method"},
     {"E200", "unresolved import"},
     {"E800", "code generation error"},
-    {"E850", "runtime error"},
-    {"E999", "internal compiler error"},
 };
 
 const char *diag_title(const char *code) {

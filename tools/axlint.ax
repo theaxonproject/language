@@ -1,6 +1,7 @@
 ## axlint - finds suspicious code in AXON programs.
 use axstd.axon.ast
 use axstd.axon.check
+use axstd.axon.errors
 use axstd.axon.lint
 use axstd.axon.lint.{ Finding }
 use axstd.axon.project
@@ -118,12 +119,8 @@ fn _same_file(a: str, b: str) -> bool = a == b or io.real_path(a).ok() == io.rea
 fn _explain(id: str) -> int
     match lint.rule(id) do
         case Some(r) then
-            println(f"{cli.style(r.id, "bold")}: {r.title} ({r.category})\n\n{r.about.wrap(80).join("\n")}\n")
-            println(f"Not so good:\n\n{_indented(r.bad)}\nBetter:\n\n{_indented(r.good)}")
+            print(errors.show(r.id, r.title, r.about, r.bad, r.good, cli.has_colors(1)))
             return 0
         case None then
             eprintln(f"axlint: there is no rule `{id}`; `axlint --list` shows all of them")
             return 2
-
-fn _indented(text: str) -> str =
-    text.lines().map(l => if l == "" then "\n" else f"    {l}\n").join("")

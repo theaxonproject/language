@@ -1,4 +1,5 @@
 ## What the command line tools have in common.
+use axstd.axon.ast.{ Diagnostic, Kind }
 use axstd.axon.check
 use axstd.axon.check.{ Report }
 use axstd.axon.project
@@ -15,6 +16,30 @@ fn checked(path: str, texts: Map(str, str) = {}) -> Report?
             return none
     eprint(report.render(cli.has_colors(2)))
     return if report.is_ok() then Some(report) else none
+
+## Like `checked`, for a program that is about to be run or compiled: there has
+## to be something that can be run.
+fn runnable(path: str, texts: Map(str, str) = {}) -> Report?
+    let report = checked(path, texts)?
+    let main = report.modules.find(m => m.path == path).or(report.modules.first())?
+    let starts = main.tree.list.any(n => match n.kind do
+        case Kind.Fn then n.name == "main"
+        case Kind.Struct | Kind.Enum | Kind.Trait | Kind.Impl | Kind.Const | Kind.Alias then false
+        case Kind.Use | Kind.Extern | Kind.Let then false
+        case _ then true)
+    if starts then return Some(report)
+    let found = Diagnostic{
+        code: "E120",
+        message: "there is no `main` function, and nothing else to run",
+        help: if main.text.contains("@test") then
+            f"write `fn main()`; `axc test {path}` runs the tests"
+        else
+            "write `fn main()`, and call the other functions there",
+        start: 0,
+        end: 1,
+    }
+    eprint(found.render(path, main.text, cli.has_colors(2)))
+    return none
 
 ## The options for running tests.
 fn test_options(mut app: cli.App) -> cli.App
