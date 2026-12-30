@@ -1,0 +1,47 @@
+## The explanations of the messages: every example shows what it should show.
+use axon.check.{ check_text }
+use axon.errors
+use axon.lint
+use axstd.io
+use axstd.test.{ expect }
+use support.{ root, run, tool }
+
+fn _codes(text: str) -> Vec(str) =
+    check_text(text).found().map(f => f.1.code).filter(c => c.starts_with("E")).unique()
+
+@test
+fn examples_of_errors()
+    for e in errors.ALL do
+        if e.code == "E120" or e.code == "E800" then
+            # found when the program starts
+            expect(run(e.bad).stderr).to_contain(f"error[{e.code}]")
+        else
+            assert_eq(_codes(e.bad), [e.code], e.bad)
+        assert_eq(_codes(e.good), [], e.good)
+
+@test
+fn every_message_is_explained()
+    let sources = [
+        "lib/axon/check.ax",
+        "lib/axon/modules.ax",
+        "src/lexer.c",
+        "src/parser.c",
+        "src/compile.c",
+        "src/module.c",
+    ]
+    for name in sources do
+        for part in io
+                .read_file(root(name))
+                .unwrap()
+                .split("\"")
+                .filter(p => p.len() == 4 and p[0] == "E") do
+            if part[1..].is_digit() then
+                assert(errors.find(part) is not none, f"{part} in {name} has no explanation")
+
+@test
+fn explanations_on_the_command_line()
+    expect(tool("axc", ["explain", "e110"]).stdout).to_contain("E110: type mismatch")
+    expect(tool("axc", ["explain", "W020"]).stdout).to_contain("W020")
+    expect(tool("axc", ["explain"]).stdout).to_contain("E200")
+    assert_eq(tool("axc", ["explain", "E999"]).status, 2)
+    assert(not lint.RULES.is_empty())

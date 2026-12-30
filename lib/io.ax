@@ -1,0 +1,766 @@
+## Files, directories, paths, and the standard streams.
+##
+## Operations that can fail return an `IoError`. It displays as a readable
+## message, and its `kind` tells failures apart: "not_found",
+## "permission_denied", "already_exists", "not_a_directory",
+## "is_a_directory", "not_empty", "invalid_data", "timed_out", "closed", ...
+
+use process.{ pid }
+use time.{ unix_nanos }
+
+extern fn _open(path: str, mode: str) -> Handle!(str, str)
+
+extern fn _read(h: Handle, n: int) -> Vec(uint8)!(str, str)
+
+extern fn _write(h: Handle, data: any, from: int) -> int!(str, str)
+
+extern fn _seek(h: Handle, offset: int, whence: int) -> int!(str, str)
+
+extern fn _sync(h: Handle) -> void!(str, str)
+
+extern fn _close(h: Handle)
+
+extern fn _is_open(h: Handle) -> bool
+
+extern fn _std(fd: int) -> Handle
+
+extern fn _read_file(path: str) -> Vec(uint8)!(str, str)
+
+extern fn _read_text(path: str) -> str!(str, str)
+
+extern fn _write_file(path: str, data: any, append: bool) -> void!(str, str)
+
+extern fn _stat(path: str, follow: bool) -> (str, int, float, int)!(str, str)
+
+extern fn _list_dir(path: str) -> Vec(str)!(str, str)
+
+extern fn _make_dir(path: str) -> void!(str, str)
+
+extern fn _remove_file(path: str) -> void!(str, str)
+
+extern fn _remove_dir(path: str) -> void!(str, str)
+
+extern fn _move_path(from: str, to: str) -> void!(str, str)
+
+extern fn _make_symlink(target: str, link: str) -> void!(str, str)
+
+extern fn _change_mode(path: str, mode: int) -> void!(str, str)
+
+extern fn _read_link(path: str) -> str!(str, str)
+
+extern fn _real_path(path: str) -> str!(str, str)
+
+extern fn _system_temp_dir() -> str
+
+extern fn _read_stdin(n: int) -> Vec(uint8)
+
+extern fn _read_input() -> str
+
+## Writes out what `print` has buffered.
+extern fn flush()
+
+## Tells whether a standard stream (0 = input, 1 = output, 2 = errors) is
+## connected to a terminal.
+extern fn is_terminal(stream: int) -> bool
+
+## With `true`, every key press can be read from the standard input at once and
+## is not shown, not even Ctrl-C. Returns false if there is no terminal.
+extern fn raw_mode(on: bool) -> bool
+
+## The number of columns and lines of the terminal.
+extern fn terminal_size() -> (int, int)?
+
+extern fn _start_capture() -> int
+
+extern fn _end_capture(start: int) -> str
+
+## Calls a function and collects what it writes to the standard output and
+## standard error output with `print` and its relatives. Returns the output and
+## the result.
+fn capture[T](f: fn() -> T) -> (str, T)
+    let start = _start_capture()
+    let result = catch_panic(f)
+    let text = _end_capture(start)
+    return match result do
+        case Ok(value) then (text, value)
+        case Err(message) then
+            print(text)
+            panic(message)
+
+# ---------------------------------------------------------------- errors
+
+## Why an operation on a file, a process, or a connection failed.
+struct IoError
+    kind: str
+    message: str
+
+impl IoError
+    fn new(kind: str, message: str) -> IoError = IoError{ kind: kind, message: message }
+
+    fn is_not_found(self) -> bool = self.kind == "not_found"
+
+impl IoError as Printable
+    fn print(self) -> str = self.message
+
+## Describes a failure that the interpreter reports as (kind, reason).
+fn _failure(action: str, reason: (str, str)) -> IoError
+    return IoError{ kind: reason.0, message: f"cannot {action}: {reason.1}" }
+
+# ---------------------------------------------------------------- traits
+
+## Sources of bytes: files, connections, buffers.
+trait Reader
+    ## Fills the start of a buffer and returns the number of bytes, which is 0
+    ## at the end.
+    fn read(self, buf: mut ref [uint8]) -> int!IoError
+
+    ## Everything up to the end.
+    fn read_all(self) -> Vec(uint8)!IoError
+        let mut all = Vec.zeros(0)
+        let mut buf = Vec.zeros(65536)
+        loop do
+            let n = try self.read(mut ref buf)
+            if n == 0 then return Ok(all)
+            if n == buf.len() then all.extend(buf) else all.extend(buf[0..n])
+
+    ## Everything up to the end as text; fails when it is not valid UTF-8.
+    fn read_all_text(self) -> str!IoError
+        let bytes = try self.read_all()
+        return str.from_utf8(bytes).map_err(e => IoError{ kind: "invalid_data", message: e })
+
+    ## All lines, without their line endings.
+    fn read_lines(self) -> Vec(str)!IoError
+        let text = try self.read_all_text()
+        return Ok(text.lines())
+
+## Destinations of bytes.
+trait Writer
+    ## Writes some of the data (a `str` or bytes) and returns the number of
+    ## bytes written.
+    fn write(self, data: any) -> int!IoError
+
+    ## Writes all of the data.
+    fn write_all(self, data: any) -> void!IoError
+        let mut rest = data
+        while rest.len() > 0 do
+            let n = try self.write(rest)
+            if n >= rest.len() then return Ok(())
+            rest = _bytes_of(rest)[n..]
+        return Ok(())
+
+    fn write_line(self, text: str) -> void!IoError = self.write_all(text + "\n")
+
+    ## Passes buffered data on.
+    fn flush(self) -> void!IoError = Ok(())
+
+## Where to start counting in `seek`.
+enum SeekFrom
+    Start(offset: int)
+    Current(offset: int)
+    End(offset: int)
+
+trait Seeker
+    ## Moves to a position and returns it, counted from the start.
+    fn seek(self, to: SeekFrom) -> int!IoError
+
+fn _bytes_of(data: any) -> Vec(uint8) = if type_of(data) == str then data.bytes() else data
+
+# ---------------------------------------------------------------- files
+
+## An open file.
+##
+## Opening a file never fails by itself: when it cannot be opened, every
+## operation on it reports the reason. `check` asks for it at once.
+struct File
+    path: str
+    handle: Handle?
+    error: IoError? = none
+
+impl File
+    ## Opens a file for reading.
+    fn open(path: str) -> File = File.open_with(path, "r")
+
+    ## Opens a file for writing. What it contained before is lost.
+    fn create(path: str) -> File = File.open_with(path, "w")
+
+    ## Opens a file for writing at its end.
+    fn append(path: str) -> File = File.open_with(path, "a")
+
+    ## Opens a file in one of the modes "r" (read), "w" (write), "a" (append),
+    ## and "x" (create, fail if it exists); a "+" allows both reading and
+    ## writing.
+    fn open_with(path: str, mode: str) -> File
+        match _open(path, mode) do
+            case Ok(handle) then return File{ path: path, handle: Some(handle) }
+            case Err(e) then
+                return File{ path: path, handle: none, error: Some(_failure(f"open {path}", e)) }
+
+    ## The file itself, or the reason why it could not be opened.
+    fn check(self) -> File!IoError
+        if let Some(e) = self.error then return Err(e)
+        return Ok(self)
+
+    fn _use(self) -> Handle!IoError
+        if let Some(e) = self.error then return Err(e)
+        return Ok(self.handle.unwrap())
+
+    ## Writes the metadata and contents to the storage device.
+    fn sync(self) -> void!IoError
+        return _sync(try self._use()).map_err(e => _failure(f"sync {self.path}", e))
+
+    ## The size in bytes.
+    fn size(self) -> int!IoError = metadata(self.path).map(m => m.size)
+
+    fn read_all_text(self) -> str!IoError
+        let bytes = try self.read_all()
+        return str
+            .from_utf8(bytes)
+            .map_err(e => IoError{ kind: "invalid_data", message: f"cannot read {self.path}: {e}" })
+
+    fn is_open(self) -> bool = match self.handle do
+        case Some(h) then _is_open(h)
+        case None then false
+
+    ## Tells whether a file or directory exists.
+    fn exists(path: str) -> bool = exists(path)
+
+    ## Reads a whole file as text.
+    fn read_to_string(path: str) -> str!IoError = read_file(path)
+
+    ## Replaces the contents of a file, or creates it.
+    fn write(path: str, data: any) -> void!IoError = write_file(path, data)
+
+impl File as Reader
+    fn read(self, buf: mut ref [uint8]) -> int!IoError
+        let bytes = try _read(try self._use(), buf.len()).map_err(e =>
+            _failure(f"read {self.path}", e))
+        buf.copy_from(bytes)
+        return Ok(bytes.len())
+
+    fn read_all(self) -> Vec(uint8)!IoError
+        let handle = try self._use()
+        let mut all = Vec.zeros(0)
+        loop do
+            let bytes = try _read(handle, 1048576).map_err(e => _failure(f"read {self.path}", e))
+            if bytes.is_empty() then return Ok(all)
+            all.extend(bytes)
+
+impl File as Writer
+    fn write(self, data: any) -> int!IoError
+        return _write(try self._use(), data, 0).map_err(e => _failure(f"write {self.path}", e))
+
+    fn write_all(self, data: any) -> void!IoError
+        let handle = try self._use()
+        let size = data.len()
+        let mut done = 0
+        while done < size do
+            done += try _write(handle, data, done).map_err(e => _failure(f"write {self.path}", e))
+        return Ok(())
+
+impl File as Seeker
+    fn seek(self, to: SeekFrom) -> int!IoError
+        let (offset, whence) = match to do
+            case Start(n) then (n, 0)
+            case Current(n) then (n, 1)
+            case End(n) then (n, 2)
+        return _seek(try self._use(), offset, whence).map_err(e =>
+            _failure(f"seek in {self.path}", e))
+
+impl File as Closer
+    fn close(self)
+        if let Some(h) = self.handle then _close(h)
+
+impl File as Printable
+    fn print(self) -> str = f"File({self.path})"
+
+# ---------------------------------------------------------------- whole files
+
+## Reads a whole file as text; fails when it is not valid UTF-8.
+fn read_file(path: str) -> str!IoError = _read_text(path).map_err(e => _failure(f"read {path}", e))
+
+fn read_bytes(path: str) -> Vec(uint8)!IoError =
+    _read_file(path).map_err(e => _failure(f"read {path}", e))
+
+## Replaces the contents of a file with text or bytes, or creates it.
+fn write_file(path: str, data: any) -> void!IoError
+    return _write_file(path, data, false).map_err(e => _failure(f"write {path}", e))
+
+fn append_file(path: str, data: any) -> void!IoError
+    return _write_file(path, data, true).map_err(e => _failure(f"write {path}", e))
+
+## Like `write_file`, but nobody ever sees a half-written file: the data goes to
+## a temporary file first, which then takes the place of the old one.
+fn write_file_atomic(path: str, data: any) -> void!IoError
+    let part = f"{path}.{_unique()}.part"
+    try write_file(part, data)
+    let done = rename(part, path)
+    if done.is_err() then
+        let _ = remove_file(part)
+    return done
+
+fn copy(from: str, to: str) -> void!IoError
+    let mode = (try metadata(from)).mode
+    try write_file(to, try read_bytes(from))
+    return if mode == 0 then Ok(()) else set_mode(to, mode)
+
+fn rename(from: str, to: str) -> void!IoError
+    return _move_path(from, to).map_err(e => _failure(f"rename {from} to {to}", e))
+
+fn remove_file(path: str) -> void!IoError =
+    _remove_file(path).map_err(e => _failure(f"remove {path}", e))
+
+fn exists(path: str) -> bool = _stat(path, true).is_ok()
+
+fn is_file(path: str) -> bool = _stat(path, true).map(s => s.0 == "file").unwrap_or(false)
+
+fn is_dir(path: str) -> bool = _stat(path, true).map(s => s.0 == "dir").unwrap_or(false)
+
+fn is_symlink(path: str) -> bool = _stat(path, false).map(s => s.0 == "symlink").unwrap_or(false)
+
+## What the file system knows about a file.
+struct Metadata
+    ## "file", "dir", "symlink", or "other".
+    kind: str
+    ## In bytes.
+    size: int
+    ## Seconds since 1970.
+    modified: float
+    ## The permission bits, such as 0o644.
+    mode: int
+
+impl Metadata
+    fn is_file(self) -> bool = self.kind == "file"
+
+    fn is_dir(self) -> bool = self.kind == "dir"
+
+fn metadata(path: str) -> Metadata!IoError
+    let (kind, size, modified, mode) = try _stat(path, true).map_err(e =>
+        _failure(f"read {path}", e))
+    return Ok(Metadata{ kind: kind, size: size, modified: modified, mode: mode })
+
+## Changes the permission bits. Has no effect on Windows.
+fn set_mode(path: str, mode: int) -> void!IoError
+    return _change_mode(path, mode).map_err(e => _failure(f"change {path}", e))
+
+fn symlink(target: str, link: str) -> void!IoError
+    return _make_symlink(target, link).map_err(e => _failure(f"create {link}", e))
+
+## Where a symbolic link points to.
+fn read_link(path: str) -> str!IoError = _read_link(path).map_err(e => _failure(f"read {path}", e))
+
+## The absolute path without symbolic links and `..`.
+fn real_path(path: str) -> str!IoError = _real_path(path).map_err(e => _failure(f"find {path}", e))
+
+# ---------------------------------------------------------------- directories
+
+## The names in a directory, sorted.
+fn list_dir(path: str) -> Vec(str)!IoError
+    return _list_dir(path)
+        .map(names => names.sort())
+        .map_err(e => _failure(f"read the directory {path}", e))
+
+fn create_dir(path: str) -> void!IoError
+    return _make_dir(path).map_err(e => _failure(f"create the directory {path}", e))
+
+## Creates a directory and the ones above it, as far as they are missing.
+fn create_dir_all(path: str) -> void!IoError
+    if path.is_empty() or is_dir(path) then return Ok(())
+    let above = Path.new(path).parent()
+    if above.text != path then try create_dir_all(above.text)
+    let made = create_dir(path)
+    if made.is_err() and is_dir(path) then return Ok(())
+    return made
+
+## Removes an empty directory.
+fn remove_dir(path: str) -> void!IoError
+    return _remove_dir(path).map_err(e => _failure(f"remove the directory {path}", e))
+
+## Removes a file, or a directory with everything in it. Symbolic links are
+## removed, but not followed.
+fn remove_all(path: str) -> void!IoError
+    let kind = (try _stat(path, false).map_err(e => _failure(f"remove {path}", e))).0
+    if kind != "dir" then return remove_file(path)
+    for name in try list_dir(path) do
+        try remove_all(join(path, name))
+    return remove_dir(path)
+
+## The paths of all files below a directory, sorted. Symbolic links to
+## directories are not followed.
+fn walk(path: str) -> Vec(str)!IoError
+    let mut files: Vec(str) = []
+    for name in try list_dir(path) do
+        let full = join(path, name)
+        let kind = _stat(full, false).map(s => s.0).unwrap_or("other")
+        if kind == "dir" then files.extend(try walk(full)) else files.push(full)
+    return Ok(files)
+
+## Functions about directories, under one name.
+struct Dir
+    path: str
+
+impl Dir
+    fn open(path: str) -> Dir = Dir{ path: path }
+
+    fn exists(path: str) -> bool = is_dir(path)
+
+    fn create(path: str) -> void!IoError = create_dir(path)
+
+    fn create_all(path: str) -> void!IoError = create_dir_all(path)
+
+    fn remove(path: str) -> void!IoError = remove_dir(path)
+
+    fn remove_all(path: str) -> void!IoError = remove_all(path)
+
+    ## The names in the directory, sorted.
+    fn entries(self) -> Vec(str)!IoError = list_dir(self.path)
+
+    ## The paths of all files below the directory.
+    fn walk(self) -> Vec(str)!IoError = walk(self.path)
+
+# ---------------------------------------------------------------- temporary files
+
+let mut _counter = 0
+
+## A name that no other file has.
+fn _unique() -> str
+    _counter += 1
+    return f"{pid()}-{unix_nanos().to_radix(36)}-{_counter}"
+
+## The directory for temporary files.
+fn temp_dir() -> str = _system_temp_dir()
+
+## A new, empty directory for temporary files. It is removed by `close`, or
+## at the end of a `with` block.
+struct TempDir
+    path: str
+
+impl TempDir
+    fn new(prefix: str = "axon-") -> TempDir!IoError
+        loop do
+            let path = join(temp_dir(), prefix + _unique())
+            match create_dir(path) do
+                case Ok(_) then return Ok(TempDir{ path: path })
+                case Err(e) then
+                    if e.kind != "already_exists" then return Err(e)
+
+    ## The path of a file in the directory.
+    fn file(self, name: str) -> str = join(self.path, name)
+
+impl TempDir as Closer
+    fn close(self)
+        let _ = remove_all(self.path)
+
+## A new file that is removed by `close`, or at the end of a `with` block.
+@transparent
+struct TempFile
+    file: File
+
+impl TempFile
+    fn new(prefix: str = "axon-") -> TempFile!IoError
+        let path = join(temp_dir(), prefix + _unique())
+        let file = try File.open_with(path, "x+").check()
+        return Ok(TempFile{ file: file })
+
+impl TempFile as Closer
+    fn close(self)
+        self.file.close()
+        let _ = remove_file(self.file.path)
+
+# ---------------------------------------------------------------- buffering
+
+## Reads from another reader in large pieces, and offers operations for lines
+## and exact amounts.
+struct BufReader(T)
+    source: T
+    data: Vec(uint8)
+    pos: int
+    ended: bool
+
+impl[T] BufReader(T)
+    fn new(source: T) -> BufReader(T)
+        return BufReader{ source: source, data: Vec.zeros(0), pos: 0, ended: false }
+
+    ## Gets more data; false at the end.
+    fn _fill(mut self) -> bool!IoError
+        if self.ended then return Ok(false)
+        let mut chunk = Vec.zeros(16384)
+        let n = try self.source.read(mut ref chunk)
+        if self.pos == self.data.len() then
+            self.data.clear()
+            self.pos = 0
+        else if self.pos > 65536 then
+            self.data = self.data[self.pos..]
+            self.pos = 0
+        if n == 0 then self.ended = true else self.data.extend(chunk[0..n])
+        return Ok(n > 0)
+
+    ## Reads one line, without its line ending; `none` at the end.
+    fn read_line(mut self) -> str?!IoError
+        match try self.read_until(10_u8) do
+            case Some(bytes) then
+                let mut n = bytes.len()
+                if n > 0 and bytes[n - 1] == 10 then n -= 1
+                if n > 0 and bytes[n - 1] == 13 then n -= 1
+                return Ok(Some(str.from_utf8_lossy(bytes[0..n])))
+            case None then return Ok(none)
+
+    ## Reads up to and including a byte, or up to the end; `none` at the end.
+    fn read_until(mut self, stop: uint8) -> Vec(uint8)?!IoError
+        let mut from = self.pos
+        loop do
+            if let Some(i) = self.data.index_of(stop, from) then
+                let found = self.data[self.pos..i + 1]
+                self.pos = i + 1
+                return Ok(Some(found))
+            let seen = self.data.len() - self.pos
+            if not (try self._fill()) then
+                if seen == 0 then return Ok(none)
+                let rest = self.data[self.pos..]
+                self.pos = self.data.len()
+                return Ok(Some(rest))
+            from = self.pos + seen
+
+    ## Reads exactly `n` bytes; fails when there are fewer.
+    fn read_exact(mut self, n: int) -> Vec(uint8)!IoError
+        while self.data.len() - self.pos < n do
+            if not (try self._fill()) then
+                return Err(IoError{ kind: "unexpected_end", message: "the data ended too early" })
+        let found = self.data[self.pos..self.pos + n]
+        self.pos += n
+        return Ok(found)
+
+    ## What has been read from the source but not been asked for yet.
+    fn buffered(self) -> Vec(uint8) = self.data[self.pos..]
+
+    ## Goes through the lines: `for line in reader.lines() do`. A failure ends
+    ## the loop; use `read_line` to learn about it.
+    fn lines(self) -> Lines(T) = Lines{ reader: self }
+
+impl[T] BufReader(T) as Reader
+    fn read(mut self, buf: mut ref [uint8]) -> int!IoError
+        if self.pos == self.data.len() and not (try self._fill()) then return Ok(0)
+        let n = min(buf.len(), self.data.len() - self.pos)
+        buf.copy_from(self.data[self.pos..self.pos + n])
+        self.pos += n
+        return Ok(n)
+
+impl[T] BufReader(T) as Closer
+    fn close(self)
+        self.source.close()
+
+struct Lines(T)
+    reader: BufReader(T)
+
+impl[T] Lines(T) as Iterator(str)
+    fn next(mut self) -> str? = self.reader.read_line().unwrap_or(none)
+
+## Collects small pieces of data and writes them in large ones. Call `flush` or
+## `close` at the end.
+struct BufWriter(T)
+    target: T
+    data: Vec(uint8)
+
+impl[T] BufWriter(T)
+    fn new(target: T) -> BufWriter(T) = BufWriter{ target: target, data: Vec.zeros(0) }
+
+impl[T] BufWriter(T) as Writer
+    fn write(mut self, data: any) -> int!IoError
+        self.data.extend(_bytes_of(data))
+        if self.data.len() >= 65536 then try self.flush()
+        return Ok(data.len())
+
+    fn flush(mut self) -> void!IoError
+        if not self.data.is_empty() then
+            try self.target.write_all(self.data)
+            self.data.clear()
+        return self.target.flush()
+
+impl[T] BufWriter(T) as Closer
+    ## Errors get lost here; call `flush` first to see them.
+    fn close(mut self)
+        let _ = self.flush()
+        self.target.close()
+
+## Bytes in memory that can be read and written like a file.
+struct Buffer
+    data: Vec(uint8)
+    pos: int = 0
+
+impl Buffer
+    fn new(data: any = "") -> Buffer = Buffer{ data: _bytes_of(data).to_vec() }
+
+    fn text(self) -> str = str.from_utf8_lossy(self.data)
+
+impl Buffer as Reader
+    fn read(mut self, buf: mut ref [uint8]) -> int!IoError
+        let n = min(buf.len(), self.data.len() - self.pos)
+        buf.copy_from(self.data[self.pos..self.pos + n])
+        self.pos += n
+        return Ok(n)
+
+impl Buffer as Writer
+    fn write(mut self, data: any) -> int!IoError
+        self.data.extend(_bytes_of(data))
+        return Ok(data.len())
+
+impl Buffer as Closer
+    fn close(self)
+        return
+
+# ---------------------------------------------------------------- standard streams
+
+## Standard input.
+struct Stdin
+
+impl Stdin
+    fn new() -> Stdin = Stdin{}
+
+    fn read_line(self) -> str? = read_line()
+
+    ## Everything up to the end of the input.
+    fn read_to_string(self) -> str = _read_input()
+
+    fn is_terminal(self) -> bool = is_terminal(0)
+
+    fn lines(self) -> StdinLines = StdinLines{}
+
+impl Stdin as Reader
+    fn read(self, buf: mut ref [uint8]) -> int!IoError
+        let bytes = _read_stdin(buf.len())
+        buf.copy_from(bytes)
+        return Ok(bytes.len())
+
+struct StdinLines
+
+impl StdinLines as Iterator(str)
+    fn next(mut self) -> str? = read_line()
+
+## Standard output. It shares its buffer with `print`.
+struct Stdout
+
+impl Stdout
+    fn new() -> Stdout = Stdout{}
+
+    fn is_terminal(self) -> bool = is_terminal(1)
+
+impl Stdout as Writer
+    fn write(self, data: any) -> int!IoError =
+        _write(_std(1), data, 0).map_err(e => _failure("write", e))
+
+    fn flush(self) -> void!IoError
+        flush()
+        return Ok(())
+
+## Standard error.
+struct Stderr
+
+impl Stderr
+    fn new() -> Stderr = Stderr{}
+
+    fn is_terminal(self) -> bool = is_terminal(2)
+
+impl Stderr as Writer
+    fn write(self, data: any) -> int!IoError =
+        _write(_std(2), data, 0).map_err(e => _failure("write", e))
+
+fn stdin() -> Stdin = Stdin{}
+
+fn stdout() -> Stdout = Stdout{}
+
+fn stderr() -> Stderr = Stderr{}
+
+# ---------------------------------------------------------------- paths
+
+## Joins parts of a path; an absolute part replaces what comes before it.
+fn join(base: str, part: str) -> str
+    if base.is_empty() or _is_absolute(part) then return part
+    if part.is_empty() then return base
+    return if base.ends_with("/") then base + part else base + "/" + part
+
+fn _is_absolute(path: str) -> bool
+    return path.starts_with("/")
+        or path.starts_with("\\")
+        or (path.len() > 1 and path.byte_at(1) == 58)
+
+## A path of the file system. Both `/` and `\` separate its parts.
+struct Path
+    text: str
+
+impl Path
+    fn new(text: str) -> Path = Path{ text: text }
+
+    ## `Path.new("src").join("main.ax")`
+    fn join(self, part: str) -> Path = Path{ text: join(self.text, part) }
+
+    fn _cut(self) -> int
+        let slash = self.text.rfind("/").unwrap_or(-1)
+        return max(slash, self.text.rfind("\\").unwrap_or(-1))
+
+    ## The directory that contains the path: "a" for "a/b", "." for "b".
+    fn parent(self) -> Path
+        let cut = self._cut()
+        return Path{ text: if cut < 0 then "." else if cut == 0 then "/" else self.text[0..cut] }
+
+    ## The last part.
+    fn file_name(self) -> str = self.text[self._cut() + 1..]
+
+    ## The last part without its extension.
+    fn stem(self) -> str
+        let name = self.file_name()
+        return match name.rfind(".") do
+            case Some(i) if i > 0 then name[0..i]
+            case _ then name
+
+    ## What follows the last dot of the file name, or "".
+    fn extension(self) -> str
+        let name = self.file_name()
+        return match name.rfind(".") do
+            case Some(i) if i > 0 then name[i + 1..]
+            case _ then ""
+
+    ## The same path with another extension: "a.txt" becomes "a.md".
+    fn with_extension(self, extension: str) -> Path
+        let base = self.text[0..self.text.len() - self.file_name().len()] + self.stem()
+        return Path{ text: if extension.is_empty() then base else f"{base}.{extension}" }
+
+    fn is_absolute(self) -> bool = _is_absolute(self.text)
+
+    ## The parts between the separators.
+    fn components(self) -> Vec(str) =
+        self.text.replace("\\", "/").split("/").filter(p => not p.is_empty())
+
+    ## Removes `.` and resolves `..` without looking at the file system.
+    fn normalize(self) -> Path
+        let absolute = self.text.starts_with("/")
+        let mut parts: Vec(str) = []
+        for part in self.components() do
+            if part == "." then continue
+            if part == ".." and not parts.is_empty() and parts.last() != Some("..") then
+                parts.pop()
+            else if part != ".." or not absolute then
+                parts.push(part)
+        let text = parts.join("/")
+        return Path{ text: if absolute then "/" + text else if text.is_empty() then "." else text }
+
+    fn exists(self) -> bool = exists(self.text)
+
+    fn is_file(self) -> bool = is_file(self.text)
+
+    fn is_dir(self) -> bool = is_dir(self.text)
+
+    fn metadata(self) -> Metadata!IoError = metadata(self.text)
+
+    fn read_text(self) -> str!IoError = read_file(self.text)
+
+    fn read_bytes(self) -> Vec(uint8)!IoError = read_bytes(self.text)
+
+    fn write(self, data: any) -> void!IoError = write_file(self.text, data)
+
+    ## The paths of what a directory contains, sorted.
+    fn entries(self) -> Vec(Path)!IoError =
+        list_dir(self.text).map(names => names.map(name => self.join(name)))
+
+    fn remove(self) -> void!IoError = remove_all(self.text)
+
+impl Path as Printable
+    fn print(self) -> str = self.text

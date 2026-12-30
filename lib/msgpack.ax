@@ -1,0 +1,158 @@
+## Reading and writing MessagePack, a compact binary format
+## (https://msgpack.org).
+use serde
+
+## Converts a value to MessagePack. `Vec(uint8)` becomes binary data.
+fn pack(value: any) -> Vec(uint8)
+    let mut out = Vec.zeros(0)
+    _pack(mut ref out, value)
+    return out
+
+fn _number(out: mut ref Vec(uint8), code: int, n: int, size: int)
+    out.push(code as uint8)
+    for i in (0..size).rev() do
+        out.push(((n >> (i * 8)) & 0xff) as uint8)
+
+## Writes the start of something with a length.
+fn _length(out: mut ref Vec(uint8), n: int, short: int, limit: int, codes: (int, int, int))
+    if n < limit then
+        out.push((short + n) as uint8)
+    else if n < 0x100 and codes.0 != 0 then
+        _number(mut ref out, codes.0, n, 1)
+    else if n < 0x10000 then
+        _number(mut ref out, codes.1, n, 2)
+    else
+        _number(mut ref out, codes.2, n, 4)
+
+fn _pack(out: mut ref Vec(uint8), value: any)
+    let T = type_of(value)
+    if T == str then
+        _length(mut ref out, value.len(), 0xa0, 32, (0xd9, 0xda, 0xdb))
+        out.extend(value.bytes())
+    else if T == bool then
+        out.push(if value then 0xc3_u8 else 0xc2_u8)
+    else if value is none or T == void then
+        out.push(0xc0_u8)
+    else if T == uint64 and value > 0x7fffffffffffffff_u64 then
+        _number(mut ref out, 0xcf, value.wrap(int), 8)
+    else if T.kind().contains("int") then
+        let n = value as int
+        if n >= 0 and n < 128 then
+            out.push(n as uint8)
+        else if n < 0 and n >= -32 then
+            out.push((n + 256) as uint8)
+        else if n >= 0 then
+            let size = if n < 0x100 then
+                0
+            else if n < 0x10000 then
+                1
+            else if n < 0x100000000 then
+                2
+            else
+                3
+            _number(mut ref out, 0xcc + size, n, 1 << size)
+        else
+            let size = if n >= -128 then
+                0
+            else if n >= -32768 then
+                1
+            else if n >= -2147483648 then
+                2
+            else
+                3
+            _number(mut ref out, 0xd0 + size, n, 1 << size)
+    else if T == float64 or T == float32 then
+        _number(mut ref out, 0xcb, (value as float64).to_bits().wrap(int), 8)
+    else if T == Vec then
+        if value.is_bytes() then
+            _length(mut ref out, value.len(), 0, 0, (0xc4, 0xc5, 0xc6))
+            out.extend(value)
+            return
+        _length(mut ref out, value.len(), 0x90, 16, (0, 0xdc, 0xdd))
+        for x in value do
+            _pack(mut ref out, x)
+    else if T == Map then
+        _length(mut ref out, value.len(), 0x80, 16, (0, 0xde, 0xdf))
+        for (key, x) in value do
+            _pack(mut ref out, key)
+            _pack(mut ref out, x)
+    else
+        _pack(mut ref out, serde.simplify(value))
+
+## Reads MessagePack data. Binary data becomes a `Vec(uint8)`.
+fn unpack(data: Vec(uint8)) -> any!str
+    let mut p = _Unpacker{ data: data, pos: 0 }
+    let value = try p.value()
+    if p.pos < data.len() then
+        return Err(f"invalid msgpack: {data.len() - p.pos} bytes follow the value")
+    return Ok(value)
+
+## Returns a function that reads MessagePack data as a value of a type.
+fn unpack_as(T: type) -> fn(Vec(uint8)) -> any!str
+    fn read_data(data: Vec(uint8)) -> any!str
+        let value = try unpack(data)
+        return serde.read(T, value).map_err(e => f"invalid msgpack: {e}")
+
+    return read_data
+
+struct _Unpacker
+    data: Vec(uint8)
+    pos: int
+
+impl _Unpacker
+    fn take(mut self, n: int) -> Vec(uint8)!str
+        if n > self.data.len() - self.pos then
+            return Err("invalid msgpack: the data ends too early")
+        self.pos += n
+        return Ok(self.data[self.pos - n..self.pos])
+
+    fn number(mut self, size: int) -> int!str
+        let mut n = 0
+        for b in try self.take(size) do
+            n = (n << 8) | b as int
+        return Ok(n)
+
+    fn text(mut self, n: int) -> any!str
+        return str.from_utf8(try self.take(n)).map_err(e => f"invalid msgpack: {e}")
+
+    fn list(mut self, n: int) -> any!str
+        let mut out = []
+        for _ in 0..n do
+            out.push(try self.value())
+        return Ok(out)
+
+    fn map(mut self, n: int) -> any!str
+        let mut out = {}
+        for _ in 0..n do
+            let key = try self.value()
+            out.insert(key, try self.value())
+        return Ok(out)
+
+    fn value(mut self) -> any!str
+        let c = try self.number(1)
+        if c < 0x80 then return Ok(c)
+        if c < 0x90 then return self.map(c - 0x80)
+        if c < 0xa0 then return self.list(c - 0x90)
+        if c < 0xc0 then return self.text(c - 0xa0)
+        if c >= 0xe0 then return Ok(c - 256)
+        return match c do
+            case 0xc0 then Ok(none)
+            case 0xc2 then Ok(false)
+            case 0xc3 then Ok(true)
+            case 0xc4 | 0xc5 | 0xc6 then self.take(try self.number(1 << (c - 0xc4)))
+            case 0xca then Ok((float32.from_bits((try self.number(4)) as uint32)) as float64)
+            case 0xcb then Ok(float64.from_bits((try self.number(8)).wrap(uint64)))
+            case 0xcc | 0xcd | 0xce then self.number(1 << (c - 0xcc))
+            case 0xcf then self.big()
+            case 0xd0 then self.number(1).map(n => if n >= 0x80 then n - 0x100 else n)
+            case 0xd1 then self.number(2).map(n => if n >= 0x8000 then n - 0x10000 else n)
+            case 0xd2 then self.number(4).map(n => if n >= 0x80000000 then n - 0x100000000 else n)
+            case 0xd3 then self.number(8)
+            case 0xd9 | 0xda | 0xdb then self.text(try self.number(1 << (c - 0xd9)))
+            case 0xdc | 0xdd then self.list(try self.number(2 << (c - 0xdc)))
+            case 0xde | 0xdf then self.map(try self.number(2 << (c - 0xde)))
+            case _ then Err(f"invalid msgpack: the type code 0x{c:02x} is not supported")
+
+    fn big(mut self) -> any!str
+        let n = try self.number(8)
+        return Ok(if n >= 0 then n else n.wrap(uint64))

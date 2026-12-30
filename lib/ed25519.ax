@@ -1,0 +1,259 @@
+## Digital signatures: whoever knows the public key can check that a message
+## comes from the owner of the secret key, and that nobody has changed it.
+##
+##     let key = ed25519.SigningKey.new()
+##     let signature = key.sign("hello")
+##     assert(ed25519.verify("hello", signature, key.public))
+##
+## This is Ed25519 as described by RFC 8032. Signing takes about as long
+## for every message and key, but the interpreter gives no guarantee for that;
+## do not use it where others can measure the time of many signatures.
+use crypto
+
+# Numbers modulo 2^255 - 19 have 16 digits of 16 bits, the lowest one first.
+
+const _D = [
+    0x78a3, 0x1359, 0x4dca, 0x75eb, 0xd8ab, 0x4141, 0x0a4d, 0x0070, 0xe898, 0x7779, 0x4079, 0x8cc7,
+    0xfe73, 0x2b6f, 0x6cee, 0x5203,
+]
+const _D2 = [
+    0xf159, 0x26b2, 0x9b94, 0xebd6, 0xb156, 0x8283, 0x149a, 0x00e0, 0xd130, 0xeef3, 0x80f2, 0x198e,
+    0xfce7, 0x56df, 0xd9dc, 0x2406,
+]
+## The coordinates of the base point.
+const _X = [
+    0xd51a, 0x8f25, 0x2d60, 0xc956, 0xa7b2, 0x9525, 0xc760, 0x692c, 0xdc5c, 0xfdd6, 0xe231, 0xc0a4,
+    0x53fe, 0xcd6e, 0x36d3, 0x2169,
+]
+const _Y = [
+    0x6658, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666,
+    0x6666, 0x6666, 0x6666, 0x6666,
+]
+## A square root of -1.
+const _I = [
+    0xa0b0, 0x4a0e, 0x1b27, 0xc4ee, 0xe478, 0xad2f, 0x1806, 0x2f43, 0xd7a7, 0x3dfb, 0x0099, 0x2b4d,
+    0xdf0b, 0x4fc1, 0x2480, 0x2b83,
+]
+## The order of the base point, in bytes.
+const _L = [
+    0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
+]
+
+fn _zero() -> Vec(int) = [0; 16]
+
+fn _one() -> Vec(int)
+    let mut n = [0; 16]
+    n[0] = 1
+    return n
+
+## Moves what does not fit into 16 bits on to the next digit.
+fn _carry(o: mut ref Vec(int))
+    for i in 0..16 do
+        o[i] += 65536
+        let c = o[i] >> 16
+        if i < 15 then
+            o[i + 1] += c - 1
+        else
+            o[0] += 38 * (c - 1)
+        o[i] -= c << 16
+
+fn _add(a: Vec(int), b: Vec(int)) -> Vec(int) = a.zip(b).map(p => p.0 + p.1)
+
+fn _sub(a: Vec(int), b: Vec(int)) -> Vec(int) = a.zip(b).map(p => p.0 - p.1)
+
+fn _mul(a: Vec(int), b: Vec(int)) -> Vec(int)
+    let mut t = [0; 31]
+    for i in 0..16 do
+        let x = a[i]
+        if x == 0 then continue
+        for j in 0..16 do t[i + j] += x * b[j]
+    for i in 0..15 do t[i] += 38 * t[i + 16]
+    let mut o = t.take(16)
+    _carry(mut ref o)
+    _carry(mut ref o)
+    return o
+
+## a to the power of p - 2, which is 1 / a.
+fn _invert(a: Vec(int)) -> Vec(int)
+    let mut c = a
+    for i in 0..254 do
+        c = _mul(c, c)
+        let bit = 253 - i
+        if bit != 2 and bit != 4 then c = _mul(c, a)
+    return c
+
+## a to the power of (p - 5) / 8, for square roots.
+fn _power(a: Vec(int)) -> Vec(int)
+    let mut c = a
+    for i in 0..251 do
+        c = _mul(c, c)
+        if 250 - i != 1 then c = _mul(c, a)
+    return c
+
+## The 32 bytes of a number between 0 and p - 1.
+fn _to_bytes(n: Vec(int)) -> Vec(uint8)
+    let mut t = n.clone()
+    for _ in 0..3 do _carry(mut ref t)
+    for _ in 0..2 do
+        let mut m = [0; 16]
+        m[0] = t[0] - 0xffed
+        for i in 1..15 do
+            m[i] = t[i] - 0xffff - (m[i - 1] >> 16 & 1)
+            m[i - 1] = m[i - 1] & 0xffff
+        m[15] = t[15] - 0x7fff - (m[14] >> 16 & 1)
+        let is_smaller = m[15] >> 16 & 1 == 1
+        m[14] = m[14] & 0xffff
+        if not is_smaller then t = m
+    let mut out: Vec(uint8) = []
+    for digit in t do
+        out.push((digit & 255) as uint8)
+        out.push((digit >> 8 & 255) as uint8)
+    return out
+
+fn _from_bytes(b: Vec(uint8)) -> Vec(int)
+    let mut o = (0..16).map(i => b[2 * i] as int | (b[2 * i + 1] as int) << 8)
+    o[15] = o[15] & 0x7fff
+    return o
+
+fn _is_equal(a: Vec(int), b: Vec(int)) -> bool = _to_bytes(a) == _to_bytes(b)
+
+fn _is_odd(a: Vec(int)) -> bool = _to_bytes(a)[0] & 1 == 1_u8
+
+# Points on the curve have four coordinates: X, Y, Z, T.
+
+struct _Point
+    x: Vec(int)
+    y: Vec(int)
+    z: Vec(int)
+    t: Vec(int)
+
+fn _add_points(p: _Point, q: _Point) -> _Point
+    let a = _mul(_sub(p.y, p.x), _sub(q.y, q.x))
+    let b = _mul(_add(p.x, p.y), _add(q.x, q.y))
+    let c = _mul(_mul(p.t, q.t), _D2)
+    let z = _mul(p.z, q.z)
+    let d = _add(z, z)
+    let e = _sub(b, a)
+    let f = _sub(d, c)
+    let g = _add(d, c)
+    let h = _add(b, a)
+    return _Point{ x: _mul(e, f), y: _mul(h, g), z: _mul(g, f), t: _mul(e, h) }
+
+fn _multiply(point: _Point, scalar: Vec(uint8)) -> _Point
+    let mut p = _Point{ x: _zero(), y: _one(), z: _one(), t: _zero() }
+    let mut q = point
+    for i in 0..256 do
+        let bit = scalar[(255 - i) / 8] >> ((255 - i) & 7) & 1 == 1_u8
+        if bit then (p, q) = (q, p)
+        q = _add_points(q, p)
+        p = _add_points(p, p)
+        if bit then (p, q) = (q, p)
+    return p
+
+fn _multiply_base(scalar: Vec(uint8)) -> _Point =
+    _multiply(_Point{ x: _X, y: _Y, z: _one(), t: _mul(_X, _Y) }, scalar)
+
+fn _pack(p: _Point) -> Vec(uint8)
+    let z = _invert(p.z)
+    let mut out = _to_bytes(_mul(p.y, z))
+    if _is_odd(_mul(p.x, z)) then out[31] = out[31] ^ 128
+    return out
+
+## The point with the opposite sign, or none if the bytes are not on the curve.
+fn _unpack_negative(bytes: Vec(uint8)) -> _Point?
+    let y = _from_bytes(bytes)
+    let square = _mul(y, y)
+    let num = _sub(square, _one())
+    let den = _add(_one(), _mul(square, _D))
+    let den2 = _mul(den, den)
+    let den4 = _mul(den2, den2)
+    let mut t = _mul(_mul(_mul(den4, den2), num), den)
+    t = _mul(_mul(_mul(_power(t), num), den), den)
+    let mut x = _mul(t, den)
+    if not _is_equal(_mul(_mul(x, x), den), num) then x = _mul(x, _I)
+    if not _is_equal(_mul(_mul(x, x), den), num) then return none
+    if _is_odd(x) == (bytes[31] >> 7 == 1_u8) then x = _sub(_zero(), x)
+    return Some(_Point{ x: x, y: y, z: _one(), t: _mul(x, y) })
+
+## A number of up to 64 bytes modulo the order of the base point.
+fn _modulo_order(number: Vec(int)) -> Vec(uint8)
+    let mut x = number.clone()
+    let mut i = 63
+    while i >= 32 do
+        let mut c = 0
+        for j in i - 32..i - 12 do
+            x[j] += c - 16 * x[i] * _L[j - (i - 32)]
+            c = (x[j] + 128) >> 8
+            x[j] -= c << 8
+        x[i - 12] += c
+        x[i] = 0
+        i -= 1
+    let mut c = 0
+    let top = x[31] >> 4
+    for j in 0..32 do
+        x[j] += c - top * _L[j]
+        c = x[j] >> 8
+        x[j] = x[j] & 255
+    for j in 0..32 do x[j] -= c * _L[j]
+    let mut out: Vec(uint8) = []
+    for j in 0..32 do
+        x[j + 1] += x[j] >> 8
+        out.push((x[j] & 255) as uint8)
+    return out
+
+fn _hash_number(parts: Vec(Vec(uint8))) -> Vec(uint8) =
+    _modulo_order(crypto.sha512(parts.flatten()).map(b => b as int))
+
+fn _bytes(data: any) -> Vec(uint8) = if type_of(data) == str then data.bytes() else data
+
+struct SigningKey
+    ## What has to be kept secret: 32 random bytes.
+    seed: Vec(uint8)
+    public: Vec(uint8)
+
+impl SigningKey
+    ## Makes a new key, or the one that belongs to a seed.
+    fn new(seed: Vec(uint8)? = none) -> SigningKey
+        let seed = seed.unwrap_or_else(() => crypto.random_bytes(32))
+        assert(seed.len() == 32, "the seed of a key has 32 bytes")
+        return SigningKey{ seed: seed, public: _pack(_multiply_base(_expand(seed).0)) }
+
+    ## The signature, which has 64 bytes.
+    fn sign(self, message: any) -> Vec(uint8)
+        let data = _bytes(message)
+        let (scalar, prefix) = _expand(self.seed)
+        let r = _hash_number([prefix, data])
+        let start = _pack(_multiply_base(r))
+        let h = _hash_number([start, self.public, data])
+        let mut x = [0; 64]
+        for i in 0..32 do x[i] = r[i] as int
+        for i in 0..32 do
+            for j in 0..32 do x[i + j] += (h[i] as int) * (scalar[j] as int)
+        return start.concat(_modulo_order(x))
+
+fn _expand(seed: Vec(uint8)) -> (Vec(uint8), Vec(uint8))
+    let mut d = crypto.sha512(seed)
+    d[0] = d[0] & 248
+    d[31] = d[31] & 127 | 64
+    return (d.take(32), d.skip(32))
+
+## Was the message signed with the secret key that belongs to a public key?
+fn verify(message: any, signature: Vec(uint8), public: Vec(uint8)) -> bool
+    if signature.len() != 64 or public.len() != 32 then return false
+    # a second valid signature could be made from each one by adding the order
+    let s = signature.skip(32)
+    if not _is_below_order(s) then return false
+    let q = match _unpack_negative(public) do
+        case Some(q) then q
+        case None then return false
+    let h = _hash_number([signature.take(32), public, _bytes(message)])
+    # nothing here is a secret
+    let expected = _pack(_add_points(_multiply(q, h), _multiply_base(s)))
+    return expected == signature.take(32) # axlint: allow W065
+
+fn _is_below_order(s: Vec(uint8)) -> bool
+    for i in 0..32 do
+        let (mine, limit) = (s[31 - i] as int, _L[31 - i])
+        if mine != limit then return mine < limit
+    return false

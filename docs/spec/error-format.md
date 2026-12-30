@@ -1,54 +1,69 @@
-# AXON Diagnostic Format
+# Messages About Programs
 
-Every diagnostic has:
+A message about a mistake in a program has a code that never changes its meaning,
+a title, a description, the place with the line of the program, and help if there
+is an idea what was meant:
 
-- A stable code: `E001` through `E999` for errors, `W001` and above for
-  warnings, `I001` and above for informational lints.
-- A title.
-- A primary source span.
-- Optional secondary spans.
-- A plain-language explanation.
-- At least one concrete help message when a fix is known.
-- A documentation link.
-
-Example:
-
-```text
-error[E042]: cannot mutably borrow `counter` while it is shared
-  --> src/main.ax:15:5
-   |
-12 |     let view = ref counter
-   |                    ------- shared borrow starts here
-15 |     counter = counter + 1
-   |     ^^^^^^^ mutable borrow occurs here
-16 |     println(view)
-   |             ---- shared borrow later used here
-   |
-   = help: move the mutation after the last use of `view`
-   = see: https://m5rcel.neocities.org/axon/errors/E042.xhtml
+```axon
+fn main()
+    let count = 5
+    println(cuont)
 ```
 
-## Initial Diagnostic Catalog
+```output
+error[E100]: unknown symbol
+   = unknown name `cuont`
+  --> main.ax:3:13
+3 |     println(cuont)
+                ^^^^^
+   = help: did you mean `count`?
+   = see: https://m5rcel.neocities.org/axon/errors/E100.xhtml
+```
 
-The full catalog contains 200 compile-time diagnostics. Codes are grouped by
-compiler phase so tooling can filter and present them predictably.
+Lines and columns count from 1, and columns count characters. Messages go to the
+standard error output, sorted by place, and in color on a terminal (the variable
+`NO_COLOR` turns this off).
 
-| Range | Phase |
-| --- | --- |
-| `E001`-`E049` | Lexing and source text |
-| `E050`-`E099` | Parsing and grammar |
-| `E100`-`E149` | Name resolution and modules |
-| `E150`-`E249` | Type checking |
-| `E250`-`E329` | Traits and generics |
-| `E330`-`E399` | Pattern matching |
-| `E400`-`E499` | Ownership and borrowing |
-| `E500`-`E579` | Const evaluation |
-| `E580`-`E649` | Unsafe and FFI |
-| `E650`-`E749` | Code generation and linking |
-| `E750`-`E849` | Packages and manifests |
-| `E850`-`E929` | Toolchain integration |
-| `E930`-`E999` | Reserved for future stable errors |
+Warnings of `axlint` look the same and start with `warning[W…]`. `axlint --json`
+writes them as JSON.
 
-The catalog generator expands this table into per-code pages in the
-documentation site during the documentation phase. The stable range assignment
-is part of the language specification.
+## Codes
+
+| Codes | About |
+|---|---|
+| `E001`–`E049` | the text of a program: characters, numbers, indentation |
+| `E050`–`E099` | syntax |
+| `E100`–`E109` | names |
+| `E110`–`E199` | types, and rules for certain statements |
+| `E200`–`E299` | modules |
+| `E800`–`E899` | limits of the interpreter |
+| `W001`–`W009` | formatting |
+| `W010`–`W019` | names that are not written as usual |
+| `W020`–`W029` | probable mistakes |
+| `W030`–`W039` | code that could be simpler |
+| `W040`–`W049` | code that could be faster |
+| `W060`–`W069` | security |
+
+[errors.md](../errors.md) describes all of them with examples; `axc explain E110`
+shows the same on the command line. A code is not used again when its rule is
+removed.
+
+## Failures while a program runs
+
+A panic shows its message and the calls that led there, the innermost first:
+
+```axon
+fn average(values: Vec(int)) -> int = values.sum() / values.len()
+
+fn main()
+    println(average([]))
+```
+
+```output
+axon: panic: integer division by zero
+  at average (main.ax:1:39)
+  at main (main.ax:4:13)
+```
+
+The exit status is 101 then. If `main` returns an `Err`, the program writes
+`error: ` and the error, and ends with status 1.

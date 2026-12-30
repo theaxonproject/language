@@ -1,0 +1,411 @@
+## Modules that need other programs, a network, or known results: archives,
+## signatures, web servers, and versions.
+use axstd.cli
+use axstd.cli.{ App }
+use axstd.crypto
+use axstd.crypto.{ hex_decode, hex_encode }
+use axstd.ed25519
+use axstd.gzip
+use axstd.http.{ HttpClient, HttpServer, Response, Router }
+use axstd.io
+use axstd.io.{ BufReader, TempDir }
+use axstd.json
+use axstd.markdown
+use axstd.net.{ TcpListener, TcpStream, UdpSocket }
+use axstd.process
+use axstd.process.{ Command }
+use axstd.random.{ Rng }
+use axstd.runtime
+use axstd.semver.{ Requirement, Version }
+use axstd.tar
+use axstd.tar.{ Entry, EntryKind }
+use axstd.test.{ expect }
+use axstd.time.{ Duration }
+use axstd.url
+use axstd.url.{ Url }
+use support.{ panic_of }
+
+# ---------------------------------------------------------------- archives
+
+@test
+fn compressed_data_comes_back()
+    let mut rng = Rng.new(7)
+    for n in [0, 1, 3, 257, 258, 1000, 65536, 100000] do
+        let noise = rng.bytes(n)
+        for data in [noise, Vec.zeros(n), noise.map(b => b & 3_u8)] do
+            for level in [0, 1, 6, 9] do
+                assert(
+                    gzip.inflate(gzip.deflate(data, level)).unwrap() == data,
+                    f"{n} bytes, level {level}",
+                )
+            assert(gzip.zlib_decompress(gzip.zlib_compress(data)).unwrap() == data)
+    assert_eq((gzip.crc32("123456789"), gzip.adler32("Wikipedia")), (0xcbf43926, 0x11e60398))
+
+@test
+fn damaged_archives_are_recognized()
+    let text = "hello hello hello hello"
+    let packed = gzip.compress(text)
+    assert_eq(
+        (gzip.decompress_text(packed), gzip.decompress(packed.concat(packed)).unwrap().len()),
+        (Ok(text), 46),
+    )
+    assert(gzip.decompress(packed, 10).is_err()) # more than allowed
+    for i in 0..packed.len() do
+        let mut bad = packed.clone()
+        bad[i] = bad[i] ^ 255_u8
+        match gzip.decompress(bad) do
+            case Ok(_data) then assert(i < 10, f"byte {i}") # only the header does not matter
+            case Err(_) then ()
+        assert(gzip.decompress(packed.take(i)).is_err())
+
+@test
+fn gzip_understands_this()
+    if Command.new("gzip").arg("--version").output().is_err() then return
+    let dir = TempDir.new().unwrap()
+    let text = "some text\n".repeat(1000)
+    io.write_file(dir.file("a.gz"), gzip.compress(text)).unwrap()
+    assert_eq(Command.new("gzip").args(["-dc", dir.file("a.gz")]).output().unwrap().stdout, text)
+    io.write_file(dir.file("b"), text).unwrap()
+    Command.new("gzip").arg(dir.file("b")).run().unwrap()
+    assert_eq(gzip.decompress_text(io.read_bytes(dir.file("b.gz")).unwrap()), Ok(text))
+    dir.close()
+
+@test
+fn tar_archives()
+    let long = "very_long_directory_name/".repeat(6) + "ä.txt"
+    let entries = [
+        Entry.file("a.txt", "hello\n"),
+        Entry.file("bin/run", "#!/bin/sh\necho hi\n", 0o755),
+        Entry{ name: "dir", kind: EntryKind.Dir, mode: 0o755 },
+        Entry.file(long, "x".repeat(2000)),
+    ]
+    let data = tar.pack(entries)
+    assert_eq(tar.unpack(data).unwrap().map(e => (e.name.trim_end("/"), e.data.len(), e.kind)), [
+        ("a.txt", 6, EntryKind.File),
+        ("bin/run", 18, EntryKind.File),
+        ("dir", 0, EntryKind.Dir),
+        (long, 2000, EntryKind.File),
+    ])
+    let dir = TempDir.new().unwrap()
+    tar.extract(data, dir.file("out")).unwrap()
+    assert_eq(io.read_file(dir.file("out/a.txt")), Ok("hello\n"))
+    if process.platform() != "windows" then
+        assert_eq(io.metadata(dir.file("out/bin/run")).unwrap().mode & 0o777, 0o755)
+        # the program of the system reads it, and the other way round
+        io.write_file(dir.file("x.tar"), data).unwrap()
+        assert_eq(Command.new("tar").args(["xf", dir.file("x.tar"), "-C", dir.path]).run(), Ok(0))
+        assert_eq(io.read_file(dir.file(long)).unwrap().len(), 2000)
+        Command.new("tar")
+            .args(["czf", dir.file("y.tgz"), "-C", dir.path, "a.txt", long])
+            .run()
+            .unwrap()
+        let back = tar.unpack(gzip.decompress(io.read_bytes(dir.file("y.tgz")).unwrap()).unwrap())
+        assert_eq(back.unwrap().map(e => e.name), ["a.txt", long])
+    dir.close()
+
+@test
+fn tar_archives_cannot_leave_their_directory()
+    let dir = TempDir.new().unwrap()
+    let out = dir.file("out")
+    for bad in [
+        [Entry.file("../evil", "x")],
+        [Entry.file("/evil", "x")],
+        [Entry.file("a/../../evil", "x")],
+        [Entry{ name: "l", kind: EntryKind.Symlink, target: "../.." }],
+        [Entry{ name: "l", kind: EntryKind.Symlink, target: "/etc" }],
+        [Entry{ name: "l", kind: EntryKind.Symlink, target: "dir" }, Entry.file("l/x", "y")],
+    ] do
+        assert(tar.extract(tar.pack(bad), out).is_err(), f"{bad}")
+    assert(not io.exists(dir.file("evil")))
+    assert(tar.unpack([1_u8; 512]).is_err())
+    dir.close()
+
+# ---------------------------------------------------------------- hashes and signatures
+
+@test
+fn hashes()
+    assert_eq(
+        crypto.sha256_hex("abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    )
+    assert_eq(hex_encode(crypto.md5("")), "d41d8cd98f00b204e9800998ecf8427e") # axlint: allow W062
+    assert_eq(hex_encode(crypto.sha1("abc")), "a9993e364706816aba3e25717850c26c9cd0d89d") # axlint: allow W062
+    assert_eq(hex_encode(crypto.sha512("abc")).slice(0..16), "ddaf35a193617aba")
+    assert_eq(
+        hex_encode(crypto.hmac_sha256("key", "The quick brown fox jumps over the lazy dog")),
+        "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8",
+    )
+    assert_eq(
+        hex_encode(crypto.pbkdf2_sha256("password", "salt", 2)),
+        "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43",
+    )
+    for (text, coded) in [
+        ("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg=="),
+    ] do
+        assert_eq(crypto.base64_encode(text), coded)
+        assert_eq(crypto.base64_decode(coded).unwrap(), text.bytes())
+    assert((crypto.base64_decode("Z").is_err() and hex_decode("0g").is_err()))
+    assert_ne(crypto.random_bytes(16), crypto.random_bytes(16))
+
+@test
+fn signatures()
+    # from RFC 8032
+    let key = ed25519.SigningKey.new(
+        hex_decode("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb").unwrap(),
+    )
+    assert_eq(
+        hex_encode(key.public), "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+    )
+    let signature = key.sign([0x72_u8])
+    assert_eq(
+        hex_encode(signature),
+        "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
+    )
+    assert(ed25519.verify([0x72_u8], signature, key.public))
+    assert(not ed25519.verify([0x73_u8], signature, key.public))
+    let mut wrong = signature.clone()
+    wrong[5] = wrong[5] ^ 1_u8
+    assert(not ed25519.verify([0x72_u8], wrong, key.public))
+
+# ---------------------------------------------------------------- versions
+
+@test
+fn order_of_versions()
+    let names = [
+        "1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta", "1.0.0-beta.2",
+        "1.0.0-beta.11", "1.0.0-rc.1", "1.0.0", "1.0.1", "1.10.0", "2.0.0",
+    ]
+    let order = names.map(t => Version.parse(t).unwrap())
+    assert_eq(order.reverse().sort(), order)
+    assert_eq(["1.2.3", "1.2.3-beta.1+x"].map(t => Version.parse(t).is_ok()), [true, true])
+    assert_eq(
+        ["1.2", "01.2.3", "a", "", "1.2.3-", "1.2.3.4"].filter(t => Version.parse(t).is_ok()), [],
+    )
+
+@test
+fn requirements_for_versions()
+    let versions = [
+        "0.3.0", "0.3.1", "0.4.0", "1.0.0", "1.2.3", "1.2.4", "1.3.0", "2.0.0-rc.1", "2.0.0",
+    ]
+    for (text, wanted) in [
+        ("1.2", ["1.2.3", "1.2.4", "1.3.0"]),
+        ("^1.2.4", ["1.2.4", "1.3.0"]),
+        ("0.3", ["0.3.0", "0.3.1"]),
+        ("~1.2", ["1.2.3", "1.2.4"]),
+        ("=1.2.3", ["1.2.3"]),
+        (">=1.2.4, <2", ["1.2.4", "1.3.0"]),
+        (">=2.0.0-rc.1", ["2.0.0-rc.1", "2.0.0"]),
+        ("*", ["0.3.0", "0.3.1", "0.4.0", "1.0.0", "1.2.3", "1.2.4", "1.3.0", "2.0.0"]),
+    ] do
+        let r = Requirement.parse(text).unwrap()
+        assert_eq(versions.filter(v => r.matches(Version.parse(v).unwrap())), wanted, text)
+    assert(Requirement.parse("x").is_err())
+
+# ---------------------------------------------------------------- addresses and connections
+
+@test
+fn addresses()
+    let u = Url.parse("https://user:pa%40ss@Example.com:8443/a/b/c?x=1#frag").unwrap()
+    assert_eq(
+        (u.host, u.port, u.password, u.target()), ("example.com", 8443, "pa@ss", "/a/b/c?x=1"),
+    )
+    let base = Url.parse("http://a.b/c/d").unwrap()
+    assert_eq(["e", "/e", "../e?y=2", "?z", "//o.org/x"].map(l =>
+        base.join(l).unwrap().to_string()), [
+        "http://a.b/c/e",
+        "http://a.b/e",
+        "http://a.b/e?y=2",
+        "http://a.b/c/d?z",
+        "http://o.org/x",
+    ])
+    assert((Url.parse("nope").is_err() and Url.parse("http://h:99999").is_err()))
+    assert_eq(
+        (url.encode("a b/ü"), url.decode("a%20b%2f%C3%BC%zz")), ("a%20b%2F%C3%BC", "a b/ü%zz"),
+    )
+    assert_eq(url.parse_query("a=1&b=x+y&c"), [("a", "1"), ("b", "x y"), ("c", "")])
+
+@test
+fn tcp_connections()
+    let listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    task do
+        for s in listener.incoming() do
+            let mut buf = Vec.zeros(16)
+            loop do
+                let n = s.read(mut ref buf).unwrap_or(0)
+                if n == 0 then break
+                s.write_all(buf[0..n]).unwrap()
+            s.close()
+    let c = TcpStream.connect(listener.local_addr()).unwrap()
+    c.write_all("hello over tcp, longer than the buffer").unwrap()
+    c.shutdown()
+    assert_eq(c.read_all_text(), Ok("hello over tcp, longer than the buffer"))
+    c.close()
+    listener.close()
+    assert(TcpStream.connect(listener.local_addr()).is_err())
+
+@test
+fn udp_messages()
+    let a = UdpSocket.bind("127.0.0.1:0").unwrap()
+    let b = UdpSocket.bind("127.0.0.1:0").unwrap()
+    a.send_to("ping", b.local_addr()).unwrap()
+    let (data, from) = b.recv_from().unwrap()
+    assert_eq((str.from_utf8(data), from), (Ok("ping"), a.local_addr()))
+    assert_eq(b.recv_from(Some(Duration.from_millis(5))).unwrap_err().kind, "timed_out")
+
+# ---------------------------------------------------------------- the web
+
+struct Order
+    item: str
+    count: int = 1
+
+fn _router(dir: str) -> Router
+    return Router
+        .new()
+        .get("/", _ => "root")
+        .get("/hello/:name", req => Response.text(f"Hello, {req.param("name")}! {req.query}"))
+        .post("/orders", req => match req.json_as(Order) do
+            case Ok(order) then Response.json(order, 201)
+            case Err(message) then Response.text(message, 400))
+        .get("/data", _ => { "a": [1, 2] })
+        .get("/moved", _ => Response.redirect("/hello/moved"))
+        .get("/panic", _ => panic("oh no"))
+        .put("/size", req => req.bytes.len().to_string())
+        .files("/files", dir)
+        .middleware((req, next) => next(req).header("X-Path", req.path))
+
+@test
+fn requests_and_answers()
+    let dir = TempDir.new().unwrap()
+    io.write_file(dir.file("a.txt"), "a file").unwrap()
+    let mut errors: Vec(str) = []
+    let mut server = HttpServer.new(_router(dir.path))
+        .bind("127.0.0.1:0")
+        .on_error(e => errors.push(f"{e}"))
+    server.start().unwrap()
+    let base = f"http://{server.local_addr()}"
+    let client = HttpClient.new()
+    let get = (path: str) =>
+        client.get(base + path).unwrap()
+    assert_eq((get("/").body, get("/").headers.get("x-path")), ("root", Some("/")))
+    assert_eq(get("/hello/w%C3%B6rld?a=1").body, "Hello, wörld! {a: 1}")
+    assert_eq(get("/data").json(), Ok({ "a": [1, 2] }))
+    assert_eq((get("/moved").body, get("/moved").url), ("Hello, moved! {}", base + "/hello/moved"))
+    assert_eq((get("/nope").status.code, get("/orders").status.code), (404, 405))
+    assert_eq((get("/panic").status.code, not errors.is_empty()), (500, true))
+    assert_eq((get("/files/a.txt").body, get("/files/../a.txt").status.code), ("a file", 404))
+    assert_eq(get("/files/a.txt").headers.get("Content-Type"), Some("text/plain; charset=utf-8"))
+    let made = client.post(base + "/orders", Order{ item: "tea" }).unwrap()
+    assert_eq((made.status.code, made.body), (201, "{\"item\":\"tea\",\"count\":1}"))
+    assert_eq(client.post(base + "/orders", { "count": 1 }).unwrap().status.code, 400)
+    assert_eq(client.put(base + "/size", "x".repeat(300000)).unwrap().body, "300000")
+    let head = client.head(base + "/data").unwrap()
+    assert_eq((head.body, head.headers.get("content-length")), ("", Some("11")))
+    # many at the same time
+    let answers = (0..50)
+        .map(i => task do client.get(f"{base}/hello/{i}").unwrap().body)
+        .map(t => t.join())
+    assert_eq(answers[49], "Hello, 49! {}")
+    server.stop()
+    dir.close()
+
+@test
+fn nonsense_is_refused()
+    let mut server = HttpServer.new(_ => "ok").bind("127.0.0.1:0").max_body(100)
+    server.start().unwrap()
+    let ask = (text: str) => _ask(server.local_addr(), text)
+    assert_eq(ask("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"), "HTTP/1.1 200 OK")
+    assert_eq(ask("nonsense\r\n\r\n"), "HTTP/1.1 400 Bad Request")
+    assert_eq(
+        ask("POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello"),
+        "HTTP/1.1 400 Bad Request",
+    )
+    assert_eq(
+        ask("POST / HTTP/1.1\r\nContent-Length: 1000\r\n\r\n"), "HTTP/1.1 413 Content Too Large",
+    )
+    server.stop()
+
+fn _ask(address: str, text: str) -> str
+    let c = TcpStream.connect(address).unwrap()
+    c.write_all(text).unwrap()
+    return c.read_all_text().unwrap().lines()[0]
+
+# ---------------------------------------------------------------- Markdown
+
+@test
+fn markdown_becomes_html()
+    let page = markdown.to_html("# Title *x*\n\nText with `a < b` and **bold**, [a link](https://x.org) and\n[bad](javascript:alert).\n\n- one\n- two\n    - inner\n\n1. first\n\n> quote\n\n| A | B |\n| --- | ---: |\n| 1 | 2 |\n\n```\nx < y\n```\n")
+    for part in [
+        "<em>x</em></h1>", "<code>a &lt; b</code>", "<strong>bold</strong>",
+        "<a href=\"https://x.org\">a link</a>", "<li>one</li>", "<ol>", "<blockquote>", "<th",
+        "x &lt; y",
+    ] do
+        assert(page.contains(part), f"{part} is missing in\n{page}")
+    assert(not page.contains("href=\"javascript"))
+
+# ---------------------------------------------------------------- other programs
+
+@test
+fn other_programs()
+    if process.platform() == "windows" then return
+    let out = Command.new("sh")
+        .args(["-c", "cat; echo err >&2; exit 3"])
+        .stdin("input")
+        .output()
+        .unwrap()
+    assert_eq((out.status, out.stdout, out.stderr, out.success()), (3, "input", "err\n", false))
+    assert_eq(
+        Command.new("sh").args(["-c", "echo $FOO"]).env("FOO", "bar").output().unwrap().stdout,
+        "bar\n",
+    )
+    assert(Command.new("no-such-program-here").output().is_err())
+
+@test
+fn conversations_with_programs()
+    # the program can do something else while it waits for the next line
+    let program = "task do\n    loop do sleep(1)\nwhile let Some(l) = read_line() do println(l.to_upper())"
+    let child = Command.new(runtime.executable()).args(["axc", "-e", program]).spawn().unwrap()
+    let mut out = BufReader.new(child.stdout.unwrap())
+    for text in ["one", "two"] do
+        child.stdin.unwrap().write_all(text + "\n").unwrap()
+        assert_eq(out.read_line(), Ok(Some(text.to_upper())))
+    assert_eq(child.try_wait(), none)
+    child.stdin.unwrap().close()
+    assert_eq((out.read_line(), child.wait()), (Ok(none), 0))
+
+# ---------------------------------------------------------------- command lines
+
+@test
+fn command_lines()
+    let app = App
+        .new(name: "greet", version: "1.0.0", about: "Says hello")
+        .arg("name", help: "Whom to greet")
+        .arg("rest", help: "More", many: true, required: false)
+        .option("times", short: "n", help: "How often", default: "1")
+        .option("mode", help: "How", values: ["a", "b"])
+        .flag("loud", short: "l", help: "In capital letters")
+    let m = app.parse_from(["bob", "-n5", "-l", "x", "--mode=a", "--", "-z"]).unwrap()
+    assert_eq(
+        (m.value("name"), m.value_as("times", int), m.values("rest")),
+        (Ok("bob"), Ok(5), ["x", "-z"]),
+    )
+    assert_eq((m.flag("loud"), m.get("mode"), m.count("loud")), (true, Some("a"), 1))
+    for (args, message) in [
+        ([], "the argument <name> is missing"),
+        (["a", "--lod"], "did you mean"),
+        (["a", "--mode", "c"], "c"),
+        (["a", "--times"], "--times"),
+    ] do
+        expect(app.parse_from(args)).to_be_err(message)
+    expect(app.help()).to_contain("--times")
+    assert_eq(cli.style("x", "red").contains("x"), true)
+
+# ---------------------------------------------------------------- expectations
+
+@test
+fn expectations()
+    expect([1, 2]).to_contain(2)
+    expect("abc").to_match("^a.c$")
+    expect(() => panic("oh no")).to_panic("oh")
+    expect(3).not().to_be(4)
+    expect(json.parse("{")).to_be_err()
+    assert(panic_of(() => expect(3).to_be(4)).contains("4"))

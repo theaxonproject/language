@@ -1,0 +1,156 @@
+## Runs every program in examples/.
+use axstd.http.{ HttpClient, HttpServer, Request, Response }
+use axstd.io
+use axstd.io.{ TempDir }
+use axstd.json
+use axstd.net.{ TcpStream }
+use axstd.process.{ Child, Command }
+use axstd.runtime
+use axstd.test.{ expect }
+use support.{ examples, tool }
+
+fn _path(name: str) -> str = io.join(examples(), f"{name}.ax")
+
+fn _output(name: str, args: Vec(str) = [], files: Map(str, str) = {}) -> str
+    let dir = TempDir.new().unwrap()
+    defer dir.close()
+    for (file, text) in files do io.write_file(dir.file(file), text).unwrap()
+    let out = tool("axc", ["run", _path(name)].concat(args), dir: dir.path)
+    if not out.success() then panic(f"{name} failed: {out.stdout}{out.stderr}")
+    return out.stdout
+
+@test
+fn all_examples_are_correct()
+    let files = io.list_dir(examples()).unwrap().filter(f => f.ends_with(".ax"))
+    assert_eq(files.len(), 13)
+    let out = tool("axc", ["check"].concat(files.map(f => io.join(examples(), f))))
+    assert(out.success(), out.stderr)
+
+@test
+fn small_examples()
+    assert_eq(_output("01_hello"), "Hello, World\n")
+    assert_eq(_output("02_fizzbuzz").lines().skip(9).take(6), [
+        "Buzz", "11", "Fizz", "13", "14", "FizzBuzz",
+    ])
+    assert_eq(_output("03_fibonacci"), "recursive: 55\niterative: 55\n")
+    assert_eq(
+        _output("05_json_file", files: { "config.json": "{\"name\":\"axon\"}" }), "name: axon\n",
+    )
+    assert_eq(_output("06_concurrent_tasks").lines().sort(), [
+        "worker 1 done", "worker 2 done", "worker 3 done",
+    ])
+    assert_eq(
+        _output("07_cli_tool", args: ["input.txt"], files: { "input.txt": "a\nb\nc\n" }),
+        "input.txt: 4\n",
+    )
+    assert_eq(_output("09_struct_trait"), "Circle(radius: 4.0)\narea: 50.26548245743669\n")
+    assert_eq(
+        _output("10_error_chain", files: { "server.json": "{\"name\":\"svc\",\"port\":8080}" }),
+        "starting svc on 8080\n",
+    )
+    expect(_output("12_inventory")).to_contain("inventory value: 186.0")
+    expect(_output("13_testing")).to_contain("Fizz 13 14 FizzBuzz")
+
+@test
+fn tests_in_an_example()
+    let out = tool("axc", ["test", _path("13_testing")])
+    expect(out.stdout).to_contain("3 passed; 0 failed")
+
+@test
+fn a_request()
+    # the example asks a server on the internet; this one stands in for it
+    let mut server = HttpServer.new(_ => "a page").bind("127.0.0.1:0")
+    server.start().unwrap()
+    let dir = TempDir.new().unwrap()
+    let program = io.read_file(_path("04_http_get")).unwrap()
+    let address = "https://m5rcel.neocities.org/axon"
+    assert(program.contains(address))
+    io
+        .write_file(dir.file("main.ax"), program.replace(address, f"http://{server.local_addr()}/"))
+        .unwrap()
+    let run = task do tool("axc", ["run", "main.ax"], dir: dir.path)
+    assert_eq(run.join().stdout, "status: 200\na page\n")
+    server.stop()
+    dir.close()
+
+## Starts an example that runs until it is stopped, and waits for its first line.
+fn _start(name: str, env: Map(str, str) = {}) -> Child
+    let mut c = Command.new(runtime.executable()).args(["axc", "run", _path(name)])
+    for (key, value) in env do c.env(key, value)
+    return c.spawn().unwrap()
+
+fn _connect(address: str) -> TcpStream
+    for _ in 0..500 do
+        if let Ok(s) = TcpStream.connect(address) then return s
+        sleep(10)
+    panic(f"nothing answers at {address}")
+
+@test
+fn an_echo_server()
+    let server = _start("08_tcp_echo_server")
+    defer server.kill()
+    let a = _connect("127.0.0.1:7000")
+    let b = _connect("127.0.0.1:7000")
+    let mut buf = Vec.zeros(100)
+    b.write_all("second").unwrap()
+    assert_eq(str.from_utf8(buf[0..b.read(mut ref buf).unwrap()]), Ok("second"))
+    a.write_all("first").unwrap()
+    assert_eq(str.from_utf8(buf[0..a.read(mut ref buf).unwrap()]), Ok("first"))
+    a.close()
+    b.close()
+
+@test
+fn a_rest_api()
+    let server = _start("11_simple_rest_api", {
+        "HOST": "127.0.0.1",
+        "PORT": "18473",
+        "RATE_LIMIT": "22",
+    })
+    defer server.kill()
+    _connect("127.0.0.1:18473").close()
+    let base = "http://127.0.0.1:18473"
+    let ask = (method: str, path: str, token: str, body: any) => _ask(
+        method, base + path, token, body,
+    )
+    assert_eq(ask("GET", "/tasks", "", none).0, 401)
+    assert_eq(ask("POST", "/auth/login", "", { "username": "admin", "password": "wrong" }).0, 401)
+    assert_eq(ask("POST", "/auth/login", "", { "username": "admin" }).0, 400)
+    let (status, login) = ask("POST", "/auth/login", "", {
+        "username": "admin",
+        "password": "admin123",
+    })
+    assert_eq(status, 200)
+    let token = login["token"]
+    let other = ask("POST", "/auth/login", "", {
+        "username": "alice",
+        "password": "alice456",
+    }).1["token"]
+    let (created, tea) = ask("POST", "/tasks", token, { "title": " tea ", "body": "green" })
+    assert_eq((created, tea["title"], tea["owner"], tea["done"]), (201, "tea", "admin", false))
+    ask("POST", "/tasks", token, { "title": "milk", "body": "" })
+    assert_eq(ask("POST", "/tasks", token, { "title": "", "body": "" }).0, 400)
+    let id = tea["id"]
+    assert_eq(ask("GET", f"/tasks/{id}", token, none).1["body"], "green")
+    assert_eq(ask("GET", f"/tasks/{id}", other, none).0, 404) # it belongs to somebody else
+    assert_eq(ask("PATCH", f"/tasks/{id}", token, { "done": true }).1["done"], true)
+    let list = ask("GET", "/tasks?done=true", token, none).1
+    assert_eq((list["total"], list["tasks"][0]["title"]), (1, "tea"))
+    assert_eq(
+        ask("GET", "/tasks?per_page=1&page=2", token, none).1["tasks"].map(t => t["title"]),
+        ["milk"],
+    )
+    assert_eq(ask("DELETE", f"/tasks/{id}", token, none).0, 204)
+    assert_eq(ask("DELETE", f"/tasks/{id}", token, none).0, 404)
+    assert_eq(ask("GET", "/tasks", token, none).1["total"], 1)
+    assert_eq(ask("GET", "/nope", token, none).0, 404)
+    # at some point, it has been too much
+    let mut last = 0
+    for _ in 0..22 do last = ask("GET", "/tasks", token, none).0
+    assert_eq(last, 429)
+
+fn _ask(method: str, address: str, token: str, body: any) -> (int, any)
+    let mut req = Request.new(method, address)
+    if token != "" then req = req.header("Authorization", f"Bearer {token}")
+    if body is not none then req = req.with_json(body)
+    let r: Response = HttpClient.new().send(req).unwrap()
+    return (r.status.code, json.parse(r.body).unwrap_or(none))

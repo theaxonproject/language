@@ -1,7 +1,6 @@
 use Cli.{ App }
 use Core
 use Io.{ File }
-use Process
 
 fn main() -> int
     let app = App.new(name: "count-lines", version: "1.0.0")

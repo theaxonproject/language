@@ -1,0 +1,1137 @@
+## The rules behind `axlint`: code that works, but is probably a mistake,
+## harder to read than necessary, slow, or a risk.
+##
+## A comment turns rules off, for the line it stands beside, or for the
+## statement or definition below it:
+##
+##     # axlint: allow W010
+##     fn camelCase() = ()
+##
+## `# axlint: allow-file W010` does that for a whole file, and the table
+## `[lint]` of `axon.toml` with `allow = ["W010"]` for a project.
+
+use axstd.axon.ast
+use axstd.axon.ast.{ Diagnostic, Kind, Node }
+use axstd.axon.check
+use axstd.axon.check.{ Report, Review }
+use axstd.axon.types
+use axstd.axon.types.{ Decl, Member, Module, Tk, Type }
+
+struct Rule
+    ## The identifier, which never changes.
+    id: str
+    ## "style", "correctness", "performance", or "security"
+    category: str
+    ## What the rule is about, in a few words.
+    title: str
+    ## Why this matters.
+    about: str
+    ## A program with the problem, and one without it.
+    bad: str
+    good: str
+
+## Replaces a part of the text.
+struct Edit
+    start: int
+    end: int
+    text: str
+
+struct Finding
+    rule: Rule
+    message: str
+    help: str
+    start: int
+    end: int
+    ## Changes that remove the problem without changing what the program does.
+    edits: Vec(Edit)
+
+impl Finding
+    fn diagnostic(self) -> Diagnostic = Diagnostic{
+        code: self.rule.id,
+        message: self.message,
+        help: self.help,
+        start: self.start,
+        end: self.end,
+    }
+
+## Finds the suspicious places in a module of a program without errors.
+fn lint(report: Report, m: Module, allow: Vec(str) = []) -> Vec(Finding)
+    if m.tree is none or m.found.any(d => d.is_error()) then return []
+    let mut l = _Linter{
+        module: m,
+        text: m.text,
+        review: report.reviews.get(m.path).unwrap_or(Review{}),
+    }
+    for n in report.notes.get(m.path).unwrap_or([]) do l.types.insert((n.start, n.end), n.of)
+    l.lines()
+    l.imports()
+    l.names_in_use()
+    l.variables()
+    l.statements()
+    l.walk(m.tree)
+    let allowed = _allowed(m.text)
+    return l
+        .found
+        .filter(f => not allow.contains(f.rule.id) and not allowed.any(a => a.covers(f)))
+        .sort_by((a, b) =>
+            if a.start != b.start then a.start - b.start else compare(a.rule.id, b.rule.id))
+
+## Makes the changes of all findings that come with some. Changes that overlap
+## are left for the next time.
+fn fix(text: str, findings: Vec(Finding)) -> str
+    let mut out = ""
+    let mut at = 0
+    for f in findings do
+        if f.edits.is_empty() or f.edits.any(e => e.start < at) then continue
+        for e in f.edits.sort_by_key(e => e.start) do
+            out += text[at..e.start] + e.text
+            at = e.end
+    return out + text[at..]
+
+fn rule(id: str) -> Rule? = RULES.find(r => r.id == id.to_upper())
+
+# ---------------------------------------------------------------- the rules
+
+const RULES = [
+    Rule{
+        id: "W001",
+        category: "style",
+        title: "spaces at the end of a line",
+        about: "Nobody sees them, but version control shows them as changes. `axfmt` removes them.",
+        bad: "fn main()\n    println(1)  \n",
+        good: "fn main()\n    println(1)\n",
+    },
+    Rule{
+        id: "W010",
+        category: "style",
+        title: "names of functions and variables",
+        about: "Functions, parameters, variables, and fields are written in lower case, with `_` between the words. When everyone does this, a name tells what it stands for.",
+        bad: "fn sumOf(theValues: Vec(int)) -> int = theValues.sum()\n",
+        good: "fn sum_of(the_values: Vec(int)) -> int = the_values.sum()\n",
+    },
+    Rule{
+        id: "W011",
+        category: "style",
+        title: "names of types",
+        about: "The names of structs, enums, traits, and variants start with a capital letter, as does every word in them.",
+        bad: "struct file_name\n    text: str\n",
+        good: "struct FileName\n    text: str\n",
+    },
+    Rule{
+        id: "W012",
+        category: "style",
+        title: "names of constants",
+        about: "Constants are written in capital letters, with `_` between the words.",
+        bad: "const maxSize = 10\n",
+        good: "const MAX_SIZE = 10\n",
+    },
+    Rule{
+        id: "W020",
+        category: "correctness",
+        title: "unused variables",
+        about: "A variable that is never read is often a mistake: perhaps another variable was used by accident. A name that starts with `_` tells that a value is not needed.",
+        bad: "fn main()\n    let width = 3\n    let height = 4\n    println(width * width)\n",
+        good: "fn main()\n    let width = 3\n    let height = 4\n    println(width * height)\n",
+    },
+    Rule{
+        id: "W021",
+        category: "correctness",
+        title: "statements that are never reached",
+        about: "Nothing runs after `return`, `break`, `continue`, `panic(...)`, or an endless loop in the same block.",
+        bad: "fn half(n: int) -> int\n    return n / 2\n    println(n)\n",
+        good: "fn half(n: int) -> int\n    println(n)\n    return n / 2\n",
+    },
+    Rule{
+        id: "W022",
+        category: "correctness",
+        title: "unused imports",
+        about: "The program does not need what it imports. That makes it start slower, and readers wonder what it is for. Files that contain nothing but imports are left alone: they pass the names on.",
+        bad: "use axstd.math\n\nfn main()\n    println(1)\n",
+        good: "fn main()\n    println(1)\n",
+    },
+    Rule{
+        id: "W023",
+        category: "correctness",
+        title: "ignored errors",
+        about: "A function that can fail returns a `Result`. If nobody looks at it, the program goes on as if nothing had happened.",
+        bad: "use axstd.io\n\nfn main()\n    io.write_file(\"notes.txt\", \"hello\")\n",
+        good: "use axstd.io\n\nfn main() -> void!io.IoError\n    try io.write_file(\"notes.txt\", \"hello\")\n",
+    },
+    Rule{
+        id: "W024",
+        category: "correctness",
+        title: "values that are not used",
+        about: "The statement has no effect. Often `==` was written instead of `=`, or a method like `sort` was expected to change a list, but returns a new one.",
+        bad: "fn main()\n    let names = [\"b\", \"a\"]\n    names.sort()\n    println(names)\n",
+        good: "fn main()\n    let names = [\"b\", \"a\"].sort()\n    println(names)\n",
+    },
+    Rule{
+        id: "W025",
+        category: "correctness",
+        title: "private functions and types that are never used",
+        about: "Names that start with `_` are only for their own module. If nothing in it uses them, they can go.",
+        bad: "fn _twice(n: int) -> int = 2 * n\n\nfn main()\n    println(4)\n",
+        good: "fn _twice(n: int) -> int = 2 * n\n\nfn main()\n    println(_twice(2))\n",
+    },
+    Rule{
+        id: "W026",
+        category: "style",
+        title: "`mut` without a change",
+        about: "`mut` tells readers to look out for changes. If there are none, it only distracts.",
+        bad: "fn main()\n    let mut n = 1\n    println(n)\n",
+        good: "fn main()\n    let n = 1\n    println(n)\n",
+    },
+    Rule{
+        id: "W027",
+        category: "correctness",
+        title: "the same on both sides of an operator",
+        about: "`a == a` is always true, and `a - a` always 0. Most likely, one side was meant to be something else.",
+        bad: "fn is_square(width: int, height: int) -> bool = width == width and height > 0\n",
+        good: "fn is_square(width: int, height: int) -> bool = width == height and height > 0\n",
+    },
+    Rule{
+        id: "W028",
+        category: "correctness",
+        title: "variables that are assigned to themselves",
+        about: "This does nothing. In a method, `self.` may be missing on the left side.",
+        bad: "struct Point\n    x: int\n\nimpl Point\n    fn move_to(mut self, mut x: int)\n        x = x\n",
+        good: "struct Point\n    x: int\n\nimpl Point\n    fn move_to(mut self, x: int)\n        self.x = x\n",
+    },
+    Rule{
+        id: "W029",
+        category: "correctness",
+        title: "conditions and patterns that appear twice",
+        about: "The second branch never runs, because the first one is taken every time.",
+        bad: "fn sign(n: int) -> int = if n > 0 then 1 else if n > 0 then -1 else 0\n",
+        good: "fn sign(n: int) -> int = if n > 0 then 1 else if n < 0 then -1 else 0\n",
+    },
+    Rule{
+        id: "W030",
+        category: "style",
+        title: "comparing with `true` or `false`",
+        about: "The value is already a condition.",
+        bad: "fn show(is_open: bool)\n    if is_open == true then println(\"open\")\n",
+        good: "fn show(is_open: bool)\n    if is_open then println(\"open\")\n",
+    },
+    Rule{
+        id: "W031",
+        category: "style",
+        title: "`if` that only yields `true` or `false`",
+        about: "The condition already is the value.",
+        bad: "fn is_adult(age: int) -> bool = if age >= 18 then true else false\n",
+        good: "fn is_adult(age: int) -> bool = age >= 18\n",
+    },
+    Rule{
+        id: "W032",
+        category: "style",
+        title: "comparisons with `not`",
+        about: "There is an operator for the opposite of `==` and `is`.",
+        bad: "fn differ(a: int, b: int) -> bool = not (a == b)\n",
+        good: "fn differ(a: int, b: int) -> bool = a != b\n",
+    },
+    Rule{
+        id: "W033",
+        category: "style",
+        title: "comparing a length with 0",
+        about: "`is_empty()` says what is meant.",
+        bad: "fn has_text(line: str) -> bool = line.len() > 0\n",
+        good: "fn has_text(line: str) -> bool = not line.is_empty()\n",
+    },
+    Rule{
+        id: "W034",
+        category: "style",
+        title: "`while true`",
+        about: "`loop do` is made for loops that only end with `break` or `return`.",
+        bad: "fn main()\n    while true do\n        println(1)\n        break\n",
+        good: "fn main()\n    loop do\n        println(1)\n        break\n",
+    },
+    Rule{
+        id: "W035",
+        category: "style",
+        title: "comparing with `none`",
+        about: "`x is none` reads better than `x == none`, and tells the type checker that `x` has a value from there on.",
+        bad: "fn has_name(name: str?) -> bool = name != none\n",
+        good: "fn has_name(name: str?) -> bool = name is not none\n",
+    },
+    Rule{
+        id: "W040",
+        category: "performance",
+        title: "filtered lists that are not needed",
+        about: "`filter` makes a new list. To count elements, to find the first one, or to know if there is any, `count`, `find`, and `any` need none.",
+        bad: "fn count_even(values: Vec(int)) -> int = values.filter(n => n % 2 == 0).len()\n",
+        good: "fn count_even(values: Vec(int)) -> int = values.count(n => n % 2 == 0)\n",
+    },
+    Rule{
+        id: "W041",
+        category: "performance",
+        title: "sorting to find the smallest or largest element",
+        about: "`min` and `max` look at every element once. Sorting takes longer, and makes a new list.",
+        bad: "fn smallest(values: Vec(int)) -> int? = values.sort().first()\n",
+        good: "fn smallest(values: Vec(int)) -> int? = values.min()\n",
+    },
+    Rule{
+        id: "W042",
+        category: "performance",
+        title: "searching the list of keys",
+        about: "`keys()` makes a list of all keys, and `contains` looks at one after the other. A map finds a key at once.",
+        bad: "fn knows(ages: Map(str, int), name: str) -> bool = ages.keys().contains(name)\n",
+        good: "fn knows(ages: Map(str, int), name: str) -> bool = ages.contains_key(name)\n",
+    },
+    Rule{
+        id: "W043",
+        category: "performance",
+        title: "removing the first element in a loop",
+        about: "Every time, all the other elements move one place. With many elements this takes very long; a `Deque` gives away its first element at once.",
+        bad: "fn show(mut names: Vec(str))\n    while not names.is_empty() do println(names.remove(0))\n",
+        good: "use axstd.collections.{ Deque }\n\nfn show(names: Vec(str))\n    let mut queue = Deque.new(names)\n    while let Some(name) = queue.pop_front() do println(name)\n",
+    },
+    Rule{
+        id: "W044",
+        category: "style",
+        title: "loops over positions",
+        about: "If the position is only used to get the element, the loop can run over the elements. Use `enumerate()` to get both.",
+        bad: "fn show(names: Vec(str))\n    for i in 0..names.len() do println(names[i])\n",
+        good: "fn show(names: Vec(str))\n    for name in names do println(name)\n",
+    },
+    Rule{
+        id: "W060",
+        category: "security",
+        title: "shell commands that contain other values",
+        about: "In `rm {name}`, a name like `x; rm -rf ~` becomes a command of its own. Arguments that are passed separately are never read as commands.",
+        bad: "use axstd.process.{ Command }\n\nfn remove(name: str)\n    let _ = Command.shell(f\"rm {name}\").run()\n",
+        good: "use axstd.process.{ Command }\n\nfn remove(name: str)\n    let _ = Command.new(\"rm\").arg(name).run()\n",
+    },
+    Rule{
+        id: "W061",
+        category: "security",
+        title: "passwords in the text of a program",
+        about: "Everyone who can read the program knows the secret, and version control never forgets it. This rule looks at names such as `password`, `secret`, and `api_key`; it does not apply to tests.",
+        bad: "fn main()\n    let password = \"tiger1234\"\n    println(password.len())\n",
+        good: "use axstd.process\n\nfn main()\n    let password = process.env(\"PASSWORD\").unwrap_or(\"\")\n    println(password.len())\n",
+    },
+    Rule{
+        id: "W062",
+        category: "security",
+        title: "broken hash functions",
+        about: "For MD5 and SHA-1 it is possible to make two texts with the same value. They are only good for old formats that need them.",
+        bad: "use axstd.crypto\n\nfn check_sum(data: str) -> str = crypto.hex_encode(crypto.md5(data))\n",
+        good: "use axstd.crypto\n\nfn check_sum(data: str) -> str = crypto.hex_encode(crypto.sha256(data))\n",
+    },
+    Rule{
+        id: "W063",
+        category: "security",
+        title: "connections without checking the certificate",
+        about: "With `verify: false`, anyone between the program and the server can pretend to be the server. This rule does not apply to tests.",
+        bad: "use axstd.http.{ HttpClient }\n\nfn client() -> HttpClient = HttpClient.new(verify: false)\n",
+        good: "use axstd.http.{ HttpClient }\n\nfn client() -> HttpClient = HttpClient.new(ca_file: \"server.pem\")\n",
+    },
+    Rule{
+        id: "W064",
+        category: "security",
+        title: "secrets that can be predicted",
+        about: "The numbers of the module `random` are fine for games and simulations, but whoever has seen some of them can work out the next ones. The module `crypto` has random numbers for secrets.",
+        bad: "use axstd.random\n\nfn new_password() -> str\n    let password = f\"{random.randint(100000, 999999)}\"\n    return password\n",
+        good: "use axstd.crypto\n\nfn new_password() -> str\n    let password = crypto.random_token()\n    return password\n",
+    },
+    Rule{
+        id: "W065",
+        category: "security",
+        title: "comparing secrets with `==`",
+        about: "`==` stops at the first difference. By measuring the time, an attacker can guess a secret one character after the other.",
+        bad: "fn is_valid(signature: str, expected: str) -> bool = signature == expected\n",
+        good: "use axstd.crypto\n\nfn is_valid(signature: str, expected: str) -> bool = crypto.constant_time_eq(signature, expected)\n",
+    },
+]
+
+# ---------------------------------------------------------------- comments that allow something
+
+struct _Allowed
+    rules: Vec(str)
+    start: int
+    end: int
+
+impl _Allowed
+    fn covers(self, f: Finding) -> bool =
+        f.start >= self.start and f.start < self.end and self.rules.contains(f.rule.id)
+
+fn _allowed(text: str) -> Vec(_Allowed)
+    if not text.contains("axlint:") then return []
+    let mut out: Vec(_Allowed) = []
+    for (kind, start, end) in ast.tokenize(text, comments: true).0 do
+        if kind != "comment" then continue
+        let words = text[start..end].trim_start("#").trim().split()
+        if words.len() < 3 or words[0] != "axlint:" then continue
+        let rules = words.skip(2).map(w => w.trim(",").to_upper())
+        let line = text[0..start].rfind("\n").unwrap_or(-1) + 1
+        if words[1] == "allow-file" then
+            out.push(_Allowed{ rules: rules, start: 0, end: text.len() + 1 })
+        else if words[1] == "allow" then
+            let beside = text[line..start].trim() != ""
+            let to = if beside then
+                _line_end(text, start)
+            else
+                _statement_end(text, end, start - line)
+            out.push(_Allowed{ rules: rules, start: line, end: to })
+    return out
+
+fn _line_end(text: str, from: int) -> int = min(text.scan("\n", from) + 1, text.len() + 1)
+
+## The end of the statement below a comment, with all lines that are indented
+## more than it is.
+fn _statement_end(text: str, from: int, indent: int) -> int
+    let mut at = _line_end(text, from)
+    let mut inside = false
+    while at < text.len() do
+        let end = _line_end(text, at)
+        let line = text[at..min(end, text.len())]
+        let start = line.trim_start()
+        if start.trim() != "" then
+            if inside and line.len() - start.len() <= indent then return at
+            # comments and attributes belong to what follows
+            inside = inside or not (start.starts_with("#") or start.starts_with("@"))
+        at = end
+    return text.len() + 1
+
+# ---------------------------------------------------------------- the linter
+
+struct _Linter
+    module: Module
+    text: str
+    review: Review
+    ## The types of expressions, by their position.
+    types: Map((int, int), Type) = {}
+    found: Vec(Finding) = []
+    ## How many loops are around the current node.
+    loops: int = 0
+    ## Is it part of a function for tests?
+    in_test: bool = false
+    function: str = ""
+
+fn _name(n: Node) -> str = if n.kind == Kind.Name or n.kind == Kind.Field then n.name else ""
+
+fn _contains(n: Node, test: fn(Node) -> bool) -> bool =
+    test(n) or n.children().any(c => _contains(c, test))
+
+fn _calls(n: Node) -> bool = _contains(n, c => c.kind == Kind.Call or c.kind == Kind.Try)
+
+fn _is_bool(n: Node) -> bool = n.kind == Kind.Bool
+
+fn _only(n: Node) -> Node = if n.kind == Kind.Block and n.list.len() == 1 then n.list[0] else n
+
+## Turns `someName` into `some_name`.
+fn snake_case(name: str) -> str
+    let mut out = ""
+    let mut before = ""
+    for c in name.chars() do
+        if c.is_upper() and before != "" and before != "_" and not before.is_upper() then out += "_"
+        out += c.to_lower()
+        before = c
+    return out
+
+## Turns `some_name` into `SomeName`.
+fn pascal_case(name: str) -> str
+    let start = name.len() - name.trim_start("_").len()
+    let words = name[start..].split("_").filter(w => w != "")
+    return name[0..start] + words.map(w => w[0..1].to_upper() + w[1..]).join("")
+
+fn _is_snake(name: str) -> bool = name == name.to_lower()
+
+fn _is_pascal(name: str) -> bool
+    let name = name.trim_start("_")
+    return name == "" or (name[0..1] == name[0..1].to_upper() and not name.contains("_"))
+
+impl _Linter
+    fn source(self, n: Node) -> str = self.text[n.pos..n.end]
+
+    fn type_of(self, n: Node) -> Type? = self.types.get((n.pos, n.end)).map(t => types.prune(t))
+
+    fn report(
+        mut self,
+        id: str,
+        start: int,
+        end: int,
+        message: str,
+        help: str = "",
+        edits: Vec(Edit) = [],
+    )
+        self.found.push(Finding{
+            rule: rule(id).unwrap(),
+            message: message,
+            help: help,
+            start: start,
+            end: end,
+            edits: edits,
+        })
+
+    fn at(mut self, id: str, n: Node, message: str, help: str = "", edits: Vec(Edit) = []) =
+        self.report(id, n.pos, n.end, message, help, edits)
+
+    ## Reports an expression that can be replaced by a better one.
+    fn replace(mut self, id: str, n: Node, message: str, better: str) =
+        self.report(id, n.pos, n.end, message, f"write `{better}`", [Edit{
+            start: n.pos,
+            end: n.end,
+            text: better,
+        }])
+
+    fn lines(mut self)
+        let mut at = 0
+        for line in self.text.split("\n") do
+            let code = line.trim_end("\r")
+            let kept = code.trim_end()
+            if kept.len() < code.len() then
+                let start = at + kept.len()
+                self.report("W001", start, at + code.len(), "there are spaces at the end of the line", "", [
+                    Edit{ start: start, end: at + code.len(), text: "" },
+                ])
+            at += line.len() + 1
+
+    # -- names that nobody uses --------------------------------------------
+
+    fn imports(mut self)
+        let items = self.module.tree.list
+        let uses = items.filter(n => n.kind == Kind.Use)
+        # files with nothing but imports pass them on
+        if uses.is_empty() or uses.len() == items.len() then return
+        let mut used: Map(str, bool) = {}
+        for n in items do
+            if n.kind != Kind.Use then _names(n, mut ref used)
+        for n in uses do
+            if n.a.exists() then
+                let names = n.a.list
+                let unused = names.filter(i =>
+                    not used.contains_key(if i.a.exists() then i.a.name else i.name))
+                for i in unused do
+                    let edits = if unused.len() == names.len() then
+                        if same(i, unused[0]) then [self.whole_line(n)] else []
+                    else
+                        [self.list_item(names, i)]
+                    self.at("W022", i, f"`{i.name}` is imported, but not used", "", edits)
+            else
+                let name = if n.name != "" then n.name else n.list.last().unwrap().name
+                if used.contains_key(name) then continue
+                match self.module.names.get(name) do
+                    case Some(Decl.Namespace(m)) if not _extends_types(m) then
+                        self.at(
+                            "W022",
+                            n,
+                            f"the module `{name}` is imported, but not used",
+                            "",
+                            [self.whole_line(n)],
+                        )
+                    case Some(d) if not _is_namespace(d) then
+                        self.at("W022", n, f"`{name}` is imported, but not used", "", [
+                            self.whole_line(n)
+                        ])
+                    case _ then ()
+
+    fn whole_line(self, n: Node) -> Edit
+        let start = self.text[0..n.pos].rfind("\n").unwrap_or(-1) + 1
+        return Edit{
+            start: start,
+            end: min(_line_end(self.text, n.end), self.text.len()),
+            text: "",
+        }
+
+    fn list_item(self, items: Vec(Node), item: Node) -> Edit
+        let i = items.position(x => same(x, item)).unwrap()
+        if i + 1 < items.len() then return Edit{ start: item.pos, end: items[i + 1].pos, text: "" }
+        return Edit{ start: items[i - 1].end, end: item.end, text: "" }
+
+    ## Private functions and types that are never mentioned.
+    fn names_in_use(mut self)
+        let mut declared: Vec(Node) = []
+        let mut counts: Map(str, int) = {}
+        for n in self.module.tree.list do
+            if n.name.starts_with("_")
+                    and not [Kind.Use, Kind.Impl].contains(n.kind)
+                    and not n.d.exists() then
+                declared.push(n)
+            if n.kind == Kind.Impl then
+                declared.extend(
+                    n.list.filter(f =>
+                        f.name.starts_with("_") and not f.d.exists() and not n.b.exists()),
+                )
+        if declared.is_empty() then return
+        _count(self.module.tree, mut ref counts)
+        for n in declared do
+            if n.name == "_"
+                    or counts.get_or(n.name, 0) > declared.count(d => d.name == n.name) then
+                continue
+            let what = match n.kind do
+                case Kind.Fn then "function"
+                case Kind.Const then "constant"
+                case _ then "type"
+            let end = min(self.text.scan("\n", n.pos), n.end)
+            self.report(
+                "W025",
+                n.pos,
+                end,
+                f"the {what} `{n.name}` is never used",
+                "remove it, or give it a name without `_` if others may use it",
+            )
+
+    # -- what the checker has noticed --------------------------------------
+
+    fn variables(mut self)
+        let mut short: Map(int, bool) = {}
+        _short_fields(self.module.tree, mut ref short)
+        for v in self.review.unused do
+            let n = v.node
+            let is_name = self.text[n.pos..min(n.pos + v.name.len(), self.text.len())] == v.name
+            let edits = if is_name and not short.contains_key(n.pos) then
+                [Edit{ start: n.pos, end: n.pos, text: "_" }]
+            else
+                []
+            self.report(
+                "W020",
+                n.pos,
+                n.pos + v.name.len(),
+                f"unused variable `{v.name}`",
+                f"if this is on purpose, call it `_{v.name}`",
+                edits,
+            )
+        for v in self.review.unchanged do
+            let n = v.node
+            # in `let mut (a, b)`, `mut` is for all of them
+            if n.pos < 4 or self.text[n.pos - 4..n.pos] != "mut " then continue
+            if self.review.unused.any(u => same(u.node, n)) then continue
+            self.report("W026", n.pos - 4, n.pos + v.name.len(), f"`{v.name}` is never changed, so it needs no `mut`", "", [
+                Edit{ start: n.pos - 4, end: n.pos, text: "" },
+            ])
+
+    fn statements(mut self)
+        for n in self.review.unreachable do
+            let end = min(self.text.scan("\n", n.pos), n.end)
+            self.report(
+                "W021",
+                n.pos,
+                end,
+                "this statement is never reached",
+                "what stands above it always leaves the block",
+            )
+        for (n, t) in self.review.dropped do
+            if t.is_result() then
+                let what = if n.kind == Kind.Call and _name(n.a) != "" then
+                    f"`{_name(n.a)}` can fail, but its error is ignored"
+                else
+                    "a possible error is ignored"
+                self.at("W023", n, what, "handle it with `try` or `match`, or write `let _ = ...`")
+            else if _is_value(n) then
+                let help = if n.kind == Kind.Bin and n.op == "==" then
+                    "a single `=` assigns a value"
+                else
+                    ""
+                self.at("W024", n, "this value is not used", help)
+            else if n.kind == Kind.Call
+                    and n.a.kind == Kind.Field
+                    and t.kind != Tk.Void
+                    and t.kind != Tk.Never
+                    and not t.is_unknown() then
+                self.unused_result(n)
+
+    ## `text.trim()` as a statement does nothing.
+    fn unused_result(mut self, n: Node)
+        let receiver = match self.type_of(n.a.a) do
+            case Some(t) then t
+            case None then return
+        if receiver.kind != Tk.Str
+                and not receiver.is_number()
+                and not same(receiver.decl, types.VEC)
+                and not same(receiver.decl, types.MAP) then
+            return
+        if n.list.any(a => a.kind == Kind.Fn)
+                and n.a.name != "map"
+                and n.a.name != "filter"
+                and not n.a.name.starts_with("sort") then
+            return
+        if let Some(found) = check.find(receiver, n.a.name) then
+            if let Member.Method(f) = found.member then
+                if f.mut_self then return
+                self.at(
+                    "W024",
+                    n,
+                    f"the result of `{n.a.name}` is not used",
+                    f"it does not change `{self.source(n.a.a)}`, but returns a new value",
+                )
+
+    # -- patterns in the tree ----------------------------------------------
+
+    fn walk(mut self, n: Node)
+        let was_in_test = self.in_test
+        let loops = self.loops
+        let function = self.function
+        if n.kind == Kind.Fn then
+            self.loops = 0
+            if n.name != "" then self.function = n.name
+            if n.d.list.any(a =>
+                a.name == "test" or a.name == "bench" or a.name == "property_test") then
+                self.in_test = true
+        self.visit(n)
+        match n.kind do
+            case Kind.Extern then return # the names are those of the other library
+            case Kind.For then
+                self.walk(n.b)
+                self.loops += 1
+                self.walk(n.c)
+            case _ then
+                if n.kind == Kind.While or n.kind == Kind.WhileLet or n.kind == Kind.Loop then
+                    self.loops += 1
+                for c in n.children() do self.walk(c)
+        self.loops = loops
+        self.in_test = was_in_test
+        self.function = function
+
+    fn visit(mut self, n: Node)
+        match n.kind do
+            case Kind.Fn then self.function_name(n)
+            case Kind.Struct | Kind.Enum | Kind.Trait | Kind.Alias then
+                let what = f"{n.kind}".to_lower().replace("alias", "type")
+                if not _is_pascal(n.name) then self.naming("W011", n, what, pascal_case(n.name))
+                if n.kind == Kind.Enum then
+                    for v in n.list do
+                        if v.name != "" and v.name[0..1] != v.name[0..1].to_upper() then
+                            self.naming("W011", v, "variant", pascal_case(v.name))
+                if n.kind == Kind.Struct then
+                    for f in n.list do
+                        if not _is_snake(f.name) then
+                            self.naming("W010", f, "field", snake_case(f.name))
+            case Kind.Const then
+                if n.name != n.name.to_upper() then
+                    self.naming("W012", n, "constant", snake_case(n.name).to_upper())
+                self.secret(n.name, n.c)
+            case Kind.Let then self.let_statement(n)
+            case Kind.Assign then
+                if n.op == "=" and self.source(n.a) == self.source(n.b) and not _calls(n.a) then
+                    self.at("W028", n, f"`{self.source(n.a)}` is assigned to itself")
+            case Kind.If then self.condition_chain(n)
+            case Kind.Match then self.arms(n)
+            case Kind.Bin then self.binary(n)
+            case Kind.And | Kind.Or then
+                if self.source(n.a) == self.source(n.b) and not _calls(n) then
+                    self.at("W027", n, "both sides of the condition are the same")
+            case Kind.Not then self.negation(n)
+            case Kind.While then
+                if n.a.kind == Kind.Bool and n.a.value then
+                    let end = n.a.end
+                    self.report("W034", n.pos, end, "`while true` is an endless loop", "write `loop do`", [
+                        Edit{ start: n.pos, end: end, text: "loop" },
+                    ])
+            case Kind.For then self.index_loop(n)
+            case Kind.Call then self.call(n)
+            case Kind.Record then
+                for f in n.list do self.secret(f.name, f.a)
+            case Kind.Named then
+                if n.name == "verify"
+                        and n.a.kind == Kind.Bool
+                        and not n.a.value
+                        and not self.in_test then
+                    self.at(
+                        "W063",
+                        n,
+                        "anyone can listen to a connection whose certificate is not checked",
+                        "name the file with the certificate of the server: `ca_file: \"...\"`",
+                    )
+            case _ then ()
+
+    fn naming(mut self, id: str, n: Node, what: str, better: str)
+        let start = self.text.find(n.name, n.pos).unwrap_or(n.pos)
+        self.report(
+            id, start, start + n.name.len(), f"the {what} `{n.name}` should be called `{better}`",
+        )
+
+    fn function_name(mut self, n: Node)
+        if n.name != "" and not n.has(ast.LAMBDA) and not _is_snake(n.name) then
+            self.naming("W010", n, "function", snake_case(n.name))
+        for p in n.list do
+            # type parameters look like types: `fn read(T: type)`
+            if _is_snake(p.name) or p.a.name == "type" or p.name == p.name.to_upper() then continue
+            self.naming("W010", p, "parameter", snake_case(p.name))
+
+    fn let_statement(mut self, n: Node)
+        if n.a.kind != Kind.PBind then return
+        if not _is_snake(n.a.name) and n.a.name != n.a.name.to_upper() then
+            self.naming("W010", n.a, "variable", snake_case(n.a.name))
+        self.secret(n.a.name, n.c)
+        if _is_secret(n.a.name)
+                and _contains(n.c, c => c.kind == Kind.Call and self.is_random(c.a)) then
+            self.at(
+                "W064",
+                n.c,
+                "these random numbers can be predicted",
+                "use `crypto.random_token()` or `crypto.random_bytes(n)` for secrets",
+            )
+
+    fn is_random(self, callee: Node) -> bool = match self.function_module(callee) do
+        case Some(name) then name == "random"
+        case None then false
+
+    ## The name of the module that a called function comes from.
+    fn function_module(self, callee: Node) -> str?
+        let d = if callee.kind == Kind.Name then
+            self.module.names.get(callee.name)
+        else if callee.kind == Kind.Field and callee.a.kind == Kind.Name then
+            self.module.names.get(callee.a.name)
+        else
+            none
+        return match d do
+            case Some(Decl.Namespace(m)) if callee.kind == Kind.Field then Some(m.name)
+            case Some(Decl.Function(f)) if callee.kind == Kind.Name then Some(f.module.name)
+            case Some(Decl.Named(t)) if callee.kind == Kind.Field and t.module is not none then
+                Some(t.module.name)
+            case _ then none
+
+    ## `let password = "1234"`
+    fn secret(mut self, name: str, value: Node)
+        if self.in_test
+                or value.kind != Kind.Str
+                or not _is_secret(name)
+                or value.value.len() < 4 then
+            return
+        self.at(
+            "W061",
+            value,
+            f"`{name}` is part of the program, where everyone can read it",
+            "read it from the environment or from a file: `process.env(\"NAME\")`",
+        )
+
+    ## `if a then ... else if a then ...`
+    fn condition_chain(mut self, n: Node)
+        let first = _only(n.b)
+        let second = _only(n.c)
+        if _is_bool(first) and _is_bool(second) and first.value != second.value then
+            let condition = self.source(n.a)
+            self.replace(
+                "W031",
+                n,
+                "the condition itself is already true or false",
+                if first.value then condition else self.negated(n.a),
+            )
+        let mut seen = [self.source(n.a)]
+        let mut next = n.c
+        while next.kind == Kind.If do
+            let text = self.source(next.a)
+            if seen.contains(text) and not _calls(next.a) then
+                self.at(
+                    "W029",
+                    next.a,
+                    "this condition was already tested above",
+                    "so this branch never runs",
+                )
+                return
+            seen.push(text)
+            next = next.c
+
+    fn negated(self, n: Node) -> str
+        let simple = n.has(ast.PAREN)
+            or not [Kind.And, Kind.Or, Kind.Bin, Kind.Is, Kind.If, Kind.Try].contains(n.kind)
+        return if n.kind == Kind.Not then
+            self.source(n.a)
+        else if simple then
+            f"not {self.source(n)}"
+        else
+            f"not ({self.source(n)})"
+
+    fn arms(mut self, n: Node)
+        let mut seen: Vec(str) = []
+        for arm in n.list do
+            if arm.b.exists() then continue
+            for p in if arm.a.kind == Kind.POr then arm.a.list else [arm.a] do
+                let text = self.source(p)
+                if seen.contains(text) then
+                    self.at(
+                        "W029",
+                        p,
+                        f"`{text}` was already covered above",
+                        "so this pattern never matches",
+                    )
+                seen.push(text)
+
+    fn negation(mut self, n: Node)
+        let inner = n.a
+        if inner.kind == Kind.Bin and (inner.op == "==" or inner.op == "!=") then
+            let op = if inner.op == "==" then "!=" else "=="
+            self.replace(
+                "W032",
+                n,
+                f"`not` with `{inner.op}` is harder to read than `{op}`",
+                f"{self.source(inner.a)} {op} {self.source(inner.b)}",
+            )
+        else if inner.kind == Kind.Is and not inner.has(ast.NEGATED) then
+            self.replace(
+                "W032",
+                n,
+                "`not` with `is` is harder to read than `is not`",
+                f"{self.source(inner.a)} is not {self.source(inner.b)}",
+            )
+
+    fn binary(mut self, n: Node)
+        let equal = n.op == "==" or n.op == "!="
+        if ["==", "!=", "<", "<=", ">", ">=", "-", "/", "%", "&", "|", "^"].contains(n.op)
+                and not _calls(n) then
+            let literal = [Kind.Int, Kind.Float].contains(n.a.kind)
+            if self.source(n.a) == self.source(n.b) and not literal then
+                let is_float = equal and self.type_of(n.a).is_some_and(t => t.kind == Tk.Float)
+                self.at(
+                    "W027",
+                    n,
+                    f"both sides of `{n.op}` are the same",
+                    if is_float then
+                        f"to test for a missing number, write `{self.source(n.a)}.is_nan()`"
+                    else
+                        "",
+                )
+        if not equal then
+            self.length(n)
+            return
+        for (value, other) in [(n.b, n.a), (n.a, n.b)] do
+            if _is_bool(value) and not _is_bool(other) then
+                if not self.type_of(other).is_some_and(t => t.kind == Tk.Bool) then continue
+                let better = if (n.op == "==") == value.value then
+                    self.source(other)
+                else
+                    self.negated(other)
+                self.replace(
+                    "W030", n, f"comparing with `{self.source(value)}` is not necessary", better,
+                )
+                return
+            if value.kind == Kind.NONE and other.kind != Kind.NONE then
+                self.replace(
+                    "W035",
+                    n,
+                    f"`none` is compared with `{if n.op == "==" then "is" else "is not"}`",
+                    f"{self.source(other)} {if n.op == "==" then "is" else "is not"} none",
+                )
+                return
+        self.length(n)
+        self.timing(n)
+
+    ## `x.len() == 0`
+    fn length(mut self, n: Node)
+        if n.b.kind != Kind.Int
+                or n.a.kind != Kind.Call
+                or n.a.a.kind != Kind.Field
+                or n.a.a.name != "len"
+                or not n.a.list.is_empty() then
+            return
+        let empty = match (n.op, n.b.value) do
+            case ("==", 0) | ("<", 1) | ("<=", 0) then true
+            case ("!=", 0) | (">", 0) | (">=", 1) then false
+            case _ then return
+        let value = n.a.a.a
+        let has_method = self.function != "is_empty"
+            and self.type_of(value).is_some_and(t => check.find(t, "is_empty") is not none)
+        if not has_method then return
+        let better = f"{self.source(value)}.is_empty()"
+        self.replace(
+            "W033", n, "there is a method for this", if empty then better else "not " + better,
+        )
+
+    ## `signature == expected`
+    fn timing(mut self, n: Node)
+        for (value, other) in [(n.a, n.b), (n.b, n.a)] do
+            let text = self.source(value).to_lower()
+            let is_secret = ["hmac", "signature", "password", "passwd", "secret"].any(w =>
+                text.contains(w))
+            if not is_secret
+                    or not [Kind.Name, Kind.Field, Kind.Call].contains(value.kind)
+                    or [Kind.Str, Kind.NONE, Kind.Bool, Kind.Int].contains(other.kind) then
+                continue
+            let is_text = self
+                .type_of(value)
+                .is_some_and(t => t.kind == Tk.Str or same(t.decl, types.VEC))
+            if not is_text then continue
+            self.at(
+                "W065",
+                n,
+                "how long this comparison takes tells an attacker how much is right",
+                f"use `crypto.constant_time_eq({self.source(n.a)}, {self.source(n.b)})`",
+            )
+            return
+
+    ## `for i in 0..v.len() do println(v[i])`
+    fn index_loop(mut self, n: Node)
+        if n.a.kind != Kind.PBind or n.b.kind != Kind.Range or n.b.has(ast.INCLUSIVE) then return
+        if n.b.a.kind != Kind.Int or n.b.a.value != 0 or n.b.b.kind != Kind.Call then return
+        let callee = n.b.b.a
+        if callee.kind != Kind.Field or callee.name != "len" or _calls(callee.a) then return
+        if not self.type_of(callee.a).is_some_and(t => same(t.decl, types.VEC)) then return
+        let list = self.source(callee.a)
+        let (indexed, other) = self.uses_of(n.c, n.a.name, list)
+        if indexed > 0 and other == 0 then
+            let end = min(self.text.scan("\n", n.pos), n.b.end)
+            self.report(
+                "W044",
+                n.pos,
+                end,
+                f"`{n.a.name}` is only used to get the elements of `{list}`",
+                f"loop over them: `for x in {list} do`",
+            )
+
+    ## How often a variable is used as the index of a list, and otherwise.
+    fn uses_of(self, n: Node, name: str, list: str) -> (int, int)
+        if n.kind == Kind.Name then return if n.name == name then (0, 1) else (0, 0)
+        if n.kind == Kind.Index and _name(n.b) == name and self.source(n.a) == list then
+            return (1, 0)
+        # elements are replaced, or the list changes
+        if n.kind == Kind.Assign and self.source(n.a).starts_with(list) then return (0, 1)
+        let mut out = (0, 0)
+        for c in n.children() do
+            let (indexed, other) = self.uses_of(c, name, list)
+            out = (out.0 + indexed, out.1 + other)
+        return out
+
+    fn call(mut self, n: Node)
+        let callee = n.a
+        let name = _name(callee)
+        for (id, function, better) in [("md5", "MD5", "sha256"), ("sha1", "SHA-1", "sha256")] do
+            if name == id and self.function_module(callee) == Some("crypto") then
+                self.at(
+                    "W062",
+                    n,
+                    f"{function} is broken: others can find a second text with the same value",
+                    f"use `{better}`, or `pbkdf2_sha256` for passwords",
+                )
+        if callee.kind != Kind.Field then return
+        if name == "shell"
+                and not n.list.is_empty()
+                and _is_built(n.list[0])
+                and self.source(callee.a).ends_with("Command") then
+            self.at(
+                "W060",
+                n,
+                "whoever controls these values can run any command",
+                "pass them as arguments: `Command.new(\"program\").arg(value)`",
+            )
+        if name == "remove"
+                and self.loops > 0
+                and n.list.len() == 1
+                and n.list[0].kind == Kind.Int
+                and n.list[0].value == 0 then
+            if self.type_of(callee.a).is_some_and(t => same(t.decl, types.VEC)) then
+                self.at(
+                    "W043",
+                    n,
+                    "removing the first element moves all the others, every time",
+                    "use a `Deque` from `axstd.collections`, or `for x in v do`",
+                )
+        self.chain(n, callee, name)
+
+    ## `v.filter(f).len()` and the like
+    fn chain(mut self, n: Node, callee: Node, name: str)
+        let inner = callee.a
+        if inner.kind != Kind.Call or inner.a.kind != Kind.Field then return
+        let receiver = match self.type_of(inner.a.a) do
+            case Some(t) then t
+            case None then return
+        let text = self.source(inner.a.a)
+        let arguments = inner.list.map(a => self.source(a)).join(", ")
+        if same(receiver.decl, types.VEC) then
+            match (inner.a.name, name) do
+                case ("filter", "len") then
+                    self.replace(
+                        "W040",
+                        n,
+                        "the filtered list is only made to be counted",
+                        f"{text}.count({arguments})",
+                    )
+                case ("filter", "first") then
+                    self.replace(
+                        "W040",
+                        n,
+                        "the filtered list is only made for its first element",
+                        f"{text}.find({arguments})",
+                    )
+                case ("filter", "is_empty") then
+                    self.replace(
+                        "W040",
+                        n,
+                        "the filtered list is only made to look if there is anything",
+                        f"not {text}.any({arguments})",
+                    )
+                case ("sort", "first") then
+                    self.replace(
+                        "W041",
+                        n,
+                        "sorting is slower than looking for the smallest element",
+                        f"{text}.min()",
+                    )
+                case ("sort", "last") then
+                    self.replace(
+                        "W041",
+                        n,
+                        "sorting is slower than looking for the largest element",
+                        f"{text}.max()",
+                    )
+                case _ then ()
+        else if same(receiver.decl, types.MAP)
+                and inner.a.name == "keys"
+                and name == "contains"
+                and n.list.len() == 1 then
+            self.replace(
+                "W042",
+                n,
+                "a map finds its keys without looking at all of them",
+                f"{text}.contains_key({self.source(n.list[0])})",
+            )
+
+## Expressions that do nothing but yield a value.
+fn _is_value(n: Node) -> bool
+    if n.kind == Kind.Tuple then return not n.list.is_empty()
+    return [
+        Kind.Int,
+        Kind.Float,
+        Kind.Str,
+        Kind.Char,
+        Kind.Bool,
+        Kind.NONE,
+        Kind.Fstr,
+        Kind.Name,
+        Kind.Field,
+        Kind.TupGet,
+        Kind.Index,
+        Kind.Bin,
+        Kind.Not,
+        Kind.Neg,
+        Kind.BitNot,
+        Kind.Is,
+        Kind.Range,
+        Kind.List,
+        Kind.Repeat,
+        Kind.Map,
+        Kind.Record,
+        Kind.Cast,
+    ].contains(n.kind)
+
+## Is a text put together from other values?
+fn _is_built(n: Node) -> bool = match n.kind do
+    case Kind.Fstr then n.list.any(p => p.kind != Kind.Str)
+    case Kind.Bin then n.op == "+" and not (n.a.kind == Kind.Str and n.b.kind == Kind.Str)
+    case _ then false
+
+fn _is_secret(name: str) -> bool
+    let name = name.to_lower()
+    return [
+        "password", "passwd", "secret", "api_key", "apikey", "private_key", "access_key",
+        "auth_token", "access_token",
+    ].any(w => name.contains(w))
+
+fn _is_namespace(d: Decl) -> bool = match d do
+    case Decl.Namespace(_) then true
+    case _ then false
+
+## Does importing a module add methods to types of other modules?
+fn _extends_types(m: Module) -> bool = m.owners.any(o => not same(o.decl.module, m))
+
+fn _names(n: Node, used: mut ref Map(str, bool))
+    if n.name != "" then used.insert(n.name, true)
+    for c in n.children() do _names(c, used)
+
+fn _count(n: Node, counts: mut ref Map(str, int))
+    if n.name.starts_with("_") then counts.insert(n.name, counts.get_or(n.name, 0) + 1)
+    for c in n.children() do _count(c, counts)
+
+## The positions of names in patterns like `Point{ x, y }`.
+fn _short_fields(n: Node, found: mut ref Map(int, bool))
+    if n.kind == Kind.Named and n.has(ast.SHORT) then found.insert(n.pos, true)
+    for c in n.children() do _short_fields(c, found)

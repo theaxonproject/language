@@ -1,0 +1,61 @@
+use axstd.concurrency.{ Arc, AtomicInt, Lazy, Mutex, RwLock, WaitGroup }
+use axstd.task.{ parallel_map, with_timeout }
+
+struct Account
+    balance: int
+
+impl Account
+    fn deposit(mut self, n: int)
+        let b = self.balance
+        sleep(0)
+        self.balance = b + n
+
+fn work(shared: Arc(Mutex(int)), n: int)
+    for _i in 0..n do
+        let mut value = shared.lock()
+        let old = *value
+        sleep(0)
+        *value = old + 1
+
+fn main()
+    let n = Arc.new(Mutex.new(0))
+    task_group do
+        for _i in 0..5 do
+            task do work(n.clone(), 10)
+    println(n.get(), n.is_locked())
+    let acc = Mutex.new(Account{ balance: 0 })
+    task_group do
+        for _i in 0..5 do
+            task do acc.lock().deposit(10)
+    println(acc.lock().balance)
+    let rw = RwLock.new({ "a": 1 })
+    task_group do
+        for _i in 0..3 do
+            task do
+                let m = rw.read()
+                sleep(1)
+                assert(not m.is_empty())
+        task do
+            let mut m = rw.write()
+            m.insert("b", 2)
+            sleep(1)
+            m.insert("c", 3)
+    println(rw.read(), rw.read().len())
+    let results = parallel_map([1, 2, 3, 4], x => x * x, limit: 2)
+    println(results, with_timeout(5, () => sleep(1000)), with_timeout(1000, () => 7))
+    let total = AtomicInt.new()
+    let wg = WaitGroup.new()
+    for i in 0..10 do
+        wg.add()
+        task do
+            sleep(1)
+            total.add(i)
+            wg.done()
+    wg.wait()
+    println(total.load())
+    let lazy = Lazy.new(() => 40 + 2)
+    println(lazy.get(), lazy.get())
+    let v = Arc.new([1, 2])
+    let w = v.clone()
+    w.push(3)
+    println(v, v.len(), v.ptr_eq(w), v == w)

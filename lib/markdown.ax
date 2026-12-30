@@ -1,0 +1,314 @@
+## Markdown, a simple notation for formatted text, as HTML.
+##
+##     markdown.to_html("# Hello\n\nThis is *important*.")
+##     # "<h1>Hello</h1>\n<p>This is <em>important</em>.</p>\n"
+##
+## Supported are headings, paragraphs, lists, quotes, tables, blocks of code,
+## rules, emphasis, `code`, links, and images. HTML in the text is shown as it
+## is written, so texts from others can do no harm.
+use html
+
+## Turns Markdown into HTML. `code` makes the HTML of a block of code from its
+## text and its language, for example to give it colors.
+fn to_html(text: str, code: (fn(str, str) -> str)? = none) -> str
+    let writer = _Writer{ code: code.unwrap_or((text: str, _: str) => html.escape(text)) }
+    return writer.blocks(text.replace("\r\n", "\n").replace("\t", "    ").lines())
+
+## Only the notations inside of a line: emphasis, code, and links.
+fn line_to_html(text: str) -> str = _inline(text)
+
+struct _Writer
+    code: fn(str, str) -> str
+
+fn _indent_of(line: str) -> int = line.len() - line.trim_start(" ").len()
+
+## The width of "- " or "1. " at the beginning of a line, or none.
+fn _bullet(line: str) -> int?
+    let text = line.trim_start(" ")
+    let before = line.len() - text.len()
+    if text.starts_with("- ") or text.starts_with("* ") or text.starts_with("+ ") then
+        return Some(before + 2)
+    let digits = text.scan("0123456789", 0, inside: true)
+    if digits > 0
+            and digits < 10
+            and (text[digits..].starts_with(". ") or text[digits..].starts_with(") ")) then
+        return Some(before + digits + 2)
+    return none
+
+fn _is_rule(line: str) -> bool
+    let text = line.replace(" ", "")
+    return text.len() >= 3 and ["-", "*", "_"].any(c => text == c.repeat(text.len()))
+
+fn _heading(line: str) -> int?
+    let level = line.scan("#", 0, inside: true)
+    return if level > 0 and level < 7 and line[level..].starts_with(" ") then Some(level) else none
+
+fn _is_divider(line: str) -> bool =
+    line.contains("-") and line.contains("|") and line.chars().all(c => "|-: ".contains(c))
+
+fn _cells(line: str) -> Vec(str)
+    let mut out: Vec(str) = []
+    let mut cell = ""
+    let mut is_code = false
+    let chars = line.trim().strip_prefix("|").unwrap_or(line.trim()).chars()
+    for (i, c) in chars.enumerate() do
+        if c == "`" then is_code = not is_code
+        if c == "|" and not is_code and (i == 0 or chars[i - 1] != "\\") then
+            out.push(cell.trim())
+            cell = ""
+        else
+            cell += c
+    if cell.trim() != "" then out.push(cell.trim())
+    return out.map(c => c.replace("\\|", "|"))
+
+impl _Writer
+    fn blocks(self, lines: Vec(str), tight: bool = false) -> str
+        let mut out = ""
+        let mut i = 0
+        while i < lines.len() do
+            let line = lines[i]
+            let text = line.trim()
+            let start = i
+            if text == "" then
+                i += 1
+            else if _indent_of(line) >= 4 then
+                while i < lines.len() and (_indent_of(lines[i]) >= 4 or lines[i].trim() == "") do
+                    i += 1
+                let code = lines[start..i]
+                    .map(l => if l.len() > 4 then l[4..] else "")
+                    .join("\n")
+                    .trim_end()
+                out += f"<pre><code>{(self.code)(code, "")}</code></pre>\n"
+            else if text.starts_with("```") or text.starts_with("~~~") then
+                let fence = text[0..text.scan(text[0..1], 0, inside: true)]
+                i += 1
+                while i < lines.len() and not lines[i].trim().starts_with(fence) do i += 1
+                let code = lines[start + 1..i]
+                    .map(l => l[min(_indent_of(line), _indent_of(l))..])
+                    .join("\n")
+                out += f"<pre><code>{(self.code)(code, text[fence.len()..].trim())}</code></pre>\n"
+                i += 1
+            else if let Some(level) = _heading(text) then
+                let title = text[level + 1..].trim().trim_end("#").trim()
+                out += f"<h{level} id=\"{anchor(title)}\">{_inline(title)}</h{level}>\n"
+                i += 1
+            else if _is_rule(text) then
+                out += "<hr>\n"
+                i += 1
+            else if text.starts_with(">") then
+                while i < lines.len() and lines[i].trim() != "" do i += 1
+                let inner = lines[start..i].map(_unquoted)
+                out += f"<blockquote>\n{self.blocks(inner)}</blockquote>\n"
+            else if _bullet(line) is not none then
+                let (list, end) = self.list(lines, i)
+                out += list
+                i = end
+            else if i + 1 < lines.len()
+                    and text.contains("|")
+                    and _is_divider(lines[i + 1].trim()) then
+                while i < lines.len() and lines[i].contains("|") do i += 1
+                out += _table(lines[start..i].to_vec())
+            else
+                i += 1
+                while i < lines.len() and not self.ends_paragraph(lines[i]) do i += 1
+                let content = lines[start..i].map(l => l.trim_start()).join("\n").trim_end()
+                out += if tight then _inline(content) + "\n" else f"<p>{_inline(content)}</p>\n"
+        return out
+
+    fn ends_paragraph(self, line: str) -> bool
+        let text = line.trim()
+        return text == ""
+            or text.starts_with("```")
+            or text.starts_with("~~~")
+            or text.starts_with(">")
+            or _heading(text) is not none
+            or _bullet(line) is not none
+            or _is_rule(text)
+
+    fn list(self, lines: Vec(str), start: int) -> (str, int)
+        let own = _indent_of(lines[start])
+        let is_ordered = lines[start].trim()[0..1].is_digit()
+        let mut items: Vec(Vec(str)) = []
+        let mut is_loose = false
+        let mut i = start
+        while i < lines.len() do
+            let line = lines[i]
+            let width = _bullet(line)
+            if width is none
+                    or _indent_of(line) != own
+                    or line.trim()[0..1].is_digit() != is_ordered
+                    or _is_rule(line.trim()) then
+                break
+            let mut item = [line[width.unwrap()..]]
+            i += 1
+            while i < lines.len() do
+                let next = lines[i]
+                if next.trim() == "" then
+                    # an empty line only belongs to the list if it goes on after it
+                    let after = lines.skip(i).find(l => l.trim() != "").unwrap_or("")
+                    let goes_on = _bullet(after) is not none
+                        and _indent_of(after) == own
+                        and after.trim()[0..1].is_digit() == is_ordered
+                    if after == "" or _indent_of(after) <= own and not goes_on then break
+                    is_loose = true
+                    item.push("")
+                else if _indent_of(next) >= width.unwrap() then
+                    item.push(next[width.unwrap()..])
+                else if _bullet(next) is not none
+                        or item.last() == Some("")
+                        or self.ends_paragraph(next) then
+                    break
+                else
+                    item.push(next.trim())
+                i += 1
+            items.push(item)
+        let tag = if is_ordered then "ol" else "ul"
+        let inner = items.map(item =>
+            f"<li>{self.blocks(item, tight: not is_loose).trim_end()}</li>\n")
+        return (f"<{tag}>\n{inner.join("")}</{tag}>\n", i)
+
+fn _unquoted(line: str) -> str
+    let rest = line.trim_start().strip_prefix(">").unwrap_or(line)
+    return rest.strip_prefix(" ").unwrap_or(rest)
+
+fn _table(lines: Vec(str)) -> str
+    let styles = _cells(lines[1]).map(c =>
+        if c.starts_with(":") and c.ends_with(":") then
+            " style=\"text-align:center\""
+        else if c.ends_with(":") then
+            " style=\"text-align:right\""
+        else
+            "")
+    let body = lines.skip(2).map(l => _row(l, "td", styles)).join("")
+    return f"<table>\n<thead>\n{_row(lines[0], "th", styles)}</thead>\n<tbody>\n{body}</tbody>\n</table>\n"
+
+fn _row(line: str, tag: str, styles: Vec(str)) -> str
+    let cells = _cells(line)
+    let inner = styles
+        .enumerate()
+        .map(p => f"<{tag}{p.1}>{_inline(cells.get(p.0).unwrap_or(""))}</{tag}>")
+    return f"<tr>{inner.join("")}</tr>\n"
+
+## The name with which a link leads to a heading: "Lists and maps" is
+## "lists-and-maps".
+fn anchor(title: str) -> str
+    let mut out = ""
+    for c in title.to_lower().chars() do
+        if c == " " then out += "-"
+        else if c.is_alpha() or c.is_digit() or c == "-" or c == "_" then out += c
+    return out
+
+## The end of a mark like `**` that begins at a position, or none.
+fn _closing(text: str, mark: str, from: int) -> int?
+    if from >= text.len() or text.byte_at(from) == 32 then return none
+    let mut at = from
+    loop do
+        at = try text.find(mark, at)
+        if text.byte_at(at - 1) != 32 and at > from then
+            # with "_" only whole words can be marked: not a part of snake_case
+            let after = text[at + mark.len()..].chars().first().unwrap_or(" ")
+            if not mark.starts_with("_") or not (after.is_alpha() or after.is_digit()) then
+                return Some(at)
+        at += mark.len()
+
+fn _inline(text: str) -> str
+    let mut out = ""
+    let mut at = 0
+    while at < text.len() do
+        let stop = text.scan("\\`*_[!<h\n", at)
+        out += html.escape(text[at..stop])
+        at = stop
+        if at >= text.len() then break
+        let rest = text[at..]
+        let before = if at == 0 then " " else text[0..at].chars().last().unwrap()
+        let inside_word = before.is_alpha() or before.is_digit()
+        match rest[0..1] do
+            case "\\" if rest.len() > 1 and "\\`*_{}[]()#+-.!|<>~\"'".contains(rest[1..].chars()[0]) then
+                out += html.escape(rest[1..2])
+                at += 2
+            case "\n" then
+                out += if at > 1 and text[0..at].ends_with("  ") then "<br>\n" else "\n"
+                at += 1
+            case "`" then
+                let mark = "`".repeat(rest.scan("`", 0, inside: true))
+                match rest.find(mark, mark.len()) do
+                    case Some(end) then
+                        let code = rest[mark.len()..end]
+                        out += f"<code>{html.escape(if mark.len() > 1 then code.trim() else code)}</code>"
+                        at += end + mark.len()
+                    case None then
+                        out += mark
+                        at += mark.len()
+            case "*" | "_" if not (rest.starts_with("_") and inside_word) then
+                let double = rest.len() > 1 and rest[0..1] == rest[1..].chars()[0]
+                let mark = if double then rest[0..1].repeat(2) else rest[0..1]
+                match _closing(rest, mark, mark.len()) do
+                    case Some(end) then
+                        let tag = if double then "strong" else "em"
+                        out += f"<{tag}>{_inline(rest[mark.len()..end])}</{tag}>"
+                        at += end + mark.len()
+                    case None then
+                        out += mark
+                        at += mark.len()
+            case "[" | "!" then
+                match _link(rest) do
+                    case Some((link, length)) then
+                        out += link
+                        at += length
+                    case None then
+                        out += rest[0..1]
+                        at += 1
+            case "<" | "h" then
+                match _address(rest) do
+                    case Some((address, length)) if not inside_word then
+                        out += f"<a href=\"{html.escape(address)}\">{html.escape(address)}</a>"
+                        at += length
+                    case _ then
+                        out += html.escape(rest[0..1])
+                        at += 1
+            case _ then
+                out += html.escape(rest[0..1])
+                at += 1
+    return out
+
+## `[text](address)` or `![text](address)`, and its length.
+fn _link(text: str) -> (str, int)?
+    let is_image = text.starts_with("!")
+    let start = if is_image then 2 else 1
+    if is_image and not text.starts_with("![") then return none
+    let mut depth = 1
+    let mut end = start
+    while end < text.len() do
+        end = text.scan("[]", end)
+        if end >= text.len() then return none
+        depth += if text.byte_at(end) == 91 then 1 else -1
+        if depth == 0 then break
+        end += 1
+    if not text[end..].starts_with("](") then return none
+    let close = try text.find(")", end)
+    let (address, title) = text[end + 2..close]
+        .split_once(" ")
+        .unwrap_or((text[end + 2..close], ""))
+    let label = text[start..end]
+    let shown = if title == "" then "" else f" title=\"{html.escape(title.trim("\""))}\""
+    # nothing but the usual kinds of addresses, so not "javascript:"
+    let is_safe = not address.contains(":")
+        or ["http://", "https://", "mailto:"].any(p => address.to_lower().starts_with(p))
+        or address.find(":").unwrap() > address.find("/").unwrap_or(address.len())
+    if not is_safe then return Some((_inline(label), close + 1))
+    if is_image then
+        return Some((
+            f"<img src=\"{html.escape(address)}\" alt=\"{html.escape(label)}\"{shown}>", close + 1,
+        ))
+    return Some((f"<a href=\"{html.escape(address)}\"{shown}>{_inline(label)}</a>", close + 1))
+
+## An address like `https://…` or `<https://…>` in the text.
+fn _address(text: str) -> (str, int)?
+    let is_marked = text.starts_with("<")
+    let inner = if is_marked then text[1..] else text
+    if not inner.starts_with("http://") and not inner.starts_with("https://") then return none
+    if is_marked then
+        let end = try inner.find(">")
+        return Some((inner[0..end], end + 2))
+    let address = inner[0..inner.scan(" \n<>\"`)", 0)].trim_end(".,;:!?")
+    return Some((address, address.len()))

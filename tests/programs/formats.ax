@@ -1,0 +1,87 @@
+use axstd.csv
+use axstd.msgpack
+use axstd.toml
+
+struct Person
+    name: str
+    age: int
+    email: str?
+
+fn main()
+    let text = """
+# comment
+title = "TOML \\u00e9"
+count = 1_000
+hex = 0xff
+f = 3.14e2
+neg = -7
+yes = true
+date = 1979-05-27T07:32:00Z
+day = 1979-05-27
+time = 07:32:00
+arr = [1, 2, # c
+  3,]
+lit = 'C:\\path'
+multi = \"\"\"
+Roses
+are \\
+   red\"\"\"
+a.b.c = 5
+"quoted key" = 1
+
+[owner]
+name = "Tom"
+[owner.address]
+city = "X"
+
+[servers]
+[servers.alpha]
+ip = "10.0.0.1"
+point = { x = 1, y = { z = 2 } }
+
+[[products]]
+name = "Hammer"
+[[products]]
+name = "Nail"
+[products.size]
+w = 1
+[[products.tags]]
+t = 1
+[[products.tags]]
+t = 2
+"""
+    let data = toml.parse(text)
+    println(data)
+    let again = toml.stringify(data.unwrap())
+    println(again)
+    println(toml.parse(again) == data)
+    for bad in [
+        "a", "a = ", "a = 1\na = 2", "[a]\n[a]", "a = 01", "a = \"x", "a = [1", "a.b = 1\na = 2",
+        "[x]\ny=1\n[x.y]", "a = {b = 1", "a = 1 2", "x = 1__0", "a = nope", "a = {b=1}\n[a.c]",
+        "x = 1.", "x = .5",
+    ] do
+        println(toml.parse(bad))
+    println(csv.parse("a,b\n1,\"x,\"\"y\"\"\nz\"\r\n,\n"))
+    println(csv.parse_records("name,age\nAda,36\nBob,5\n"))
+    let people = csv.parse_as(Person)("name,age,email\nAda,36,a@b.c\nBob,5,\n")
+    println(people)
+    println(csv.stringify(people.unwrap()), csv.stringify([[1, "a,b"], ["q\"", none]]))
+    println(csv.parse_as(Person)("name,age,email\nAda,x,\n"), csv.parse_records("a,b\n1\n"))
+    let mixed: Vec(any) = [1, -5, 300, -300, 70000, -70000, 5000000000, 1.5, true, none]
+    let v = { "a": mixed, "b": "text", "c": { "d": [] } }
+    let packed = msgpack.pack(v)
+    println(packed.len(), msgpack.unpack(packed), msgpack.unpack(packed) == Ok(v))
+    println(
+        msgpack.unpack_as(Person)(msgpack.pack(Person{ name: "x", age: 5, email: none })),
+        msgpack.unpack([0xc1_u8]),
+        msgpack.unpack([0x92_u8]),
+    )
+    println(
+        msgpack.unpack(msgpack.pack("bytes".bytes())),
+        msgpack.pack("a".repeat(40)).len(),
+        msgpack.unpack(msgpack.pack((0..20).to_vec())),
+    )
+    println(
+        msgpack.unpack([0xca_u8, 0x3f_u8, 0xc0_u8, 0_u8, 0_u8]),
+        msgpack.unpack(msgpack.pack(18446744073709551615_u64)),
+    )

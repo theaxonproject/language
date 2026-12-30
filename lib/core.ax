@@ -1,0 +1,1363 @@
+## The names that every program can use without importing anything: basic
+## functions, and the methods of the built-in types.
+##
+## Methods marked `extern` are implemented by the interpreter
+## (src/natives.c); the others are ordinary AXON code.
+
+# ---------------------------------------------------------------- output, input
+
+## Writes its arguments to standard output, separated by spaces.
+extern fn print(args: ...any)
+
+## Like `print`, followed by a line break.
+extern fn println(args: ...any)
+
+## Writes its arguments to standard error, separated by spaces.
+extern fn eprint(args: ...any)
+
+## Like `eprint`, followed by a line break.
+extern fn eprintln(args: ...any)
+
+## Reads one line from standard input, without its line ending. Returns `none`
+## at the end of the input. Standard output is flushed first, so prompts written
+## with `print` are visible.
+extern fn read_line() -> str?
+
+# ---------------------------------------------------------------- failing
+
+## Stops the current task. Deferred expressions still run, and the program ends
+## with exit status 101 unless `catch_panic` steps in.
+extern fn panic(msg: any = "explicit panic") -> never
+
+## Panics when a condition does not hold.
+extern fn assert(cond: bool, msg: any = "assertion failed")
+
+## Panics when two values differ, and shows both of them.
+extern fn assert_eq[T](a: T, b: T, msg: any = none)
+
+## Panics when two values are equal.
+fn assert_ne[T](a: T, b: T, msg: any = none)
+    if a == b then
+        let text = f"assert_ne failed: both values are {a}"
+        panic(if msg is none then text else f"{text}: {msg}")
+
+## Marks code that has not been written yet.
+fn todo(msg: any = "not yet implemented") -> never = panic(msg)
+
+## Marks code that can never run.
+fn unreachable(msg: any = "entered unreachable code") -> never = panic(msg)
+
+## Marks an operation that is not supported.
+fn unimplemented(msg: any = "not implemented") -> never = panic(msg)
+
+## Calls a function and turns a panic into an `Err` with its message.
+extern fn catch_panic[T](f: fn() -> T) -> T!str
+
+# ---------------------------------------------------------------- values and types
+
+## The type of a value: `type_of(1) == int`.
+extern fn type_of(value: any) -> type
+
+extern fn type_name_of(value: any) -> str
+
+## Returns a function that tells the name of a type: `type_name(int)()`.
+fn type_name(T: type) -> fn() -> str = () => T.name()
+
+## Returns a function that tells how many bytes a value of a type occupies when
+## it is passed to a C library: `size_of(int32)()`. References take 8 bytes.
+fn size_of(T: type) -> fn() -> int
+    let bytes = match T.name() do
+        case "bool" | "int8" | "uint8" then 1
+        case "int16" | "uint16" then 2
+        case "int32" | "uint32" | "float32" then 4
+        case "void" then 0
+        case _ then 8
+    return () => bytes
+
+## A number that is equal for equal values.
+extern fn hash(value: any) -> int
+
+## Tells whether two values are the same object in memory. Use `==` to compare
+## contents.
+extern fn same(a: any, b: any) -> bool
+
+## Compares two values: negative, zero, or positive when `a` is less than,
+## equal to, or greater than `b`.
+extern fn compare[T](a: T, b: T) -> int
+
+## The length of a string, a collection, or anything else with a `len` method.
+fn len(value: any) -> int = value.len()
+
+## The larger one of two values.
+fn max[T](a: T, b: T) -> T = if a >= b then a else b
+
+## The smaller one of two values.
+fn min[T](a: T, b: T) -> T = if a <= b then a else b
+
+## The distance of a number from zero.
+fn abs[T](x: T) -> T = if x < 0 then -x else x
+
+## Pauses the current task for a number of milliseconds.
+extern fn sleep(ms: float)
+
+# ---------------------------------------------------------------- traits
+
+## Types that decide how they are displayed: `print` returns the text that
+## `println`, f-strings and `to_string` use.
+trait Printable
+    fn print(self) -> str
+
+## Types with their own notion of equality. All other types compare by contents.
+trait Eq
+    fn eq(self, other: Self) -> bool
+
+## Types with their own order; see the function `compare`.
+trait Ord
+    fn compare(self, other: Self) -> int
+
+## Types with their own hash. Values that are equal must have equal hashes.
+trait Hash
+    fn hash(self) -> int
+
+## Types with an "empty" value.
+trait Default
+    fn default() -> Self
+
+## Every type can be cloned, copied, and shown for debugging; these traits exist
+## for use in bounds and `@derive`.
+trait Clone
+
+trait Copy
+
+trait Debug
+
+trait Send
+
+trait Sync
+
+## Values that `for` can walk through: `next` returns `none` at the end.
+##
+## The other methods work step by step, so they are fine for long or endless
+## sequences, too. Lists have methods with the same names that return lists.
+trait Iterator(T)
+    fn next(mut self) -> T?
+
+    fn map[U](mut self, f: fn(T) -> U) -> Generator(U) = Generator{ step: () => self.next().map(f) }
+
+    fn filter(mut self, f: fn(T) -> bool) -> Generator(T) = Generator{ step: () => self.find(f) }
+
+    ## The first `n` values.
+    fn take(mut self, n: int) -> Generator(T)
+        let mut left = n
+
+        fn step() -> T?
+            left -= 1
+            return if left < 0 then none else self.next()
+
+        return Generator{ step: step }
+
+    ## All values but the first `n`.
+    fn skip(mut self, n: int) -> Generator(T)
+        let mut left = n
+
+        fn step() -> T?
+            while left > 0 do
+                left -= 1
+                try self.next()
+            return self.next()
+
+        return Generator{ step: step }
+
+    ## The values before the first one that does not fulfill a condition.
+    fn take_while(mut self, f: fn(T) -> bool) -> Generator(T)
+        let mut done = false
+
+        fn step() -> T?
+            if done then return none
+            let x = try self.next()
+            done = not f(x)
+            return if done then none else Some(x)
+
+        return Generator{ step: step }
+
+    ## The values from the first one on that does not fulfill a condition.
+    fn skip_while(mut self, f: fn(T) -> bool) -> Generator(T)
+        let mut skipping = true
+
+        fn step() -> T?
+            let mut x = try self.next()
+            while skipping and f(x) do
+                x = try self.next()
+            skipping = false
+            return Some(x)
+
+        return Generator{ step: step }
+
+    ## Pairs of positions and values.
+    fn enumerate(mut self) -> Generator((int, T))
+        let mut i = -1
+
+        fn step() -> (int, T)?
+            let x = try self.next()
+            i += 1
+            return Some((i, x))
+
+        return Generator{ step: step }
+
+    ## Pairs of values from two sequences; ends with the shorter one.
+    fn zip[U](mut self, other: any) -> Generator((T, U))
+        let mut second = iterate(other)
+
+        fn step() -> (T, U)?
+            let x = try self.next()
+            let y = try second.next()
+            return Some((x, y))
+
+        return Generator{ step: step }
+
+    ## The values of this sequence, followed by those of another one.
+    fn chain(mut self, other: any) -> Generator(T)
+        let mut second = iterate(other)
+        return Generator{ step: () => self.next().or_else(() => second.next()) }
+
+    ## All remaining values as a list.
+    fn to_vec(mut self) -> Vec(T)
+        let mut out: Vec(T) = []
+        for x in self do
+            out.push(x)
+        return out
+
+    fn collect(mut self) -> Vec(T) = self.to_vec()
+
+    fn fold[A](mut self, start: A, f: fn(A, T) -> A) -> A
+        let mut acc = start
+        for x in self do
+            acc = f(acc, x)
+        return acc
+
+    fn for_each(mut self, f: fn(T) -> any)
+        for x in self do
+            f(x)
+
+    fn count(mut self) -> int = self.fold(0, (n, _) => n + 1)
+
+    fn sum(mut self) -> T
+        let mut total: any = 0
+        for x in self do
+            total += x
+        return total
+
+    fn any(mut self, f: fn(T) -> bool) -> bool = self.find(f) is not none
+
+    fn all(mut self, f: fn(T) -> bool) -> bool = self.find(x => not f(x)) is none
+
+    ## The next value that fulfills a condition.
+    fn find(mut self, f: fn(T) -> bool) -> T?
+        while let Some(x) = self.next() do
+            if f(x) then return Some(x)
+        return none
+
+    fn join(mut self, separator: str = "") -> str = self.to_vec().join(separator)
+
+## An iterator that gets its values from a function:
+##
+##     let mut n = 0
+##     let squares = Generator.new(() =>
+##         n += 1
+##         Some(n * n))
+##     println(squares.take(3).to_vec())
+@shared
+struct Generator(T)
+    step: fn() -> T?
+
+impl[T] Generator(T)
+    fn new(step: fn() -> T?) -> Generator(T) = Generator{ step: step }
+
+impl[T] Generator(T) as Iterator(T)
+    fn next(mut self) -> T? = (self.step)()
+
+## An iterator over a list, a range, a string, a map, or anything else that
+## `for` accepts.
+fn iterate[T](items: any) -> Generator(T)
+    if type_of(items).implements(Iterator) then return Generator{ step: () => items.next() }
+    let list = if type_of(items) == Vec or type_of(items) == Range then items else items.iter()
+    if type_of(list).implements(Iterator) then return Generator{ step: () => list.next() }
+    let mut i = -1
+
+    fn step() -> T?
+        i += 1
+        return list.get(i)
+
+    return Generator{ step: step }
+
+## Collections that `for` can walk through: `iter` returns a list, an iterator,
+## or another collection.
+trait Iterable(T)
+    fn iter(self) -> any
+
+    fn to_vec(self) -> Vec(T) = iterate(self).to_vec()
+
+## Resources that `with` closes at the end of its block.
+trait Closer
+    fn close(self)
+
+# ---------------------------------------------------------------- Option and Result
+
+# axlint: allow W010
+## Wraps a value: the opposite of `none`.
+fn Some[T](value: T) -> T? = Some(value)
+
+# axlint: allow W010
+## The result of an operation that went well.
+fn Ok[T, E](value: T) -> T!E = Ok(value)
+
+# axlint: allow W010
+## The result of an operation that failed.
+fn Err[T, E](error: E) -> T!E = Err(error)
+
+impl[T] Option(T)
+    extern fn is_some(self) -> bool
+
+    extern fn is_none(self) -> bool
+
+    ## Is there a value that fulfills a condition?
+    fn is_some_and(self, f: fn(T) -> bool) -> bool = self is not none and f(self.unwrap())
+
+    ## The value inside; panics when there is none.
+    extern fn unwrap(self) -> T
+
+    ## Like `unwrap`, with a message of your own.
+    extern fn expect(self, msg: any) -> T
+
+    extern fn unwrap_or(self, default: T) -> T
+
+    fn unwrap_or_else(self, f: fn() -> T) -> T = if self is none then f() else self.unwrap()
+
+    fn map[U](self, f: fn(T) -> U) -> U? = if self is none then none else Some(f(self.unwrap()))
+
+    fn and_then[U](self, f: fn(T) -> U?) -> U? = if self is none then none else f(self.unwrap())
+
+    ## Keeps the value only when it fulfills a condition.
+    fn filter(self, f: fn(T) -> bool) -> T? =
+        if self is not none and f(self.unwrap()) then self else none
+
+    fn or(self, other: T?) -> T? = if self is none then other else self
+
+    fn or_else(self, f: fn() -> T?) -> T? = if self is none then f() else self
+
+    ## Turns `none` into a failure.
+    extern fn ok_or[E](self, error: E) -> T!E
+
+impl[T, E] Result(T, E)
+    extern fn is_ok(self) -> bool
+
+    extern fn is_err(self) -> bool
+
+    fn is_ok_and(self, f: fn(T) -> bool) -> bool = self.is_ok() and f(self.unwrap())
+
+    fn is_err_and(self, f: fn(E) -> bool) -> bool = self.is_err() and f(self.unwrap_err())
+
+    ## The value of a success; panics on `Err`.
+    extern fn unwrap(self) -> T
+
+    ## Like `unwrap`, with a message of your own in front of the error.
+    extern fn expect(self, msg: any) -> T
+
+    ## The error of a failure; panics on `Ok`.
+    extern fn unwrap_err(self) -> E
+
+    extern fn unwrap_or(self, default: T) -> T
+
+    fn unwrap_or_else(self, f: fn(E) -> T) -> T =
+        if self.is_ok() then self.unwrap() else f(self.unwrap_err())
+
+    ## The value as an Option, without the error.
+    extern fn ok(self) -> T?
+
+    ## The error as an Option.
+    extern fn err(self) -> E?
+
+    fn map[U](self, f: fn(T) -> U) -> U!E =
+        if self.is_ok() then Ok(f(self.unwrap())) else Err(self.unwrap_err())
+
+    fn map_err[F](self, f: fn(E) -> F) -> T!F =
+        if self.is_ok() then Ok(self.unwrap()) else Err(f(self.unwrap_err()))
+
+    fn and_then[U](self, f: fn(T) -> U!E) -> U!E =
+        if self.is_ok() then f(self.unwrap()) else Err(self.unwrap_err())
+
+    fn or_else(self, f: fn(E) -> T!E) -> T!E = if self.is_ok() then self else f(self.unwrap_err())
+
+# ---------------------------------------------------------------- every type
+
+impl any
+    ## The text that `println` shows for the value.
+    extern fn to_string(self) -> str
+
+    ## A deep copy.
+    extern fn clone(self) -> Self
+
+# ---------------------------------------------------------------- str
+
+## Strings are immutable UTF-8 text. Lengths and positions count bytes;
+## `chars()` and `for` go through whole characters.
+impl str
+    ## The length in bytes.
+    extern fn len(self) -> int
+
+    extern fn is_empty(self) -> bool
+
+    ## The number of characters.
+    extern fn char_count(self) -> int
+
+    ## Removes white space, or the given characters, from both ends.
+    extern fn trim(self, chars: str? = none) -> str
+
+    extern fn trim_start(self, chars: str? = none) -> str
+
+    extern fn trim_end(self, chars: str? = none) -> str
+
+    ## Changes the letters a-z to capitals.
+    extern fn to_upper(self) -> str
+
+    ## Changes the letters A-Z to small ones.
+    extern fn to_lower(self) -> str
+
+    fn to_uppercase(self) -> str = self.to_upper()
+
+    fn to_lowercase(self) -> str = self.to_lower()
+
+    extern fn contains(self, part: str) -> bool
+
+    extern fn starts_with(self, prefix: str) -> bool
+
+    extern fn ends_with(self, suffix: str) -> bool
+
+    ## The rest after a prefix, or `none` when the string starts differently.
+    extern fn strip_prefix(self, prefix: str) -> str?
+
+    extern fn strip_suffix(self, suffix: str) -> str?
+
+    ## The position of the first occurrence at or after `from`.
+    extern fn find(self, part: str, from: int = 0) -> int?
+
+    ## The position of the last occurrence.
+    extern fn rfind(self, part: str) -> int?
+
+    ## How often a part occurs, without overlaps.
+    extern fn count(self, part: str) -> int
+
+    ## Splits at a separator, or at white space when none is given. With a
+    ## `limit`, the last part holds the unsplit rest.
+    extern fn split(self, sep: str? = none, limit: int = 0) -> Vec(str)
+
+    ## The parts before and after the first separator.
+    extern fn split_once(self, sep: str) -> (str, str)?
+
+    ## The parts before and after the last separator.
+    extern fn rsplit_once(self, sep: str) -> (str, str)?
+
+    ## The lines, without their line endings.
+    extern fn lines(self) -> Vec(str)
+
+    ## Replaces all places where a text occurs, or only the first ones.
+    extern fn replace(self, from: str, to: str, limit: int = -1) -> str
+
+    extern fn repeat(self, n: int) -> str
+
+    ## The characters, as strings.
+    extern fn chars(self) -> Vec(str)
+
+    extern fn bytes(self) -> Vec(uint8)
+
+    ## The code points of all characters.
+    extern fn codes(self) -> Vec(int)
+
+    ## The code point of the first character.
+    extern fn code(self) -> int
+
+    ## The byte at a position, or -1 outside of the string.
+    extern fn byte_at(self, i: int) -> int
+
+    ## The character that starts at a byte position.
+    fn char_at(self, i: int) -> str?
+        let b = self.byte_at(i)
+        if b < 0 then return none
+        let size = if b < 0x80 then 1 else if b >= 0xf0 then 4 else if b >= 0xe0 then 3 else 2
+        return Some(self[i..min(i + size, self.len())])
+
+    ## Breaks the text into lines of at most `width` characters at spaces.
+    fn wrap(self, width: int) -> Vec(str)
+        let mut lines: Vec(str) = []
+        for paragraph in self.split("\n") do
+            let mut line = ""
+            for word in paragraph.split(" ") do
+                if word.is_empty() then continue
+                if not line.is_empty() and line.char_count() + 1 + word.char_count() > width then
+                    lines.push(line)
+                    line = ""
+                line += if line.is_empty() then word else " " + word
+            lines.push(line)
+        return lines
+
+    ## Puts something in front of every line that is not empty.
+    fn indent(self, prefix: str) -> str
+        return self
+            .split("\n")
+            .map(line => if line.trim().is_empty() then line else prefix + line)
+            .join("\n")
+
+    ## Removes the spaces that all lines begin with.
+    fn dedent(self) -> str
+        let lines = self.split("\n")
+        let filled = lines.filter(l => not l.trim().is_empty())
+        let depth = filled.map(l => l.len() - l.trim_start().len()).min().unwrap_or(0)
+        return lines.map(l => if l.trim().is_empty() then "" else l[depth..]).join("\n")
+
+    ## "customerName" and "Customer Name" become "customer_name".
+    fn to_snake_case(self) -> str = _words(self).map(w => w.to_lower()).join("_")
+
+    ## "Customer Name" becomes "customer-name".
+    fn to_kebab_case(self) -> str = _words(self).map(w => w.to_lower()).join("-")
+
+    ## "customer_name" becomes "CustomerName".
+    fn to_pascal_case(self) -> str = _words(self).map(w => w.to_lower().capitalize()).join("")
+
+    ## "customer_name" becomes "customerName".
+    fn to_camel_case(self) -> str
+        return _words(self)
+            .enumerate()
+            .map(e => if e.0 == 0 then e.1.to_lower() else e.1.to_lower().capitalize())
+            .join("")
+
+    ## The next position, from `from` on, whose byte is in `set` (or is not,
+    ## when `inside` is true); the length if there is none. For scanners.
+    extern fn scan(self, set: str, from: int = 0, inside: bool = false) -> int
+
+    ## The part in a range of byte positions, like `s[a..b]`.
+    extern fn slice(self, range: Range(int)) -> str
+
+    extern fn sub(self, start: int, end: int) -> str
+
+    ## The characters in opposite order.
+    extern fn reverse(self) -> str
+
+    extern fn is_digit(self) -> bool
+
+    extern fn is_alpha(self) -> bool
+
+    extern fn is_alnum(self) -> bool
+
+    extern fn is_space(self) -> bool
+
+    extern fn is_upper(self) -> bool
+
+    extern fn is_lower(self) -> bool
+
+    extern fn is_hex(self) -> bool
+
+    extern fn is_ascii(self) -> bool
+
+    ## Converts the text to a number or bool: `"42".parse(int)`.
+    extern fn parse(self, T: type) -> T!str
+
+    ## Reads an integer with digits in another base, such as 16.
+    extern fn parse_radix(self, base: int) -> int!str
+
+    ## Fills up with a character on the left until the string is `width`
+    ## characters long.
+    fn pad_start(self, width: int, fill: str = " ") -> str =
+        fill.repeat(width - self.char_count()) + self
+
+    fn pad_end(self, width: int, fill: str = " ") -> str =
+        self + fill.repeat(width - self.char_count())
+
+    fn center(self, width: int, fill: str = " ") -> str
+        let missing = max(0, width - self.char_count())
+        return fill.repeat(missing / 2) + self + fill.repeat(missing - missing / 2)
+
+    ## The first letter as a capital, the rest unchanged.
+    fn capitalize(self) -> str =
+        if self.is_empty() then self else self.sub(0, 1).to_upper() + self.sub(1, self.len())
+
+    ## Negative, zero, or positive when the string sorts before, with, or after
+    ## another one.
+    fn compare(self, other: str) -> int = compare(self, other)
+
+    ## How many characters have to be changed, added, removed, or swapped with
+    ## their neighbor to get the other text.
+    fn distance(self, other: str) -> int
+        let x = self.chars()
+        let y = other.chars()
+        let mut before: Vec(int) = []
+        let mut row = (0..=y.len()).to_vec()
+        for i in 0..x.len() do
+            let mut next = [i + 1]
+            for j in 0..y.len() do
+                let mut best = min(
+                    min(row[j + 1], next[j]) + 1, row[j] + (if x[i] == y[j] then 0 else 1),
+                )
+                if i > 0 and j > 0 and x[i] == y[j - 1] and x[i - 1] == y[j] then
+                    best = min(best, before[j - 1] + 1)
+                next.push(best)
+            before = row
+            row = next
+        return row[y.len()]
+
+    fn iter(self) -> Vec(str) = self.chars()
+
+    fn to_string(self) -> str = self
+
+    ## The character with a code point.
+    extern fn from_code(code: int) -> str
+
+    ## Converts bytes to text; fails when they are not valid UTF-8.
+    extern fn from_utf8(bytes: Vec(uint8)) -> str!str
+
+    ## Converts bytes to text and replaces what is not valid UTF-8.
+    extern fn from_utf8_lossy(bytes: Vec(uint8)) -> str
+
+## The words of a name, whatever way they are joined.
+fn _words(text: str) -> Vec(str)
+    let mut words: Vec(str) = []
+    let mut word = ""
+    let chars = text.chars()
+    for (i, c) in chars.enumerate() do
+        if not c.is_alnum() then
+            if not word.is_empty() then words.push(word)
+            word = ""
+            continue
+        let after_lower = i > 0 and (chars[i - 1].is_lower() or chars[i - 1].is_digit())
+        let before_lower = i > 0
+            and chars[i - 1].is_upper()
+            and i + 1 < chars.len()
+            and chars[i + 1].is_lower()
+        if c.is_upper() and (after_lower or before_lower) and not word.is_empty() then
+            words.push(word)
+            word = ""
+        word += c
+    if not word.is_empty() then words.push(word)
+    return words
+
+# ---------------------------------------------------------------- numbers
+
+impl bool
+    fn to_int(self) -> int = if self then 1 else 0
+
+## Integers are checked: a result that does not fit panics with "integer
+## overflow" (unless the program runs with `--release`, where it wraps around).
+impl int
+    const MAX = 9223372036854775807
+    const MIN = -9223372036854775808
+
+    fn abs(self) -> Self = if self < 0 then -self else self
+
+    fn min(self, other: Self) -> Self = if other < self then other else self
+
+    fn max(self, other: Self) -> Self = if other > self then other else self
+
+    fn clamp(self, low: Self, high: Self) -> Self =
+        if self < low then low else if self > high then high else self
+
+    ## -1, 0, or 1.
+    fn signum(self) -> int = if self > 0 then 1 else if self < 0 then -1 else 0
+
+    fn is_even(self) -> bool = self % 2 == 0
+
+    fn is_odd(self) -> bool = self % 2 != 0
+
+    extern fn pow(self, exponent: int) -> Self
+
+    ## The greatest common divisor.
+    fn gcd(self, other: Self) -> Self
+        let mut a = self.abs()
+        let mut b = other.abs()
+        while b != 0 do
+            (a, b) = (b, a % b)
+        return a
+
+    fn to_float(self) -> float = self as float
+
+    ## The digits in another base, between 2 and 36.
+    extern fn to_radix(self, base: int) -> str
+
+    fn to_hex(self) -> str = self.to_radix(16)
+
+    ## Arithmetic that never panics: the result wraps around.
+    extern fn wrapping_add(self, other: Self) -> Self
+
+    extern fn wrapping_sub(self, other: Self) -> Self
+
+    extern fn wrapping_mul(self, other: Self) -> Self
+
+    ## Converts to another integer type by keeping the low bits.
+    extern fn wrap(self, T: type) -> T
+
+    ## `none` instead of a panic when the result does not fit.
+    fn checked_add(self, other: Self) -> Self? = catch_panic(() => self + other).ok()
+
+    fn checked_sub(self, other: Self) -> Self? = catch_panic(() => self - other).ok()
+
+    fn checked_mul(self, other: Self) -> Self? = catch_panic(() => self * other).ok()
+
+    fn checked_div(self, other: Self) -> Self? = catch_panic(() => self / other).ok()
+
+    extern fn count_ones(self) -> int
+
+    extern fn leading_zeros(self) -> int
+
+    extern fn trailing_zeros(self) -> int
+
+    fn compare(self, other: Self) -> int =
+        if self < other then -1 else if self > other then 1 else 0
+
+impl int8
+    const MAX: int8 = 127
+    const MIN: int8 = -128
+
+impl int16
+    const MAX: int16 = 32767
+    const MIN: int16 = -32768
+
+impl int32
+    const MAX: int32 = 2147483647
+    const MIN: int32 = -2147483648
+
+impl uint8
+    const MAX: uint8 = 255
+    const MIN: uint8 = 0
+
+impl uint16
+    const MAX: uint16 = 65535
+    const MIN: uint16 = 0
+
+impl uint32
+    const MAX: uint32 = 4294967295
+    const MIN: uint32 = 0
+
+impl uint64
+    const MAX: uint64 = 18446744073709551615_u64
+    const MIN: uint64 = 0
+
+impl float64
+    const INFINITY = 1e999
+    const NAN = 1e999 - 1e999
+    const EPSILON = 2.220446049250313e-16
+    const MAX = 1.7976931348623157e308
+
+    ## Rounding returns an `int` and panics when it does not fit.
+    extern fn floor(self) -> int
+
+    extern fn ceil(self) -> int
+
+    ## To the nearest integer; halves go away from zero.
+    extern fn round(self) -> int
+
+    ## Cuts off the digits after the decimal point.
+    extern fn to_int(self) -> int
+
+    fn trunc(self) -> int = self.to_int()
+
+    ## The digits after the decimal point.
+    fn fract(self) -> Self = self - (self.to_int() as float)
+
+    extern fn sqrt(self) -> Self
+
+    extern fn pow(self, exponent: float) -> Self
+
+    fn abs(self) -> Self = if self < 0.0 or (self == 0.0 and 1.0 / self < 0.0) then -self else self
+
+    # axlint: allow W027
+    fn min(self, other: Self) -> Self = if other < self or self != self then other else self
+
+    # axlint: allow W027
+    fn max(self, other: Self) -> Self = if other > self or self != self then other else self
+
+    fn clamp(self, low: Self, high: Self) -> Self =
+        if self < low then low else if self > high then high else self
+
+    fn signum(self) -> int = if self > 0.0 then 1 else if self < 0.0 then -1 else 0
+
+    # axlint: allow W027
+    fn is_nan(self) -> bool = self != self
+
+    # axlint: allow W027
+    fn is_finite(self) -> bool = self - self == 0.0
+
+    # axlint: allow W027
+    fn is_infinite(self) -> bool = self == self and self - self != 0.0
+
+    ## Text with a fixed number of digits after the decimal point.
+    fn to_fixed(self, digits: int) -> str = f"{self:.{digits}f}"
+
+    ## The bits of the number, for hashing and serialization.
+    extern fn to_bits(self) -> uint64
+
+    extern fn from_bits(bits: uint64) -> float
+
+    fn compare(self, other: Self) -> int =
+        if self < other then -1 else if self > other then 1 else 0
+
+impl float32
+    ## The bits of the number, for hashing and serialization.
+    extern fn to_bits(self) -> uint32
+
+    extern fn from_bits(bits: uint32) -> float32
+
+# ---------------------------------------------------------------- Vec
+
+## A growable list.
+impl[T] Vec(T)
+    ## A new list with the elements of another one, or an empty one.
+    fn new(items: Vec(T) = []) -> Vec(T) = items.to_vec()
+
+    ## An empty list with room for `n` elements.
+    extern fn with_capacity(n: int) -> Vec(T)
+
+    ## `n` zero bytes, stored compactly.
+    extern fn zeros(n: int) -> Vec(uint8)
+
+    extern fn len(self) -> int
+
+    extern fn is_empty(self) -> bool
+
+    extern fn push(mut self, item: T)
+
+    ## Removes and returns the last element.
+    extern fn pop(mut self) -> T?
+
+    extern fn insert(mut self, index: int, item: T)
+
+    ## Removes the element at a position and returns it.
+    extern fn remove(mut self, index: int) -> T
+
+    ## Like `remove`, but fast: the last element fills the gap.
+    extern fn swap_remove(mut self, index: int) -> T
+
+    extern fn swap(mut self, i: int, j: int)
+
+    ## Shortens the list to at most `n` elements.
+    extern fn truncate(mut self, n: int)
+
+    extern fn clear(mut self)
+
+    ## Appends all elements of another list.
+    extern fn extend(mut self, items: Vec(T))
+
+    ## A new list with the elements of this one and then those of another one.
+    fn concat(self, other: Vec(T)) -> Vec(T)
+        let mut out = self.to_vec()
+        out.extend(other)
+        return out
+
+    ## Sets every element to a value.
+    extern fn fill(mut self, item: T)
+
+    extern fn first(self) -> T?
+
+    extern fn last(self) -> T?
+
+    ## The element at a position, or `none` when there is none.
+    extern fn get(self, index: int) -> T?
+
+    ## Like `get`, for elements that are going to be changed.
+    extern fn get_mut(mut self, index: int) -> mut ref T?
+
+    extern fn contains(self, item: T) -> bool
+
+    ## The position of the first equal element at or after `from`.
+    extern fn index_of(self, item: T, from: int = 0) -> int?
+
+    ## Tells whether the list consists of `uint8` values. An empty list counts
+    ## only if it was made for bytes.
+    extern fn is_bytes(self) -> bool
+
+    ## Overwrites the elements from a position on with those of another list,
+    ## and appends what does not fit.
+    extern fn copy_from(mut self, items: Vec(T), at: int = 0)
+
+    ## A copy of a part of the list, like `v[a..b]`.
+    extern fn slice(self, range: Range(int)) -> Vec(T)
+
+    ## A copy of the first `n` elements.
+    extern fn take(self, n: int) -> Vec(T)
+
+    ## A copy without the first `n` elements.
+    extern fn skip(self, n: int) -> Vec(T)
+
+    ## The elements before the first one for which a function returns false.
+    fn take_while(self, f: fn(T) -> bool) -> Vec(T)
+        return self.take(self.position(x => not f(x)).unwrap_or(self.len()))
+
+    ## The elements from the first one on for which a function returns false.
+    fn skip_while(self, f: fn(T) -> bool) -> Vec(T)
+        return self.skip(self.position(x => not f(x)).unwrap_or(self.len()))
+
+    ## A copy of the list. The elements themselves are shared; `clone` copies
+    ## them, too.
+    extern fn to_vec(self) -> Vec(T)
+
+    fn collect(self) -> Vec(T) = self.to_vec()
+
+    fn iter(self) -> Vec(T) = self
+
+    ## A new list in opposite order.
+    extern fn reverse(self) -> Vec(T)
+
+    ## A new, sorted list. Equal elements keep their order.
+    extern fn sort(self) -> Vec(T)
+
+    ## Sorts by a function that compares two elements: it returns a negative
+    ## number, zero, or a positive number. Equal elements keep their order.
+    fn sort_by(self, order: fn(T, T) -> int) -> Vec(T)
+        let n = self.len()
+        let mut a = self.to_vec()
+        for start in (0..n).step_by(8) do # sort short runs by insertion ...
+            for i in start + 1..min(start + 8, n) do
+                let x = a[i]
+                let mut k = i
+                while k > start and order(a[k - 1], x) > 0 do
+                    a[k] = a[k - 1]
+                    k -= 1
+                a[k] = x
+        let mut b = a.to_vec()
+        let mut width = 8
+        while width < n do # ... and merge them
+            for start in (0..n).step_by(2 * width) do
+                let middle = min(start + width, n)
+                let end = min(start + 2 * width, n)
+                let mut i = start
+                let mut j = middle
+                for k in start..end do
+                    if i < middle and (j >= end or order(a[i], a[j]) <= 0) then
+                        b[k] = a[i]
+                        i += 1
+                    else
+                        b[k] = a[j]
+                        j += 1
+            (a, b) = (b, a)
+            width *= 2
+        return a
+
+    ## Sorts by what a function returns for each element.
+    fn sort_by_key[K](self, key: fn(T) -> K) -> Vec(T)
+        let pairs = self.map(x => (key(x), x))
+        return pairs.sort_by((a, b) => compare(a.0, b.0)).map(p => p.1)
+
+    ## A new list without repeated neighbors.
+    extern fn dedup(self) -> Vec(T)
+
+    ## A new list without repeated elements.
+    fn unique(self) -> Vec(T)
+        let mut seen: Map(T, bool) = {}
+        for x in self do
+            seen.insert(x, true)
+        return seen.keys()
+
+    fn map[U](self, f: fn(T) -> U) -> Vec(U)
+        let mut out: Vec(U) = []
+        for x in self do
+            out.push(f(x))
+        return out
+
+    fn filter(self, f: fn(T) -> bool) -> Vec(T)
+        let mut out: Vec(T) = []
+        for x in self do
+            if f(x) then out.push(x)
+        return out
+
+    ## `map` and `filter` in one: keeps the values that are not `none`.
+    fn filter_map[U](self, f: fn(T) -> U?) -> Vec(U)
+        let mut out: Vec(U) = []
+        for x in self do
+            if let Some(y) = f(x) then out.push(y)
+        return out
+
+    ## Maps every element to a list and joins the lists.
+    fn flat_map[U](self, f: fn(T) -> Vec(U)) -> Vec(U)
+        let mut out: Vec(U) = []
+        for x in self do
+            out.extend(f(x))
+        return out
+
+    ## Joins a list of lists into one list.
+    fn flatten(self) -> T
+        let mut out: any = []
+        for x in self do
+            out.extend(x)
+        return out
+
+    ## Combines all elements into one value, from left to right.
+    fn fold[A](self, start: A, f: fn(A, T) -> A) -> A
+        let mut acc = start
+        for x in self do
+            acc = f(acc, x)
+        return acc
+
+    fn any(self, f: fn(T) -> bool) -> bool
+        for x in self do
+            if f(x) then return true
+        return false
+
+    fn all(self, f: fn(T) -> bool) -> bool
+        for x in self do
+            if not f(x) then return false
+        return true
+
+    ## The number of elements that fulfill a condition.
+    fn count(self, f: fn(T) -> bool) -> int
+        let mut n = 0
+        for x in self do
+            if f(x) then n += 1
+        return n
+
+    ## The first element that fulfills a condition.
+    fn find(self, f: fn(T) -> bool) -> T?
+        for x in self do
+            if f(x) then return Some(x)
+        return none
+
+    ## The position of the first element that fulfills a condition.
+    fn position(self, f: fn(T) -> bool) -> int?
+        for i in 0..self.len() do
+            if f(self[i]) then return Some(i)
+        return none
+
+    fn for_each(self, f: fn(T) -> any)
+        for x in self do
+            f(x)
+
+    ## The elements that fulfill a condition, and the others.
+    fn partition(self, f: fn(T) -> bool) -> (Vec(T), Vec(T))
+        let mut yes: Vec(T) = []
+        let mut no: Vec(T) = []
+        for x in self do
+            if f(x) then yes.push(x) else no.push(x)
+        return (yes, no)
+
+    ## Collects the elements by what a function returns for them.
+    fn group_by[K](self, key: fn(T) -> K) -> Map(K, Vec(T))
+        let mut groups: Map(K, Vec(T)) = {}
+        for x in self do
+            let k = key(x)
+            if let Some(group) = groups.get(k) then
+                group.push(x)
+            else
+                groups.insert(k, [x])
+        return groups
+
+    ## Pairs of position and element.
+    extern fn enumerate(self) -> Vec((int, T))
+
+    ## Pairs up the elements of two lists; stops at the end of the shorter one.
+    extern fn zip[U](self, other: Vec(U)) -> Vec((T, U))
+
+    ## All parts of `size` neighboring elements.
+    fn windows(self, size: int) -> Vec(Vec(T))
+        if size <= 0 then panic("window size must be positive")
+        return (0..self.len() - size + 1).to_vec().map(i => self[i..i + size])
+
+    ## Parts of `size` elements; the last one may be shorter.
+    fn chunks(self, size: int) -> Vec(Vec(T))
+        if size <= 0 then panic("chunk size must be positive")
+        let mut out: Vec(Vec(T)) = []
+        for i in (0..self.len()).step_by(size) do
+            out.push(self[i..min(i + size, self.len())])
+        return out
+
+    extern fn min(self) -> T?
+
+    extern fn max(self) -> T?
+
+    fn min_by_key[K](self, key: fn(T) -> K) -> T?
+        let mut best: T? = none
+        let mut low: K? = none
+        for x in self do
+            let k = key(x)
+            if low is none or compare(k, low.unwrap()) < 0 then
+                best = Some(x)
+                low = Some(k)
+        return best
+
+    fn max_by_key[K](self, key: fn(T) -> K) -> T?
+        let mut best: T? = none
+        let mut high: K? = none
+        for x in self do
+            let k = key(x)
+            if high is none or compare(k, high.unwrap()) > 0 then
+                best = Some(x)
+                high = Some(k)
+        return best
+
+    ## The total of a list of numbers.
+    extern fn sum(self) -> T
+
+    fn product(self) -> T
+        let mut total: any = 1
+        for x in self do
+            total = total * x
+        return total
+
+    ## The text of all elements, with a separator in between.
+    extern fn join(self, sep: str = "") -> str
+
+    ## Turns pairs into a map.
+    fn to_map(self) -> any
+        let mut out = {}
+        for (k, v) in self do
+            out.insert(k, v)
+        return out
+
+# ---------------------------------------------------------------- Map
+
+## A hash map that remembers the order in which keys were added.
+impl[K, V] Map(K, V)
+    extern fn new() -> Map(K, V)
+
+    extern fn len(self) -> int
+
+    extern fn is_empty(self) -> bool
+
+    extern fn get(self, key: K) -> V?
+
+    ## Like `get`, for values that are going to be changed.
+    extern fn get_mut(mut self, key: K) -> mut ref V?
+
+    ## The value for a key, or `default` when the key is missing.
+    extern fn get_or(self, key: K, default: V) -> V
+
+    ## Adds a key, or replaces its value.
+    extern fn insert(mut self, key: K, value: V)
+
+    ## Removes a key and returns its value.
+    extern fn remove(mut self, key: K) -> V?
+
+    extern fn clear(mut self)
+
+    extern fn contains_key(self, key: K) -> bool
+
+    extern fn keys(self) -> Vec(K)
+
+    extern fn values(self) -> Vec(V)
+
+    ## Pairs of key and value.
+    extern fn entries(self) -> Vec((K, V))
+
+    fn iter(self) -> Vec((K, V)) = self.entries()
+
+    ## The value for a key; adds `default` first when the key is missing.
+    fn get_or_insert(mut self, key: K, default: V) -> mut ref V
+        if let Some(value) = self.get(key) then return value
+        self.insert(key, default)
+        return default
+
+    ## Replaces the value of a key by a function of the old value, which is
+    ## `default` for a new key: `counts.update(word, 0, n => n + 1)`.
+    fn update(mut self, key: K, default: V, f: fn(V) -> V)
+        self.insert(key, f(self.get_or(key, default)))
+
+    ## Adds all entries of another map.
+    fn extend(mut self, other: Map(K, V))
+        for (k, v) in other do
+            self.insert(k, v)
+
+    ## A new map with the entries of both; those of the other one win.
+    fn merge(self, other: Map(K, V)) -> Map(K, V)
+        let mut out = self.clone()
+        out.extend(other)
+        return out
+
+    ## A new map with the entries that fulfill a condition.
+    fn filter(self, f: fn(K, V) -> bool) -> Map(K, V)
+        let mut out: Map(K, V) = {}
+        for (k, v) in self do
+            if f(k, v) then out.insert(k, v)
+        return out
+
+    ## A new map with the same keys and other values.
+    fn map_values[U](self, f: fn(V) -> U) -> Map(K, U)
+        let mut out: Map(K, U) = {}
+        for (k, v) in self do
+            out.insert(k, f(v))
+        return out
+
+    fn for_each(self, f: fn(K, V) -> any)
+        for (k, v) in self do
+            f(k, v)
+
+# ---------------------------------------------------------------- Range
+
+impl[T] Range(T)
+    ## The number of integers in the range.
+    extern fn len(self) -> int
+
+    extern fn contains(self, i: int) -> bool
+
+    extern fn to_vec(self) -> Vec(T)
+
+    extern fn is_inclusive(self) -> bool
+
+    extern fn is_bounded(self) -> bool
+
+    fn is_empty(self) -> bool = self.len() == 0
+
+    fn iter(self) -> Range(T) = self
+
+    ## The number at a position.
+    fn get(self, index: int) -> T? =
+        if index < 0 or index >= self.len() then none else Some(self.start + index)
+
+    ## Every n-th number: `(0..10).step_by(5)` goes through 0 and 5.
+    fn step_by(self, step: int) -> StepRange
+        if step <= 0 then panic("the step must be positive")
+        let last = if not self.is_bounded() then int.MAX else self._last()
+        return StepRange{ at: self.start as int, last: last, step: step }
+
+    ## The numbers from the last to the first.
+    fn rev(self) -> StepRange
+        return StepRange{ at: self._last(), last: self.start as int, step: -1 }
+
+    fn _last(self) -> int = if self.is_inclusive() then self.end as int else self.end as int - 1
+
+    fn map[U](self, f: fn(T) -> U) -> Vec(U)
+        let mut out: Vec(U) = []
+        for i in self do
+            out.push(f(i))
+        return out
+
+    fn filter(self, f: fn(T) -> bool) -> Vec(T)
+        let mut out: Vec(T) = []
+        for i in self do
+            if f(i) then out.push(i)
+        return out
+
+    fn fold[A](self, start: A, f: fn(A, T) -> A) -> A
+        let mut acc = start
+        for i in self do
+            acc = f(acc, i)
+        return acc
+
+    fn any(self, f: fn(T) -> bool) -> bool
+        for i in self do
+            if f(i) then return true
+        return false
+
+    fn all(self, f: fn(T) -> bool) -> bool
+        for i in self do
+            if not f(i) then return false
+        return true
+
+    fn sum(self) -> int
+        let mut total = 0
+        for i in self do
+            total += i as int
+        return total
+
+## The numbers of a range with a step size other than one.
+struct StepRange
+    at: int
+    last: int
+    step: int
+
+impl StepRange as Iterator(int)
+    fn next(mut self) -> int?
+        let i = self.at
+        if (if self.step > 0 then i > self.last else i < self.last) then return none
+        # stop instead of overflowing at the very end
+        if self.step > 0 and self.last - i < self.step then
+            self.at = self.last
+            self.last = self.last - 1
+        else
+            self.at = i + self.step
+        return Some(i)
+
+impl StepRange
+    fn to_vec(self) -> Vec(int)
+        let mut out: Vec(int) = []
+        for i in self.clone() do
+            out.push(i)
+        return out
+
+    fn map[U](self, f: fn(int) -> U) -> Vec(U) = self.to_vec().map(f)
+
+# ---------------------------------------------------------------- types, functions, tuples
+
+## Types are values: `type_of(x) == int`, or a parameter `T: type`.
+impl type
+    ## The name as it is written in a program, such as `Vec(int)`.
+    extern fn name(self) -> str
+
+    ## "struct", "enum", "trait", "tuple", "function", or the name of a
+    ## built-in type.
+    extern fn kind(self) -> str
+
+    ## The generic type behind an applied one: `Vec` for `Vec(int)`.
+    extern fn base(self) -> type
+
+    ## The arguments of an applied type: `[int]` for `Vec(int)`.
+    extern fn args(self) -> Vec(type)
+
+    ## The names and types of the fields of a struct.
+    extern fn fields(self) -> Vec((str, type))
+
+    ## The names and payloads of the variants of an enum.
+    extern fn variants(self) -> Vec((str, Vec((str, type))))
+
+    extern fn implements(self, trait_type: type) -> bool
+
+impl Function
+    extern fn name(self) -> str
+
+    ## How many arguments the function takes at most.
+    extern fn param_count(self) -> int
+
+    ## The names and types of the parameters; the type is `any` where none is
+    ## declared.
+    extern fn params(self) -> Vec((str, type))
+
+impl Tuple
+    extern fn len(self) -> int
+
+# ---------------------------------------------------------------- tasks
+
+## A handle for something started with `task do`.
+impl[T] Task(T)
+    ## Waits until the task is finished and returns its value. Panics when the
+    ## task did.
+    extern fn join(self) -> T
+
+    ## Asks the task to stop: it panics at the next point where it waits.
+    extern fn cancel(self)
+
+    extern fn is_done(self) -> bool
+
+    extern fn id(self) -> int
+
+## Passes values between tasks. `for x in channel do` receives until the channel
+## is closed.
+impl[T] Channel(T)
+    ## Without a buffer, `send` waits until somebody receives the value.
+    extern fn new(buffer: int = 0) -> Channel(T)
+
+    ## Passes a value on; waits while the buffer is full.
+    extern fn send(self, value: T)
+
+    ## Like `send`, but returns false instead of waiting.
+    extern fn try_send(self, value: T) -> bool
+
+    ## Waits for a value. Panics when the channel is closed and empty.
+    extern fn recv(self) -> T
+
+    ## Waits for a value; `none` when the channel is closed and empty.
+    extern fn next(self) -> T?
+
+    ## A value if one is there already.
+    extern fn try_recv(self) -> T?
+
+    ## The number of values in the buffer.
+    extern fn len(self) -> int
+
+    ## No more values will be sent. What is in the buffer can still be received.
+    extern fn close(self)
+
+    extern fn is_closed(self) -> bool

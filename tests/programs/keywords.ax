@@ -1,0 +1,30 @@
+type Pair = (int, int)
+
+struct Event
+    type: str
+    match: int
+    in: int = 3
+
+fn f(type: str = "a", task: int = 1) -> str = type + task.to_string()
+
+fn select(x: int) -> int = x * 2
+
+fn main()
+    let e = Event{ type: "x", match: 3 }
+    println(e.type, e.match, e.in, e, f"{e.type:>3}")
+    println(f(type: "b"), f("c", task: 5))
+    let type = 3
+    let task = task do 5
+    println(type, task.join(), select(4))
+    let ch = Channel.new(buffer: 1)
+    ch.send(1)
+    select # comment
+        case x = ch.recv() then println("got", x)
+    let capture = [1]
+    println(capture[0])
+    println(type_of(type_of("")) == type_of(int))
+    let n = 0
+    let g = capture(n) fn(x: int) -> int = x + n
+    println(g(2), t(int))
+
+fn t(T: type) -> bool = type_of(T) == type

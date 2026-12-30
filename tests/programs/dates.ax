@@ -1,0 +1,20 @@
+use axstd.time.{ DateTime }
+
+fn f(t: str) -> DateTime!str
+    let bad = "bad"
+    let d = try DateTime.new(2026, 5, 17) or return Err(bad)
+    return Ok(d)
+
+fn g(t: str) -> int!str
+    let n = try t.parse(int) or return Err("no number")
+    return Ok(n)
+
+fn main()
+    println(f("x"))
+    println(g("12"), g("z"))
+    println(DateTime.parse("2026-05-17"))
+    println(DateTime.parse("2026-05-17T08:30"))
+    println(DateTime.parse("2026-05-17T08:30:01"))
+    println(DateTime.parse("2026-05-17T08:30:01.5"))
+    println(DateTime.parse("2026-05-17T08:30:01Z"))
+    println(DateTime.parse("2026-05-17T08:30:01+01:00"))

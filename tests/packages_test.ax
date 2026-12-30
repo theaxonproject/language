@@ -1,0 +1,263 @@
+## Packages: a registry on this computer, programs that depend on packages in
+## it, in git repositories, and in directories.
+use axon.packages
+use axon.project.{ is_package_name, Project }
+use axon.registry.{ Server }
+use axstd.http.{ HttpServer }
+use axstd.io
+use axstd.io.{ TempDir }
+use axstd.process.{ Command, Output }
+use axstd.semver.{ Version }
+use axstd.test.{ expect }
+use axstd.toml
+use support.{ tool }
+
+## A place with a registry, two authors, and projects.
+struct World
+    dir: TempDir
+    http: HttpServer
+    address: str
+    registry: Server
+    tokens: Map(str, str)
+
+impl World
+    fn new() -> World
+        let dir = TempDir.new().unwrap()
+        let mut registry = Server.new(dir.file("registry")).unwrap()
+        let tokens = {
+            "zoe": registry.add_user("zoe").unwrap(),
+            "max": registry.add_user("max").unwrap(),
+        }
+        let mut http = HttpServer.new(registry.router()).bind("127.0.0.1:0")
+        http.start().unwrap()
+        return World{
+            dir: dir,
+            http: http,
+            address: f"http://{http.local_addr()}",
+            registry: registry,
+            tokens: tokens,
+        }
+
+    ## Runs a tool in a project, as one of the authors.
+    fn tool(self, name: str, args: Vec(str), project: str, user: str = "max") -> Output
+        # the registry runs in this process: it has to go on while the tool runs
+        let work = task do tool(name, args, dir: self.dir.file(project), env: {
+            "AXON_REGISTRY": self.address,
+            "AXON_DIR": self.dir.file(f"home-{user}"),
+        })
+        return work.join()
+
+    ## Like `tool`, for something that must work.
+    fn does(self, name: str, args: Vec(str), project: str, user: str = "max") -> str
+        let out = self.tool(name, args, project, user)
+        if not out.success() then
+            panic(f"{name} {args.join(" ")} in {project}: {out.stdout}{out.stderr}")
+        return out.stdout
+
+    fn write(self, name: str, text: str)
+        let path = self.dir.file(name)
+        io.create_dir_all(io.Path.new(path).parent().to_string()).unwrap()
+        io.write_file(path, text).unwrap()
+
+    fn read(self, name: str) -> str = io.read_file(self.dir.file(name)).unwrap()
+
+    ## Makes a package of Zoe's, and publishes it.
+    fn publish(self, name: str, version: str, code: str, dependencies: str = "") -> Output
+        self.write(
+            f"{name}/axon.toml",
+            f"[package]\nname = \"zoe/{name}\"\nversion = \"{version}\"\ndescription = \"Test of {name}\"\nlicense = \"MIT\"\n\n[dependencies]\n{dependencies}",
+        )
+        self.write(f"{name}/src/lib.ax", code)
+        self.write(f"{name}/README.md", f"# {name}\n")
+        return self.tool("axpkg", ["publish"], name, "zoe")
+
+    fn close(mut self)
+        self.http.stop()
+        self.dir.close()
+
+@test
+fn the_life_of_a_package()
+    let w = World.new()
+    w.publish("colors", "1.0.0", "fn red() -> str = \"red\"\n")
+    # without a token, nobody publishes
+    let refused = w.tool("axpkg", ["publish"], "colors", "zoe")
+    assert_eq(refused.status, 1)
+    expect(refused.stderr).to_contain("axpkg login")
+    w.does("axpkg", ["login", w.tokens["zoe"]], "colors", "zoe")
+    w.does("axpkg", ["publish"], "colors", "zoe")
+    # the same version cannot be published again
+    expect(w.tool("axpkg", ["publish"], "colors", "zoe").stderr).to_contain("1.0.0")
+    assert(
+        w
+            .publish("colors", "1.1.0", "fn red() -> str = \"RED\"\nfn blue() -> str = \"BLUE\"\n")
+            .success(),
+    )
+    assert(w.publish("colors", "2.0.0", "fn green() -> str = \"green\"\n").success())
+    assert(
+        w.publish(
+            "shapes",
+            "0.1.0",
+            "use colors\nfn box() -> str = f\"[{colors.red()}]\"\n",
+            "\"zoe/colors\" = \"1\"\n",
+        ).success(),
+    )
+    # another author uses it
+    w.write("app/axon.toml", "[package]\nname = \"max/app\"\nversion = \"0.1.0\"\n")
+    w.write(
+        "app/src/main.ax",
+        "use shapes\nuse colors\nfn main() = println(shapes.box(), colors.red())\n",
+    )
+    expect(w.does("axpkg", ["search", "colors"], "app")).to_contain("zoe/colors")
+    expect(w.does("axpkg", ["info", "zoe/colors"], "app")).to_contain("2.0.0")
+    w.does("axpkg", ["add", "zoe/shapes", "zoe/colors@1.0"], "app")
+    expect(w.read("app/axon.toml")).to_contain("\"zoe/shapes\" = \"0.1\"")
+    # one version of `colors` that suits both
+    assert_eq(w.does("axbuild", ["run"], "app"), "[RED] RED\n")
+    let list = w.does("axpkg", ["list"], "app")
+    expect(list).to_contain("zoe/colors 1.1.0")
+    expect(list).to_contain("zoe/shapes 0.1.0")
+    # the lock file pins the versions
+    let lock = w.read("app/axon.lock")
+    assert(w.publish("colors", "1.2.0", "fn red() -> str = \"dark red\"\n").success())
+    assert_eq((w.does("axbuild", ["run"], "app"), w.read("app/axon.lock")), ("[RED] RED\n", lock))
+    # a version that was withdrawn is not chosen any more
+    w.does("axpkg", ["yank", "zoe/colors@1.2.0"], "colors", "zoe")
+    w.does("axpkg", ["update"], "app")
+    assert_eq(w.does("axbuild", ["run"], "app"), "[RED] RED\n")
+    w.does("axpkg", ["yank", "--undo", "zoe/colors@1.2.0"], "colors", "zoe")
+    w.does("axpkg", ["update"], "app")
+    assert_eq(w.does("axbuild", ["run"], "app"), "[dark red] dark red\n")
+    # nobody else can publish under Zoe's name
+    w.does("axpkg", ["login", w.tokens["max"]], "app")
+    w.write("evil/axon.toml", w.read("colors/axon.toml").replace("1.2.0", "1.3.0"))
+    w.write("evil/src/lib.ax", "fn red() -> str = \"evil\"\n")
+    w.write("evil/README.md", "x")
+    assert_eq(w.tool("axpkg", ["publish"], "evil").status, 1)
+    # known problems
+    assert_eq(w.tool("axpkg", ["audit"], "app").status, 0)
+    w.write(
+        "registry/advisories.json",
+        "[{\"id\": \"AX-1\", \"package\": \"zoe/colors\", \"affected\": \">=1.0, <1.2.1\", \"title\": \"Too bright\", \"severity\": \"high\"}]",
+    )
+    let audit = w.tool("axpkg", ["audit"], "app")
+    assert_eq(audit.status, 1)
+    expect(audit.stdout).to_contain("AX-1 (high): Too bright")
+    # copies for people without the registry
+    w.does("axpkg", ["vendor"], "app")
+    assert(io.is_dir(w.dir.file("app/vendor")))
+    w.http.stop()
+    io.remove_all(w.dir.file("home-max")).unwrap()
+    assert_eq(w.does("axbuild", ["run"], "app"), "[dark red] dark red\n")
+    w.dir.close()
+
+@test
+fn changed_archives_are_noticed()
+    let mut w = World.new()
+    w.write("home-zoe/x", "")
+    w.write("colors/x", "")
+    w.does("axpkg", ["login", w.tokens["zoe"]], "colors", "zoe")
+    assert(w.publish("colors", "1.0.0", "fn red() -> str = \"red\"\n").success())
+    w.write(
+        "app/axon.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n\"zoe/colors\" = \"1\"\n",
+    )
+    w.write("app/src/main.ax", "use colors\nfn main() = println(colors.red())\n")
+    # somebody replaces the archive in the registry
+    let archives = io
+        .walk(w.dir.file("registry"))
+        .unwrap()
+        .filter(p => p.ends_with(".gz") or p.ends_with(".axpkg"))
+    assert_eq(archives.len(), 1)
+    let mut data = io.read_bytes(archives[0]).unwrap()
+    data[data.len() / 2] = data[data.len() / 2] ^ 1_u8
+    io.write_file(archives[0], data).unwrap()
+    let out = w.tool("axbuild", ["run"], "app")
+    assert_eq((out.success(), out.stdout.contains("red")), (false, false))
+    w.close()
+
+@test
+fn versions_that_do_not_fit_together()
+    let mut w = World.new()
+    w.write("home-zoe/x", "")
+    w.write("a/x", "")
+    w.does("axpkg", ["login", w.tokens["zoe"]], "a", "zoe")
+    assert(w.publish("base", "1.0.0", "fn f() -> int = 1\n").success())
+    assert(w.publish("base", "2.0.0", "fn f() -> int = 2\n").success())
+    assert(w.publish("a", "1.0.0", "fn f() -> int = 1\n", "\"zoe/base\" = \"1\"\n").success())
+    assert(w.publish("b", "1.0.0", "fn f() -> int = 1\n", "\"zoe/base\" = \"1\"\n").success())
+    assert(w.publish("b", "1.1.0", "fn f() -> int = 2\n", "\"zoe/base\" = \"2\"\n").success())
+    let app = (dependencies: str) =>
+        w.write(
+            "app/axon.toml",
+            f"[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n{dependencies}",
+        )
+    w.write("app/src/main.ax", "use b\nfn main() = println(b.f())\n")
+    # the newest version of b needs another version of base than a does
+    app("\"zoe/a\" = \"1\"\n\"zoe/b\" = \"1\"\n")
+    assert_eq(w.does("axbuild", ["run"], "app"), "1\n")
+    app("\"zoe/a\" = \"1\"\n\"zoe/b\" = \"1.1\"\n")
+    let out = w.tool("axpkg", ["install"], "app")
+    assert_eq(out.status, 1)
+    expect(out.stderr).to_contain("zoe/base")
+    w.close()
+
+@test
+fn packages_from_other_places()
+    let mut w = World.new()
+    w.write("near/axon.toml", "[package]\nname = \"near\"\nversion = \"0.1.0\"\n")
+    w.write("near/src/lib.ax", "fn f() -> str = \"near\"\n")
+    w.write("app/axon.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n")
+    w.write("app/src/main.ax", "use near\nfn main() = println(near.f())\n")
+    w.does("axpkg", ["add", "near", "--path", "../near"], "app")
+    assert_eq(w.does("axbuild", ["run"], "app"), "near\n")
+    w.write("near/src/lib.ax", "fn f() -> str = \"changed\"\n")
+    assert_eq(w.does("axbuild", ["run"], "app"), "changed\n")
+    if Command.new("git").arg("--version").output().is_ok() then
+        w.write("far/axon.toml", "[package]\nname = \"far\"\nversion = \"0.3.0\"\n")
+        w.write("far/src/lib.ax", "fn f() -> str = \"far 1\"\n")
+        let git = (args: Vec(str)) =>
+            Command
+                .new("git")
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@localhost",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .current_dir(w.dir.file("far"))
+                .output()
+                .unwrap()
+        for args in [["init", "-q"], ["add", "."], ["commit", "-qm", "1"], ["tag", "v1"]] do
+            assert(git(args).success())
+        w.write("far/src/lib.ax", "fn f() -> str = \"far 2\"\n")
+        assert(git(["commit", "-qam", "2"]).success())
+        w.write("app/src/main.ax", "use far\nfn main() = println(far.f())\n")
+        w.does("axpkg", ["add", "far", "--git", w.dir.file("far"), "--tag", "v1"], "app")
+        assert_eq(w.does("axbuild", ["run"], "app"), "far 1\n")
+        w.does("axpkg", ["remove", "far"], "app")
+        expect(w.read("app/axon.toml")).not().to_contain("far")
+    w.close()
+
+@test
+fn entries_of_a_project_file()
+    let text = "# my project\n[package]\nname = \"app\"\n\n[dependencies]\n\"b/b\" = \"1\" # keep\n\n[lint]\nx = 1\n"
+    let added = packages.set_entry(text, "dependencies", "a/a", "\"2\"")
+    assert_eq(toml.parse(added).unwrap()["dependencies"], { "b/b": "1", "a/a": "2" })
+    expect(added).to_contain("# keep")
+    expect(added).to_contain("# my project")
+    assert_eq(packages.remove_entry(added, "dependencies", "a/a"), text)
+    assert(["a", "zoe/colors"].all(n => is_package_name(n)))
+    assert_eq(["", "../x", "a/b/c", "a b", "/"].filter(n => is_package_name(n)), [])
+
+@test
+fn problems_of_a_project_file()
+    let dir = TempDir.new().unwrap()
+    io.write_file(dir.file("axon.toml"), "[package]\nname = \"a b\"\nversion = \"1\"\n").unwrap()
+    match Project.read(dir.path) do
+        case Ok(p) then assert_eq(p.problems().len(), 2)
+        case Err(message) then expect(message).to_contain("name")
+    assert(Version.parse("1").is_err())
+    dir.close()

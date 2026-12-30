@@ -1,0 +1,67 @@
+use axstd.regex
+use axstd.regex.{ Regex }
+
+fn main()
+    let re = Regex.new("(\\w+)@(?<host>\\w+)(\\.com)?").unwrap()
+    for m in re.find_all("ada@home bob@work.com") do
+        println(m, m.start, m.end, m.groups, m.group("host"), m[1], m.named())
+    println(
+        regex.is_match("^a+b?$", "aaab"),
+        regex.is_match("^a+b?$", "aaabb"),
+        regex.find("a*?b", "xaab"),
+    )
+    println(
+        regex.replace(r"(\d+)-(\d+)", "1-2 33-44", "$2:${1}$$"),
+        regex.replace("[aeiou]", "hello world", m => m.text.to_upper()),
+    )
+    println(
+        regex.split(r"\s*,\s*", "a , b,c ,d"), regex.split("", "abc"), regex.split("x", "xaxbx"),
+    )
+    println(
+        regex.find_all("(?i)straSSe|ÄÖ", "Strasse äö ÄÖ").map(m => m.text),
+        regex.find_all("(?m)^.", "ab\ncd\n").map(m => m.text),
+    )
+    println(
+        regex.find("(a|ab)(c|bcd)(d*)", "abcd").map(m => m.groups),
+        regex.find("(a*)(b*)?", "xx").map(m => m.groups),
+    )
+    println(
+        regex.find_all("a{2,3}", "aaaaaaa").map(m => m.text),
+        regex.find_all("a{2,3}?", "aaaaaaa").map(m => m.text),
+        regex.is_match("^a{3}$", "aaa"),
+        regex.is_match("x{,2}", "x{,2}"),
+    )
+    println(
+        regex.is_match(r"\bfoo\b", "a foo b"),
+        regex.is_match(r"\bfoo\b", "afoo b"),
+        regex.find_all(r"[^\W\d_]+", "ab1_c d").map(m => m.text),
+        regex.find("[]a]+", "x]a]"),
+        regex.find("[\\-a]+", "x-a"),
+    )
+    for bad in [
+        "(", ")", "a**", "[a", "*a", "a{3,1}", "(?<1>a)", "\\", "\\q", "[z-a]", "(?<n>a)(?<n>b)",
+        "(?=a)", "a{2000}", "[[:nope:]]",
+    ] do
+        println(Regex.new(bad).unwrap_err())
+    println(
+        regex.escape("a.b*c"),
+        regex.is_match(regex.escape("a.b*c"), "a.b*c"),
+        Regex.new("a|ab").unwrap().matches_all("ab"),
+    )
+    println(
+        regex.is_match("^(a?){30}a{30}$", "a".repeat(30)),
+        regex.is_match("(a*)*b", "a".repeat(5000)),
+    )
+    let text = "The quick brown fox jumps over 13 lazy dogs. ".repeat(20000)
+    println(regex.find_all(r"\d+", text).len(), regex.find_all(r"\b[a-z]+\b", text).len())
+    println(
+        "ÀÉÎõü Straße ΑΒΓ Привет ŁÓDŹ ÿ".to_lower(),
+        "àéîõü straße αβγς привет łódź ÿ".to_upper(),
+        "é".is_alpha(),
+        "é1".is_alnum(),
+        "→".is_alpha(),
+        "É".is_upper(),
+        "é".is_upper(),
+        "日本".is_alpha(),
+        "ab c".is_alpha(),
+    )

@@ -1,0 +1,52 @@
+use axstd.io
+use axstd.io.{ Buffer, BufReader, BufWriter, File, Path, SeekFrom, TempDir, TempFile }
+use axstd.process.env
+
+fn main() -> int!str
+    let dir = try TempDir.new()
+    defer dir.close()
+    let path = dir.file("a.txt")
+    try File.write(path, "alpha\nbeta\ngamma")
+    println(File.read_to_string(path))
+    println(File.open(path).read_lines(), File.exists(path), File.exists("nope"))
+    println(File.open(dir.file("x.txt")).read_all_text().unwrap_err().kind)
+    with f = File.append(path) do
+        try f.write_all("\nmore")
+        try f.write_line("!")
+    println(try File.open(path).size())
+    let mut r = BufReader.new(File.open(path))
+    println(r.read_line(), r.read_line())
+    for line in r.lines() do
+        println(">", line)
+    let f = File.open(path)
+    try f.seek(SeekFrom.Start(6))
+    println(try f.read_all_text())
+    try io.create_dir_all(dir.file("p/q/r"))
+    try io.write_file(dir.file("p/q/r/z.txt"), "z")
+    try io.copy(path, dir.file("p/copy.txt"))
+    println((try io.walk(dir.path)).map(p => p[dir.path.len()..]))
+    println(io.list_dir(dir.file("p")), io.metadata(path).map(m => (m.kind, m.size)))
+    let p = Path.new("src/lib/main.tar.gz")
+    println(
+        p.parent(),
+        p.file_name(),
+        p.stem(),
+        p.extension(),
+        p.with_extension("txt"),
+        p.components(),
+        Path.new("a/./b/../c").normalize(),
+    )
+    let mut w = BufWriter.new(File.create(dir.file("w.txt")))
+    for i in 0..5 do
+        try w.write_all(f"{i},")
+    w.close()
+    println(io.read_file(dir.file("w.txt")))
+    println(env.get("NOPE"), env.get_or("NOPE", "x"))
+    let b = Buffer.new("some text")
+    println(b.read_all_text())
+    let t = try TempFile.new()
+    try t.write_all("temp")
+    println(io.read_file(t.path))
+    t.close()
+    println(io.exists(t.path))
+    return Ok(0)

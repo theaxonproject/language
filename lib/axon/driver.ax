@@ -1,0 +1,81 @@
+## What the command line tools have in common.
+use axstd.axon.ast.{ Diagnostic, Kind }
+use axstd.axon.check
+use axstd.axon.check.{ Report }
+use axstd.axon.project
+use axstd.axon.runner
+use axstd.cli
+use axstd.io
+
+## Checks a program; prints the messages, and returns none if there are errors.
+fn checked(path: str, texts: Map(str, str) = {}) -> Report?
+    let report = match check.check(path, texts) do
+        case Ok(report) then report
+        case Err(message) then
+            eprintln(f"error: {message}")
+            return none
+    eprint(report.render(cli.has_colors(2)))
+    return if report.is_ok() then Some(report) else none
+
+## Like `checked`, for a program that is about to be run or compiled: there has
+## to be something that can be run.
+fn runnable(path: str, texts: Map(str, str) = {}) -> Report?
+    let report = checked(path, texts)?
+    let main = report.modules.find(m => m.path == path).or(report.modules.first())?
+    let starts = main.tree.list.any(n => match n.kind do
+        case Kind.Fn then n.name == "main"
+        case Kind.Struct | Kind.Enum | Kind.Trait | Kind.Impl | Kind.Const | Kind.Alias then false
+        case Kind.Use | Kind.Extern | Kind.Let then false
+        case _ then true)
+    if starts then return Some(report)
+    let found = Diagnostic{
+        code: "E120",
+        message: "there is no `main` function, and nothing else to run",
+        help: if main.text.contains("@test") then
+            f"write `fn main()`; `axc test {path}` runs the tests"
+        else
+            "write `fn main()`, and call the other functions there",
+        start: 0,
+        end: 1,
+    }
+    eprint(found.render(path, main.text, cli.has_colors(2)))
+    return none
+
+## The options for running tests.
+fn test_options(mut app: cli.App) -> cli.App
+    return app.arg("paths", help: "Files, or directories with files", many: true, required: false)
+        .option("filter", short: "f", help: "Only tests whose name contains this text", default: "")
+        .flag("bench", help: "Run the functions marked with @bench instead")
+        .flag("coverage", help: "Show which lines the tests reach")
+        .flag("release", help: "Integer overflow wraps around instead of being an error")
+        .flag("show-output", help: "Also show what successful tests print")
+        .option("jobs", short: "j", help: "How many files to test at the same time", default: "0")
+
+## Runs tests as the options say, and returns the exit status. Without any paths
+## on the command line, those in `paths` are looked at; the results of
+## `--coverage` go to a directory below `dir`.
+fn test(tool: str, m: cli.Matches, paths: Vec(str) = [], dir: str = ".") -> int
+    let given = if m.contains("paths") then m.values("paths") else paths
+    let files = match project.test_files(given) do
+        # files that are named are always run
+        case _ if m.contains("paths") and given.all(p => io.is_file(p)) then given
+        case Ok(files) then files
+        case Err(message) then
+            eprintln(f"{tool}: {message}")
+            return 2
+    let options = runner.Options{
+        filter: m.value("filter").unwrap(),
+        bench: m.flag("bench"),
+        coverage: m.flag("coverage"),
+        release: m.flag("release"),
+        show_output: m.flag("show-output"),
+        jobs: m.value("jobs").unwrap().parse(int).unwrap_or(0),
+        color: cli.has_colors(1),
+    }
+    let summary = runner.run_files(files, options)
+    if options.coverage then
+        let target = io.Path.new(dir).join("target/coverage").normalize().text
+        if let Err(message) = runner.report_coverage(summary.coverage, target) then
+            eprintln(f"{tool}: {message}")
+            return 1
+    return if summary.failed == 0 then 0 else 1

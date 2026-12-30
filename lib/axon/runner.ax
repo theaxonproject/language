@@ -1,0 +1,311 @@
+## Running the tests of many files, for `axc test` and `axbuild test`.
+##
+## Every file is loaded in a process of its own: files cannot disturb each
+## other, they run at the same time, and a crash is just another failure. The
+## processes write what happens to a file, as one line of JSON for each event.
+use axstd.axon.check
+use axstd.cli.{ style }
+use axstd.html
+use axstd.io
+use axstd.json
+use axstd.process
+use axstd.process.{ Command }
+use axstd.runtime
+use axstd.sync.{ Semaphore }
+use axstd.test
+use axstd.test.{ TestKind }
+use axstd.time.{ Instant }
+
+struct Options
+    ## Only tests whose name contains this text.
+    filter: str = ""
+    ## Run the benchmarks instead of the tests.
+    bench: bool = false
+    coverage: bool = false
+    ## Arithmetic wraps around, as in programs that run with --release.
+    release: bool = false
+    ## Also show what successful tests print.
+    show_output: bool = false
+    ## How many files are tested at the same time; 0 = one for each processor.
+    jobs: int = 0
+    color: bool = false
+
+## How often the statements of a file have run: line and count for each.
+type Counts = Vec((int, int))
+
+struct Summary
+    passed: int = 0
+    failed: int = 0
+    ignored: int = 0
+    coverage: Map(str, Counts) = {}
+
+# ---------------------------------------------------------------- one file
+
+## Runs the tests of a file and writes the events to `log`. This is what the
+## child processes do.
+fn run_file(path: str, log: str, options: Options)
+    let out = io.File.append(log)
+    fn tell(event: Map(str, any)) =
+        out.write_all(json.stringify(event) + "\n").expect("cannot write the results of the tests")
+
+    let report = match check.check(path) do
+        case Ok(report) then report
+        case Err(message) then return tell({ "event": "broken", "text": message })
+    if not report.is_ok() then
+        return tell({ "event": "broken", "text": report.render(options.color) })
+    report.apply()
+    runtime.set_wrapping(options.release)
+    runtime.set_coverage(options.coverage)
+    let module = match runtime.load(path) do
+        case Ok(module) then module
+        case Err(message) then return tell({ "event": "broken", "text": message })
+    let (output, started) = io.capture(() => runtime.guard(() => runtime.start(module)))
+    if let Err(message) = started then
+        return tell({
+            "event": "broken",
+            "text": f"{output}panic: {message}\n{runtime.last_trace()}",
+        })
+    let all = test.collect(module, path).filter(t =>
+        (t.kind == TestKind.Benchmark) == options.bench and t.name.contains(options.filter))
+    tell({
+        "event": "found",
+        "count": all.len(),
+        "program": all.any(t => t.kind == TestKind.Program),
+    })
+    for t in all do
+        tell({ "event": "start", "name": t.name })
+        let (output, result) = io.capture(() => test.run(t))
+        let mut event: Map(str, any) = {
+            "event": "end",
+            "name": t.name,
+            "seconds": result.seconds,
+            "output": output,
+        }
+        match result.outcome do
+            case Passed then event["outcome"] = "passed"
+            case Measured(text) then
+                event["outcome"] = "measured"
+                event["text"] = text
+            case Failed(message, trace) then
+                event["outcome"] = "failed"
+                event["text"] = message
+                event["trace"] = trace
+            case Skipped(reason) then
+                event["outcome"] = "skipped"
+                event["text"] = reason
+        tell(event)
+    if options.coverage then _tell_coverage(module, tell, [])
+
+fn _tell_coverage(module: any, tell: fn(Map(str, any)) -> any, mut seen: Vec(any))
+    if seen.any(m => same(m, module)) then return
+    seen.push(module)
+    let counts = runtime.coverage(module)
+    if not counts.is_empty() then
+        tell({
+            "event": "coverage",
+            "path": runtime.path_of(module),
+            "counts": counts.flat_map(c => [c.0, c.1]),
+        })
+    for m in runtime.imports(module) do _tell_coverage(m, tell, seen)
+
+# ---------------------------------------------------------------- all files
+
+## What happened in the process for one file.
+struct _Run
+    events: Vec(Map(str, any))
+    status: int
+    output: str
+
+fn _start(path: str, options: Options) -> _Run!str
+    with log = try io.TempFile.new("axon-test-") do
+        let out = try Command.new(runtime.executable())
+            .args(["axc", "test-file", json.stringify(options), log.path, path])
+            .output()
+        let events = (try io.read_file(log.path))
+            .lines()
+            .filter(l => not l.is_empty())
+            .map(l => json.parse(l).unwrap_or({}))
+        return Ok(_Run{ events: events, status: out.status, output: out.stdout + out.stderr })
+
+## Runs the tests of all files, and prints the results in the order of the
+## files.
+fn run_files(files: Vec(str), options: Options) -> Summary
+    let start = Instant.now()
+    let mut summary = Summary{}
+    let jobs = if options.bench then
+        1
+    else if options.jobs > 0 then
+        options.jobs
+    else
+        process.cpu_count()
+    let places = Semaphore.new(jobs)
+    let runs = files.map(path => task do
+        places.acquire()
+        defer places.release()
+        _start(path, options))
+    for (path, run) in files.zip(runs) do
+        match run.join() do
+            case Ok(run) then _show(path, run, options, mut ref summary)
+            case Err(message) then
+                _line(path, "FAILED")
+                _detail(message)
+                summary.failed += 1
+    if summary.passed + summary.failed + summary.ignored == 0 then
+        println(if options.bench then "no benchmarks found" else "no tests found")
+        return summary
+    let outcome = if summary.failed == 0 then style("ok", "green") else style("FAILED", "red")
+    println(f"\ntest result: {outcome}. {summary.passed} passed; {summary.failed} failed; {summary.ignored} ignored ({start.elapsed().as_seconds():.2f} s)")
+    return summary
+
+fn _line(name: str, outcome: str, detail: str = "")
+    let color = match outcome do
+        case "ok" then "green"
+        case "FAILED" then "red"
+        case _ then "yellow"
+    println(f"test {name} ... {style(outcome, color)}{if detail == "" then "" else f" ({detail})"}")
+
+## Text that belongs to the line above.
+fn _detail(text: str)
+    if not text.trim().is_empty() then println(text.trim_end().indent("    "))
+
+fn _show(path: str, run: _Run, options: Options, summary: mut ref Summary)
+    let mut running = ""
+    let mut program = false
+    let mut broken = false
+    for event in run.events do
+        let name = event.get_or("name", "")
+        match event["event"] do
+            case "broken" then
+                _line(path, "FAILED")
+                _detail(event["text"])
+                summary.failed += 1
+                broken = true
+            case "found" then
+                program = event["program"]
+                if not program and event["count"] > 0 then
+                    println(f"running {event["count"]} {if options.bench then "benchmark" else "test"}{if event["count"] == 1 then "" else "s"} from {path}")
+            case "start" then running = name
+            case "end" then
+                running = ""
+                let shown = if program then path else name
+                let mut print_output = options.show_output
+                match event["outcome"] do
+                    case "passed" then
+                        _line(shown, "ok")
+                        summary.passed += 1
+                    case "measured" then
+                        println(f"bench {shown} ... {style(event["text"], "cyan")}")
+                        summary.passed += 1
+                    case "skipped" then
+                        _line(shown, "ignored", event["text"])
+                        summary.ignored += 1
+                    case _ then
+                        _line(shown, "FAILED")
+                        _detail(event["text"])
+                        _detail(event["trace"])
+                        summary.failed += 1
+                        print_output = true
+                if print_output and event["output"] != "" then
+                    _detail(style("output:", "dim"))
+                    _detail(event["output"].indent("  "))
+            case "coverage" then _add(summary, event["path"], event["counts"])
+            case _ then ()
+    if program and running != "" and run.status == 0 then # the program called `process.exit`
+        _line(path, "ok")
+        summary.passed += 1
+    else if running != "" then
+        _line(if program then path else running, "FAILED")
+        _detail(f"the process ended with status {run.status} during the test")
+        summary.failed += 1
+    else if run.status != 0 and not broken then
+        _line(path, "FAILED")
+        _detail(f"the process ended with status {run.status}")
+        summary.failed += 1
+    _detail(run.output)
+
+# ---------------------------------------------------------------- coverage
+
+fn _add(summary: mut ref Summary, path: str, numbers: Vec(int))
+    let counts = numbers.chunks(2).map(c => (c[0], c[1]))
+    summary.coverage[path] = match summary.coverage.get(path) do
+        case Some(old) if old.len() == counts.len() then
+            old.zip(counts).map(pair => (pair.0.0, pair.0.1 + pair.1.1))
+        case _ then counts
+
+## The lines with statements, and how often each has run.
+fn lines_of(counts: Counts) -> Vec((int, int))
+    let mut lines: Map(int, int) = {}
+    for (line, count) in counts do lines[line] = max(lines.get_or(line, 0), count)
+    return lines.entries().sort()
+
+## Prints which part of the program the tests have reached, and writes the
+## details to `dir`: as `lcov.info` for other tools, and as `index.html`.
+fn report_coverage(coverage: Map(str, Counts), dir: str) -> void!str
+    let files = coverage
+        .entries()
+        .filter(e => not e.0.ends_with("_test.ax") and not f"/{e.0}".contains("/tests/"))
+        .sort()
+    if files.is_empty() then
+        println("\nno code to measure the coverage of")
+        return Ok(())
+    let mut lcov = ""
+    let mut pages = ""
+    let mut total = 0
+    let mut reached = 0
+    let width = max(files.map(e => e.0.len()).max().unwrap(), 5)
+    println("\ncoverage:")
+    for (path, counts) in files do
+        let lines = lines_of(counts)
+        let hit = lines.count(l => l.1 > 0)
+        total += lines.len()
+        reached += hit
+        let missing = ranges(lines.filter(l => l.1 == 0).map(l => l.0), lines.map(l => l.0))
+        println(f"  {path:<{width}}  {_percent(hit, lines.len())}  {hit} of {lines.len()} lines{if missing == "" then "" else f", not reached: {missing}"}")
+        lcov += f"TN:\nSF:{path}\n{lines.map(l => f"DA:{l.0},{l.1}\n").join("")}LF:{lines.len()}\nLH:{hit}\nend_of_record\n"
+        pages += _page(path, lines, hit)
+    println(f"  {"total":<{width}}  {_percent(reached, total)}  {reached} of {total} lines")
+    try io.create_dir_all(dir)
+    try io.write_file(io.join(dir, "lcov.info"), lcov)
+    try io.write_file(
+        io.join(dir, "index.html"),
+        _HEAD + f"<h1>Coverage: {_percent(reached, total).trim()}</h1>\n" + pages + "</body></html>\n",
+    )
+    println(f"  written to {io.join(dir, "index.html")} and {io.join(dir, "lcov.info")}")
+    return Ok(())
+
+fn _percent(part: int, whole: int) -> str =
+    f"{if whole == 0 then 100.0 else 100.0 * part / whole:5.1f}%"
+
+## Describes lines briefly: "4, 7-12". Lines without statements in between do
+## not interrupt a range.
+fn ranges(lines: Vec(int), all: Vec(int)) -> str
+    let mut out: Vec(str) = []
+    let mut i = 0
+    while i < lines.len() do
+        let mut j = i
+        while j + 1 < lines.len()
+                and all.index_of(lines[j + 1]) == all.index_of(lines[j]).map(n => n + 1) do
+            j += 1
+        out.push(if i == j then lines[i].to_string() else f"{lines[i]}-{lines[j]}")
+        i = j + 1
+    return out.join(", ")
+
+const _HEAD = """<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Coverage</title><style>
+body { font-family: system-ui, sans-serif; margin: 2em auto; max-width: 70em; }
+pre { font: 13px/1.5 ui-monospace, monospace; border: 1px solid #8885; border-radius: 6px; padding: .5em 0; overflow: auto; }
+.l { display: block; padding: 0 1em; } .n { display: inline-block; width: 7em; color: #888; user-select: none; }
+.y { background: #2ea04322; } .x { background: #f8514933; }
+</style></head><body>
+"""
+
+fn _page(path: str, lines: Vec((int, int)), hit: int) -> str
+    let counts = lines.to_map()
+    let mut out = f"<h2>{html.escape(path)} – {_percent(hit, lines.len()).trim()}</h2>\n<pre>"
+    for (i, line) in io.read_file(path).unwrap_or("").lines().enumerate() do
+        let (class, count) = match counts.get(i + 1) do
+            case Some(0) then ("l x", "0×")
+            case Some(n) then ("l y", f"{n}×")
+            case None then ("l", "")
+        out += f"<span class=\"{class}\"><span class=\"n\">{i + 1:>4} {count}</span>{html.escape(line)}</span>"
+    return out + "</pre>\n"

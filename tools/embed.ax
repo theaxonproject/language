@@ -1,0 +1,42 @@
+## embed - writes the C file that makes lib/ and tools/ part of the executable.
+##
+## The first stage of the build runs it, with an interpreter that reads its
+## library from AXON_HOME: `axon --unchecked tools/embed.ax build/embedded.c`.
+use axstd.io
+use axstd.process
+use axstd.runtime
+
+## A line of text as a C string literal.
+fn quoted(line: str) -> str
+    let mut out = "\""
+    for c in line.chars() do
+        out += match c do
+            case "\"" then "\\\""
+            case "\\" then "\\\\"
+            case "\n" then "\\n"
+            case "\t" then "\\t"
+            case "?" then "\\?" # so that no trigraphs come into being
+            case _ then c
+    return out + "\""
+
+fn main(args: Vec(str)) -> void!str
+    let files = runtime.sources()
+    if args.len() != 1 or files.is_empty() then
+        eprintln("usage: AXON_HOME=. axon --unchecked tools/embed.ax OUTPUT")
+        process.exit(2)
+    let mut out: Vec(str) = [
+        "/* Made by tools/embed.ax from the files in lib/ and tools/. */",
+        "#include \"axon.h\"",
+        "",
+        "const EmbeddedFile embedded_files[] = {",
+    ]
+    for path in files do # sorted, as `stdlib_read` expects it
+        let text = try runtime.read_source(path).ok_or(f"cannot read {path}")
+        out.push(f"    {{\"{path}\", (const unsigned char *)")
+        let lines = text.split("\n")
+        for (i, line) in lines.enumerate() do
+            out.push("     " + quoted(if i + 1 < lines.len() then line + "\n" else line))
+        out.push(f"     , {text.len()}}},")
+    out.push("};")
+    out.push(f"const int embedded_count = {files.len()};")
+    try io.write_file(args[0], out.join("\n") + "\n")

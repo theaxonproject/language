@@ -1,0 +1,37 @@
+## Information about types and values at run time.
+##
+## `type_of(value)` returns the type of a value; types have the methods `name`,
+## `kind`, `fields`, `variants`, `args`, and `implements`.
+
+## The field values of a struct, the payload of an enum value, or the elements
+## of a tuple.
+extern fn values(value: any) -> Vec(any)
+
+## The name of an enum value without its payload: "Circle" for `Circle(1.0)`.
+extern fn variant_name(value: any) -> str
+
+## The fields of a struct with their names.
+extern fn to_map(value: any) -> Map(str, any)
+
+## Creates a struct from field values. Missing fields get their default value;
+## fails when there is none, or when a value does not fit.
+extern fn make_struct(T: type, fields: Map(str, any)) -> any!str
+
+## Creates an enum value from the name of a variant and its payload.
+extern fn make_variant(T: type, name: str, payload: Vec(any)) -> any!str
+
+## Creates a tuple from its elements.
+extern fn make_tuple(values: Vec(any)) -> any
+
+## The function with a name in the `impl` blocks of a type. A method takes the
+## value as its first argument.
+extern fn method(T: type, name: str) -> any?
+
+## Calls a function with the arguments in a list.
+extern fn call(f: any, args: Vec(any)) -> any
+
+## The name of the type of a value.
+fn type_name(value: any) -> str = type_of(value).name()
+
+## A field of a struct by its name.
+fn get_field(value: any, name: str) -> any? = to_map(value).get(name)

@@ -1,5 +1,51 @@
 # Changelog
 
+## 2.0.0
+
+AXON has been rewritten. The interpreter is written in C, and everything else in
+AXON: the standard library, the type checker, and all tools. Building needs a C
+compiler and `make`; Python is not needed any more.
+
+### New
+
+- **One implementation.** Programs run on a bytecode interpreter with a garbage
+  collector, lightweight tasks, and calls of C libraries. Everything in the
+  language works everywhere. Before, there were a slow interpreter and a compiler
+  to C, which supported different parts of the language.
+- **Type checker**: works out types across a whole program, checks type parameters
+  and traits, knows the standard library, and suggests corrections. New errors:
+  E102, E120, and E200. `axc explain CODE` explains each error with examples.
+- **Standard library**: HTTP server and router, TLS, TOML, YAML, CSV, MessagePack,
+  Markdown, gzip, tar, regular expressions, dates, random numbers, checksums and
+  signatures, watching files, property tests, and many more functions for texts,
+  lists, and maps.
+- **Tools that do what they say**: `axpkg` with versions, a lock file, signatures,
+  git, and a registry server; `axls` with completion, renaming, and repairs;
+  `axfmt` that lays out whole programs; `axlint` with 31 rules, some of which it
+  repairs; `axup`; `axrepl` with editing, history, and completion; coverage and
+  benchmarks in `axc test`.
+- **Language**: comments with `#`; statements without a `main` function; `while let`;
+  patterns for lists, ranges, and types; `with`; `select` with `timeout`; `mut ref`
+  for variables, fields, and elements; operators for your own types; iterators;
+  `@derive`; `@should_panic`, `@timeout`, `@only`, `@bench`, and `@property_test`;
+  formats in f-strings; the types of variables and closures are found in more places.
+- **Systems**: Linux with glibc and musl, macOS, and Windows, on x86-64 and ARM64.
+  Packages for Debian and Fedora, installers for macOS and Windows.
+
+### Changed
+
+- `axc compile` makes a file that contains the interpreter and the program. It needs
+  no C compiler, and can make files for other systems. Compiled programs are not
+  machine code any more, and as fast as with `axc run`.
+- `axc run --interpret` is gone, since there is no other way to run programs.
+- Lists, maps, and structs are shared by assignments and calls, also in compiled
+  programs, which used to copy structs. `clone()` copies.
+- `[features]`, `[build_dependencies]`, `[targets.…]`, and most settings in
+  `[profile.…]` have been removed from `axon.toml`; they never had an effect.
+- E800 now means that a program exceeds a limit of the interpreter, and not that the
+  compiler does not know a part of the language.
+- The names of releases for Windows end with `-gnu`, not `-msvc`.
+
 ## 1.2.0
 
 ### Static type checking

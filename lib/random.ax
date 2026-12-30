@@ -1,0 +1,132 @@
+## Random numbers. They are fast and well distributed, but predictable for
+## somebody who has seen enough of them: use `crypto.random_bytes` for keys,
+## tokens, and passwords.
+
+use math
+
+extern fn _os_bytes(n: int) -> Vec(uint8)
+
+## A generator of random numbers (xoshiro256++). The same seed always leads to
+## the same numbers.
+@shared
+struct Rng
+    a: uint64
+    b: uint64
+    c: uint64
+    d: uint64
+
+fn _mix(seed: uint64) -> uint64
+    let mut z = seed
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9_u64)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb_u64)
+    return z ^ (z >> 31)
+
+impl Rng
+    ## A generator for a seed, or with an unpredictable start when there is none.
+    fn new(seed: int? = none) -> Rng
+        let step = 0x9e3779b97f4a7c15_u64
+        let mut s = 0_u64
+        match seed do
+            case Some(n) then s = n.wrap(uint64)
+            case None then
+                for b in _os_bytes(8) do
+                    s = (s << 8) | (b as uint64)
+        let s1 = s.wrapping_add(step)
+        let s2 = s1.wrapping_add(step)
+        let s3 = s2.wrapping_add(step)
+        let s4 = s3.wrapping_add(step)
+        return Rng{ a: _mix(s1), b: _mix(s2), c: _mix(s3), d: _mix(s4) }
+
+    ## 64 random bits.
+    fn next_bits(mut self) -> uint64
+        let sum = self.a.wrapping_add(self.d)
+        let result = ((sum << 23) | (sum >> 41)).wrapping_add(self.a)
+        let t = self.b << 17
+        self.c = self.c ^ self.a
+        self.d = self.d ^ self.b
+        self.b = self.b ^ self.c
+        self.a = self.a ^ self.d
+        self.c = self.c ^ t
+        self.d = (self.d << 45) | (self.d >> 19)
+        return result
+
+    ## A number between 0.0 (inclusive) and 1.0 (exclusive).
+    fn float(mut self) -> float64 = (self.next_bits() >> 11) as float64 / 9007199254740992.0
+
+    ## A number between `low` (inclusive) and `high` (exclusive).
+    fn range(mut self, low: int, high: int) -> int
+        if low >= high then panic(f"there is no number between {low} and {high}")
+        let n = (high - low) as uint64
+        let limit = uint64.MAX - uint64.MAX % n # leave out the uneven rest
+        loop do
+            let bits = self.next_bits()
+            if bits < limit then return low + (bits % n) as int
+
+    ## A number between `low` and `high`, both inclusive.
+    fn int(mut self, low: int64, high: int64) -> int64 = self.range(low, high + 1)
+
+    ## A number between `low` and `high`.
+    fn uniform(mut self, low: float64, high: float64) -> float64 = low + (high - low) * self.float()
+
+    ## A number from the normal distribution.
+    fn normal(mut self, mean: float64 = 0.0, deviation: float64 = 1.0) -> float64
+        loop do
+            let u = 2.0 * self.float() - 1.0
+            let v = 2.0 * self.float() - 1.0
+            let s = u * u + v * v
+            if s > 0.0 and s < 1.0 then return mean + deviation * u * (-2.0 * _ln(s) / s).sqrt()
+
+    ## True with the given probability.
+    fn chance(mut self, probability: float64 = 0.5) -> bool = self.float() < probability
+
+    ## A random element, or `none` from an empty list.
+    fn choice[T](mut self, items: Vec(T)) -> T? =
+        if items.is_empty() then none else Some(items[self.range(0, items.len())])
+
+    ## A copy in random order.
+    fn shuffle[T](mut self, items: Vec(T)) -> Vec(T)
+        let mut out = items.to_vec()
+        for i in (1..out.len()).rev() do
+            out.swap(i, self.range(0, i + 1))
+        return out
+
+    ## `n` different elements in random order.
+    fn sample[T](mut self, items: Vec(T), n: int) -> Vec(T) = self.shuffle(items).take(n)
+
+    fn bytes(mut self, n: int64) -> Vec(uint8)
+        let mut out = Vec.zeros(0)
+        for _ in 0..n do
+            out.push((self.next_bits() >> 56) as uint8)
+        return out
+
+fn _ln(x: float) -> float = math.log(x)
+
+let mut _shared: Rng = Rng.new()
+
+## Restarts the generator behind the functions below.
+fn seed(n: int)
+    _shared = Rng.new(Some(n))
+
+## A number between 0.0 (inclusive) and 1.0 (exclusive).
+fn random() -> float = _shared.float()
+
+## A number between `low` and `high`, both inclusive.
+fn randint(low: int, high: int) -> int = _shared.int(low, high)
+
+## A number between `low` (inclusive) and `high` (exclusive).
+fn range(low: int, high: int) -> int = _shared.range(low, high)
+
+fn uniform(low: float, high: float) -> float = _shared.uniform(low, high)
+
+fn normal(mean: float = 0.0, deviation: float = 1.0) -> float = _shared.normal(mean, deviation)
+
+fn chance(probability: float = 0.5) -> bool = _shared.chance(probability)
+
+## A random element, or `none` from an empty list.
+fn choice[T](items: Vec(T)) -> T? = _shared.choice(items)
+
+## A copy in random order.
+fn shuffle[T](items: Vec(T)) -> Vec(T) = _shared.shuffle(items)
+
+## `n` different elements in random order.
+fn sample[T](items: Vec(T), n: int) -> Vec(T) = _shared.sample(items, n)

@@ -1,5 +1,5 @@
 use Core
-use Io.{ File }
+use Io.{ File, IoError }
 use Json
 
 @derive(Json)
@@ -7,10 +7,15 @@ struct Config
     name: str
     port: uint16
 
+## `try` wraps an error into the variant that can hold it.
+enum ConfigError
+    Unreadable(IoError)
+    Invalid(str)
+
 fn read_config(path: str) -> Config!ConfigError
     let text = try File.open(path).read_all_text()
     let config = try Json.parse_as(Config)(text)
-    return config
+    return Ok(config)
 
 fn main() -> int
     let config = try read_config("server.json") catch err then

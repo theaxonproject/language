@@ -1,0 +1,92 @@
+## Finding out when files change.
+##
+##     let mut watcher = Watcher.new(["src"])
+##     loop do
+##         for change in watcher.wait() do
+##             println(change.kind, change.path)
+##
+## The files are looked at in regular intervals, which works everywhere, also
+## with network drives and containers.
+use axstd.io
+use axstd.time.{ Duration, Instant, sleep }
+
+enum ChangeKind
+    Created
+    Modified
+    Removed
+
+struct Change
+    kind: ChangeKind
+    path: str
+
+## Watches files, and directories with everything in them.
+struct Watcher
+    paths: Vec(str)
+    interval: Duration
+    ignored: Vec(str)
+    known: Map(str, (float, int))
+
+impl Watcher
+    ## Files whose names begin with a dot are left out, and so are directories
+    ## with one of the names in `ignored`.
+    fn new(paths: Vec(str), interval: Duration = Duration.from_millis(300), ignored: Vec(str) = [
+        "target", "node_modules",
+    ]) -> Watcher
+        let mut w = Watcher{ paths: paths, interval: interval, ignored: ignored, known: {} }
+        w.known = w._look()
+        return w
+
+    fn _look(self) -> Map(str, (float, int))
+        let mut found: Map(str, (float, int)) = {}
+        for path in self.paths do
+            self._visit(path, mut ref found)
+        return found
+
+    fn _visit(self, path: str, found: mut ref Map(str, (float, int)))
+        match io.metadata(path) do
+            case Err(_) then ()
+            case Ok(info) then
+                if not info.is_dir() then
+                    found.insert(path, (info.modified, info.size))
+                else
+                    for name in io.list_dir(path).unwrap_or([]) do
+                        if name.starts_with(".") or self.ignored.contains(name) then continue
+                        self._visit(io.join(path, name), mut ref found)
+
+    ## What has changed since the last call.
+    fn poll(mut self) -> Vec(Change)
+        let now = self._look()
+        let mut changes: Vec(Change) = []
+        for (path, state) in now do
+            match self.known.get(path) do
+                case None then changes.push(Change{ kind: ChangeKind.Created, path: path })
+                case Some(before) then
+                    if before != state then
+                        changes.push(Change{ kind: ChangeKind.Modified, path: path })
+        for path in self.known.keys() do
+            if not now.contains_key(path) then
+                changes.push(Change{ kind: ChangeKind.Removed, path: path })
+        self.known = now
+        return changes
+
+    ## Waits until something changes. With a time limit, the result is empty if
+    ## nothing happens.
+    fn wait(mut self, limit: Duration? = none) -> Vec(Change)
+        let start = Instant.now()
+        loop do
+            let mut changes = self.poll()
+            if not changes.is_empty() then
+                # programs often write several files at once
+                sleep(Duration.from_millis(50))
+                for change in self.poll() do
+                    if not changes.contains(change) then changes.push(change)
+                return changes
+            if limit is not none and start.elapsed() >= limit.unwrap() then return []
+            sleep(self.interval)
+
+## Calls a function with the changes whenever something changes, for as long as
+## it does not return `false`.
+fn watch(paths: Vec(str), on_change: fn(Vec(Change)) -> any)
+    let mut watcher = Watcher.new(paths)
+    while on_change(watcher.wait()) != false do
+        ()

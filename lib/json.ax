@@ -1,0 +1,305 @@
+## Reading and writing JSON.
+##
+## Parsed JSON consists of ordinary values: `Map`, `Vec`, `str`, `int`,
+## `float`, `bool`, and `none`. `parse_as` creates structs and enums; see the
+## module `serde` for the rules.
+##
+##     @derive(Json)
+##     struct Config
+##         name: str
+##         port: uint16 = 80
+##
+##     let config = try json.parse_as(Config)(text)
+##     println(json.stringify(config, indent: 2))
+use serde
+
+## Types that can be converted to JSON and back: `@derive(Json)`.
+trait Json
+    ## The value as JSON text.
+    fn to_json(self) -> str = stringify(self)
+
+    ## Creates a value from parsed JSON.
+    fn from_json(data: any) -> Self!str = serde.read(Self, data)
+
+## Reads JSON text.
+fn parse(text: str) -> any!str
+    let mut p = _Parser{ text: text, pos: 0 }
+    let value = try p.value(0)
+    p.skip_space()
+    if p.pos < text.len() then return p.fail("the end of the text")
+    return Ok(value)
+
+## Returns a function that reads JSON text as a value of a type:
+## `Json.parse_as(Config)(text)`.
+fn parse_as(T: type) -> fn(str) -> any!str
+    fn read_text(text: str) -> any!str
+        let data = try parse(text)
+        return serde.read(T, data).map_err(e => f"invalid json: {e}")
+
+    return read_text
+
+## Writes a value as JSON. With an indentation, every element gets a line of its
+## own.
+fn stringify(value: any, indent: int = 0) -> str
+    let mut w = _Writer{ out: "", indent: indent, line: "\n" }
+    w.write(value)
+    return w.out
+
+## Writes a value as JSON that is easy to read.
+fn pretty(value: any) -> str = stringify(value, 2)
+
+# ---------------------------------------------------------------- reading
+
+const _SPACE = " \t\r\n"
+const _CONTROL = (0..32).map(i => str.from_code(i)).join("")
+const _TEXT_END = "\"\\" + _CONTROL
+
+struct _Parser
+    text: str
+    pos: int
+
+impl _Parser
+    fn fail(self, expected: str) -> any!str
+        let before = self.text[0..self.pos]
+        let line = before.count("\n") + 1
+        let column = self.pos - before.rfind("\n").unwrap_or(-1)
+        let c = self.text.char_at(self.pos)
+        let found = if c is none then
+            "the text ends"
+        else if c.unwrap() < " " then
+            "found a control character"
+        else
+            f"found `{c.unwrap()}`"
+        return Err(
+            f"invalid json: expected {expected}, but {found} at line {line}, column {column}",
+        )
+
+    fn skip_space(mut self)
+        self.pos = self.text.scan(_SPACE, self.pos, true)
+
+    fn value(mut self, depth: int) -> any!str
+        self.pos = self.text.scan(_SPACE, self.pos, true)
+        let c = self.text.byte_at(self.pos)
+        if c == 34 then return self.string()
+        if c == 123 then return self.object(depth)
+        if c == 91 then return self.array(depth)
+        if c == 45 or (c >= 48 and c <= 57) then return self.number()
+        if c == 116 and self.word("true") then return Ok(true)
+        if c == 102 and self.word("false") then return Ok(false)
+        if c == 110 and self.word("null") then return Ok(none)
+        return self.fail("a value")
+
+    fn word(mut self, word: str) -> bool
+        if self.text[self.pos..min(self.pos + word.len(), self.text.len())] != word then
+            return false
+        self.pos += word.len()
+        return true
+
+    fn number(mut self) -> any!str
+        let start = self.pos
+        let mut at = start
+        if self.text.byte_at(at) == 45 then at += 1
+        let digits = self.text.scan("0123456789", at, true)
+        if digits == at or (digits > at + 1 and self.text.byte_at(at) == 48) then
+            self.pos = if digits == at then at else at + 1
+            return self.fail("a number")
+        at = digits
+        let mut whole = true
+        if self.text.byte_at(at) == 46 then
+            whole = false
+            let end = self.text.scan("0123456789", at + 1, true)
+            self.pos = end
+            if end == at + 1 then return self.fail("a digit")
+            at = end
+        if self.text.byte_at(at) == 101 or self.text.byte_at(at) == 69 then
+            whole = false
+            at += 1
+            if self.text.byte_at(at) == 43 or self.text.byte_at(at) == 45 then at += 1
+            let end = self.text.scan("0123456789", at, true)
+            self.pos = end
+            if end == at then return self.fail("a digit")
+            at = end
+        self.pos = at
+        let digits_text = self.text[start..at]
+        if whole then
+            if let Ok(n) = digits_text.parse(int) then return Ok(n)
+            if let Ok(n) = digits_text.parse(uint64) then return Ok(n)
+        return Ok(digits_text.parse(float).unwrap())
+
+    fn string(mut self) -> str!str
+        let start = self.pos + 1
+        let mut end = self.text.scan(_TEXT_END, start)
+        if self.text.byte_at(end) == 34 then
+            self.pos = end + 1
+            return Ok(self.text[start..end])
+        let mut out = self.text[start..end]
+        loop do
+            self.pos = end
+            let c = self.text.byte_at(end)
+            if c == 34 then
+                self.pos = end + 1
+                return Ok(out)
+            if c != 92 then return self.fail("`\"` at the end of a string")
+            self.pos = end + 1
+            out += try self.escape()
+            end = self.text.scan(_TEXT_END, self.pos)
+            out += self.text[self.pos..end]
+
+    ## Reads what follows a backslash.
+    fn escape(mut self) -> str!str
+        let c = self.text.byte_at(self.pos)
+        let simple = match c do
+            case 34 then "\""
+            case 92 then "\\"
+            case 47 then "/"
+            case 98 then "\x08"
+            case 102 then "\x0c"
+            case 110 then "\n"
+            case 114 then "\r"
+            case 116 then "\t"
+            case 117 then ""
+            case _ then return self.fail("an escape sequence")
+        self.pos += 1
+        if c != 117 then return Ok(simple)
+        let code = try self.hex4()
+        if code >= 0xd800
+                and code < 0xdc00
+                and self.text.byte_at(self.pos) == 92
+                and self.text.byte_at(self.pos + 1) == 117 then
+            let back = self.pos
+            self.pos += 2
+            let low = try self.hex4()
+            if low >= 0xdc00 and low < 0xe000 then
+                return Ok(str.from_code(0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00)))
+            self.pos = back
+        return Ok(if code >= 0xd800 and code < 0xe000 then "\u{fffd}" else str.from_code(code))
+
+    fn hex4(mut self) -> int!str
+        let end = min(self.pos + 4, self.text.len())
+        let digits = self.text[self.pos..end]
+        if digits.len() < 4 or not digits.is_hex() then return self.fail("four hexadecimal digits")
+        self.pos = end
+        return digits.parse_radix(16)
+
+    fn array(mut self, depth: int) -> any!str
+        if depth > 1000 then return self.fail("less nesting")
+        let mut out = []
+        self.pos = self.text.scan(_SPACE, self.pos + 1, true)
+        if self.text.byte_at(self.pos) == 93 then
+            self.pos += 1
+            return Ok(out)
+        loop do
+            out.push(try self.value(depth + 1))
+            self.pos = self.text.scan(_SPACE, self.pos, true)
+            let c = self.text.byte_at(self.pos)
+            if c != 44 and c != 93 then return self.fail("`,` or `]`")
+            self.pos += 1
+            if c == 93 then return Ok(out)
+
+    fn object(mut self, depth: int) -> any!str
+        if depth > 1000 then return self.fail("less nesting")
+        let mut out = {}
+        self.pos = self.text.scan(_SPACE, self.pos + 1, true)
+        if self.text.byte_at(self.pos) == 125 then
+            self.pos += 1
+            return Ok(out)
+        loop do
+            self.pos = self.text.scan(_SPACE, self.pos, true)
+            if self.text.byte_at(self.pos) != 34 then return self.fail("a string as key")
+            let key = try self.string()
+            self.pos = self.text.scan(_SPACE, self.pos, true)
+            if self.text.byte_at(self.pos) != 58 then return self.fail("`:`")
+            self.pos += 1
+            out.insert(key, try self.value(depth + 1))
+            self.pos = self.text.scan(_SPACE, self.pos, true)
+            let c = self.text.byte_at(self.pos)
+            if c != 44 and c != 125 then return self.fail("`,` or `}`")
+            self.pos += 1
+            if c == 125 then return Ok(out)
+
+# ---------------------------------------------------------------- writing
+
+struct _Writer
+    out: str
+    indent: int
+    ## A line break with the current indentation.
+    line: str
+
+impl _Writer
+    fn write(mut self, value: any)
+        let T = type_of(value)
+        if T == str then
+            self.out += quote(value)
+        else if T == int or T == bool then
+            self.out += value.to_string()
+        else if T == Vec then
+            self.list(value)
+        else if T == Map then
+            self.map(value)
+        else if value is none then
+            self.out += "null"
+        else if T == float64 or T == float32 then
+            self.out += if value.is_finite() then value.to_string() else "null"
+        else
+            let data = serde.simplify(value)
+            if type_of(data) == T and T != Option then
+                self.out += if T == void then "null" else data.to_string()
+            else
+                self.write(data)
+
+    fn list(mut self, items: Vec(any))
+        if items.is_empty() then
+            self.out += "[]"
+            return
+        self.out += "["
+        let outer = self.line
+        if self.indent > 0 then self.line = outer + " ".repeat(self.indent)
+        let mut first = true
+        for item in items do
+            if not first then self.out += ","
+            first = false
+            if self.indent > 0 then self.out += self.line
+            self.write(item)
+        self.line = outer
+        if self.indent > 0 then self.out += outer
+        self.out += "]"
+
+    fn map(mut self, items: Map(any, any))
+        if items.is_empty() then
+            self.out += "{}"
+            return
+        self.out += "{"
+        let outer = self.line
+        if self.indent > 0 then self.line = outer + " ".repeat(self.indent)
+        let mut first = true
+        for (key, item) in items do
+            if not first then self.out += ","
+            first = false
+            if self.indent > 0 then self.out += self.line
+            self.out += quote(if type_of(key) == str then key else serde._key(key))
+            self.out += if self.indent > 0 then ": " else ":"
+            self.write(item)
+        self.line = outer
+        if self.indent > 0 then self.out += outer
+        self.out += "}"
+
+## A string as it is written in JSON, with quotes.
+fn quote(text: str) -> str
+    let mut end = text.scan(_TEXT_END)
+    if end == text.len() then return "\"" + text + "\""
+    let mut out = "\"" + text[0..end]
+    while end < text.len() do
+        let c = text.byte_at(end)
+        out += match c do
+            case 34 then "\\\""
+            case 92 then "\\\\"
+            case 8 then "\\b"
+            case 12 then "\\f"
+            case 10 then "\\n"
+            case 13 then "\\r"
+            case 9 then "\\t"
+            case _ then f"\\u{c:04x}"
+        let start = end + 1
+        end = text.scan(_TEXT_END, start)
+        out += text[start..end]
+    return out + "\""

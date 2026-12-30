@@ -35,7 +35,9 @@ fn parse_item(line: str) -> Item!str
     let stock = try fields[2].trim().parse(int)
     return Ok(Item{ name: name.trim(), category: category, price: price, stock: stock })
 
-fn total_by[T](items: Vec(Item), key: fn(Item) -> T, value: fn(Item) -> float64) -> Vec((T, float64))
+fn total_by[T](
+    items: Vec(Item), key: fn(Item) -> T, value: fn(Item) -> float64,
+) -> Vec((T, float64))
     let mut out: Vec((T, float64)) = []
     for item in items do
         let k = key(item)

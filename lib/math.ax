@@ -1,0 +1,151 @@
+## Mathematical functions and constants. Angles are in radians.
+
+const PI = 3.141592653589793
+const TAU = 6.283185307179586
+const E = 2.718281828459045
+const INF = 1e999
+const NAN = 1e999 - 1e999
+
+extern fn sqrt(x: float) -> float
+
+## The cube root.
+extern fn cbrt(x: float) -> float
+
+extern fn sin(x: float) -> float
+
+extern fn cos(x: float) -> float
+
+extern fn tan(x: float) -> float
+
+extern fn asin(x: float) -> float
+
+extern fn acos(x: float) -> float
+
+extern fn atan(x: float) -> float
+
+## The angle of the point (x, y), between -PI and PI.
+extern fn atan2(y: float, x: float) -> float
+
+extern fn sinh(x: float) -> float
+
+extern fn cosh(x: float) -> float
+
+extern fn tanh(x: float) -> float
+
+## E raised to a power.
+extern fn exp(x: float) -> float
+
+## `exp(x) - 1`, precise for small x.
+extern fn expm1(x: float) -> float
+
+## The natural logarithm.
+extern fn log(x: float) -> float
+
+## `log(1 + x)`, precise for small x.
+extern fn log1p(x: float) -> float
+
+extern fn log2(x: float) -> float
+
+extern fn log10(x: float) -> float
+
+extern fn pow(base: float, exponent: float) -> float
+
+## The length of the hypotenuse of a right triangle.
+extern fn hypot(x: float, y: float) -> float
+
+## The remainder of a division; it has the sign of x.
+extern fn fmod(x: float, y: float) -> float
+
+extern fn gamma(x: float) -> float
+
+extern fn erf(x: float) -> float
+
+## The largest integer that is not greater than x.
+extern fn floor(x: float) -> int
+
+extern fn ceil(x: float) -> int
+
+## The nearest integer; halves go away from zero.
+extern fn round(x: float) -> int
+
+extern fn trunc(x: float) -> int
+
+fn clamp[T](x: T, low: T, high: T) -> T = if x < low then low else if x > high then high else x
+
+## -1, 0, or 1.
+fn sign[T](x: T) -> int = if x > 0 then 1 else if x < 0 then -1 else 0
+
+fn degrees(angle: float) -> float = angle * 180.0 / PI
+
+fn radians(angle: float) -> float = angle * PI / 180.0
+
+## The point between two numbers: `a` for t = 0, `b` for t = 1.
+fn lerp(a: float, b: float, t: float) -> float = a + (b - a) * t
+
+## Tells whether two numbers are nearly equal.
+fn is_close(a: float, b: float, tolerance: float = 1e-9) -> bool
+    return a == b or (a - b).abs() <= tolerance * a.abs().max(b.abs()).max(1.0)
+
+fn gcd(a: int, b: int) -> int = a.gcd(b)
+
+## The least common multiple.
+fn lcm(a: int, b: int) -> int = if a == 0 or b == 0 then 0 else (a / a.gcd(b) * b).abs()
+
+fn factorial(n: int) -> int
+    if n < 0 then panic("factorial of a negative number")
+    let mut product = 1
+    for i in 2..=n do
+        product *= i
+    return product
+
+## In how many ways `k` of `n` things can be chosen.
+fn binomial(n: int, k: int) -> int
+    if k < 0 or k > n then return 0
+    let mut result = 1
+    for i in 0..min(k, n - k) do
+        result = result * (n - i) / (i + 1)
+    return result
+
+## The integer square root: the largest r with r * r <= n.
+fn isqrt(n: int) -> int
+    if n < 0 then panic("square root of a negative number")
+    let mut r = (n as float).sqrt().to_int()
+    while r > 0 and r > n / r do
+        r -= 1
+    while (r + 1) <= n / (r + 1) do
+        r += 1
+    return r
+
+fn is_prime(n: int) -> bool
+    if n < 4 then return n > 1
+    if n % 2 == 0 or n % 3 == 0 then return false
+    let mut d = 5
+    while d <= n / d do
+        if n % d == 0 or n % (d + 2) == 0 then return false
+        d += 6
+    return true
+
+# ---------------------------------------------------------------- statistics
+
+fn mean(values: Vec(float)) -> float
+    if values.is_empty() then panic("the mean of no values is undefined")
+    return values.fold(0.0, (a, b) => a + b) / values.len() as float
+
+fn median(values: Vec(float)) -> float
+    if values.is_empty() then panic("the median of no values is undefined")
+    let sorted = values.sort()
+    let middle = sorted.len() / 2
+    return if sorted.len() % 2 == 1 then
+        sorted[middle]
+    else
+        (sorted[middle - 1] + sorted[middle]) / 2.0
+
+## The variance of a sample.
+fn variance(values: Vec(float)) -> float
+    if values.len() < 2 then panic("the variance needs at least two values")
+    let average = mean(values)
+    return values.fold(0.0, (sum, x) =>
+        sum + (x - average) * (x - average)) / (values.len() - 1) as float
+
+## The standard deviation of a sample.
+fn stdev(values: Vec(float)) -> float = sqrt(variance(values))

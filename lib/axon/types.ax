@@ -1,0 +1,643 @@
+## Types and declarations, as the type checker sees them.
+##
+## `Type` describes the type of an expression. Unknown types are variables that
+## `unify` fills in as soon as something is known about them.
+
+use axon.ast
+use axon.ast.{ Diagnostic, Node }
+
+enum Tk
+    ## Not known, or deliberately not checked.
+    Any
+    ## The type of expressions that never come to an end, like `panic()`.
+    Never
+    Void
+    Bool
+    Int
+    Float
+    Str
+    ## A type that is used as a value; args[0] is that type.
+    Meta
+    ## The parameters, followed by the result.
+    Fn
+    Tuple
+    ## Structs, enums, traits, and the other built-in types.
+    Named
+    ## A type parameter.
+    Param
+    ## A type that has yet to be found out.
+    Var
+
+struct Type
+    kind: Tk
+    decl: TypeDecl
+    args: Vec(Type)
+    ## Does the type contain parameters or variables?
+    open: bool
+    ## Set when a variable stands for `link`, or while a parameter is replaced.
+    bound: bool = false
+    link: any = none
+    ## For functions: how many arguments cannot be left out, and whether the
+    ## last parameter takes any number of them.
+    required: int = 0
+    variadic: bool = false
+
+enum Sort
+    Builtin
+    Struct
+    Enum
+    Trait
+    Param
+
+## A type with a name.
+struct TypeDecl
+    name: str
+    sort: Sort
+    ## The module, or `none` for types built into the interpreter.
+    module: any
+    node: Node
+    generics: Vec(Type) = []
+    ## Methods and constants. `statics` has the functions without `self` for
+    ## which there is a method with the same name.
+    members: Map(str, Member) = {}
+    statics: Map(str, Member) = {}
+    traits: Vec(TraitImpl) = []
+    fields: Vec(Field) = []
+    variants: Vec(Variant) = []
+    ## The types of fields and variants are worked out when they are needed.
+    complete: bool = false
+    ## `@transparent`: members that are not found are looked for in the first field.
+    transparent: bool = false
+    ## `@shared`: the value may be changed by everyone who has it.
+    shared: bool = false
+    ## Traits that a type parameter has to implement.
+    bounds: Vec(Type) = []
+    ## A type whose methods this one has, too, or `none`.
+    fallback: any = none
+
+struct Field
+    ## "" for the values of variants that have no names.
+    name: str
+    of: Type
+    node: Node
+    optional: bool
+
+struct Variant
+    name: str
+    decl: TypeDecl
+    node: Node
+    fields: Vec(Field) = []
+
+## Functions, methods and constants of a type.
+enum Member
+    Method(Fun)
+    Constant(Global)
+
+## `impl Type as Trait(...)`
+struct TraitImpl
+    trait_type: TypeDecl
+    owner: Owner
+
+## What the members of an `impl` or `trait` block have in common.
+struct Owner
+    decl: TypeDecl
+    node: Node
+    module: Module
+    ready: bool = false
+    env: any = none
+    generics: Vec(Type) = []
+    ## The type in the first line.
+    self_type: any = none
+    ## The arguments of the trait that is implemented.
+    trait_args: Vec(Type) = []
+
+## The names that a type expression may contain.
+struct Env
+    module: Module
+    names: Map(str, Type)
+    ## What `Self` means, or `none`.
+    self_type: any
+    ## Local variables; some of them may hold types.
+    vars: any = none
+
+struct Param
+    name: str
+    of: Type
+    node: Node
+    optional: bool
+    variadic: bool
+    ## `mut ref`: the function changes the variable of the caller.
+    by_ref: bool
+
+struct Fun
+    name: str
+    node: Node
+    module: Module
+    ## The `impl` or `trait` block, or `none`.
+    owner: any
+    has_self: bool
+    mut_self: bool
+    ## Progress: 0 = nothing done, 1 = at work, 2 = finished
+    signature: int = 0
+    body: int = 0
+    env: any = none
+    generics: Vec(Type) = []
+    params: Vec(Param) = []
+    ## The types of the parameters.
+    types: Vec(Type) = []
+    ## `none` until the type checker has found out what the body returns.
+    result: any = none
+
+## Constants and variables of modules.
+struct Global
+    name: str
+    node: Node
+    module: Module
+    owner: any
+    mutable: bool
+    progress: int = 0
+    of: any = none
+
+struct AliasDecl
+    name: str
+    node: Node
+    module: Module
+    progress: int = 0
+    generics: Vec(Type) = []
+    of: any = none
+
+## A variant that can be used without the name of its enum.
+struct Weak
+    variant: Variant
+    ambiguous: bool = false
+
+## What a name in a module means.
+enum Decl
+    Function(Fun)
+    Named(TypeDecl)
+    Alias(AliasDecl)
+    Variable(Global)
+    Case(Weak)
+    Namespace(Module)
+
+struct Module
+    name: str
+    path: str
+    text: str
+    tree: Node
+    is_std: bool
+    names: Map(str, Decl) = {}
+    imports: Vec(Module) = []
+    ## Names of imports that do not exist: they are reported only once.
+    missing: Vec(str) = []
+    found: Vec(Diagnostic) = []
+    ## Conversions for the compiler: start, end, kind.
+    hints: Vec((int, int, int)) = []
+    funs: Vec(Fun) = []
+    owners: Vec(Owner) = []
+    checked: bool = false
+    ## In the REPL: the text that was entered before this one.
+    earlier: Module? = none
+
+impl Module
+    fn report(mut self, code: str, at: Node, message: str, help: str = "")
+        if (code == "E100" or code == "E102")
+                and self.missing.any(name => ast.name_range(self.text, at, name) is not none) then
+            return
+        for d in self.found do
+            if d.start == at.pos and d.end == at.end and d.code == code then return
+        self.found.push(Diagnostic{
+            code: code,
+            message: message,
+            help: help,
+            start: at.pos,
+            end: at.end,
+        })
+
+impl Fun
+    ## The name for messages, such as `Stack.push`.
+    fn label(self) -> str
+        return if self.owner is none then self.name else f"{self.owner.decl.name}.{self.name}"
+
+# ---------------------------------------------------------------- built-in types
+
+let _builtins: Map(str, TypeDecl) = _make_builtins()
+
+fn _make_builtins() -> Map(str, TypeDecl)
+    let mut out: Map(str, TypeDecl) = {}
+
+    fn add(name: str)
+        out.insert(name, TypeDecl{
+            name: name,
+            sort: Sort.Builtin,
+            module: none,
+            node: ast.nothing(),
+        })
+
+    for name in [
+        "any", "never", "void", "bool", "int", "int8", "int16", "int32", "uint8", "uint16",
+        "uint32", "uint64",
+    ] do
+        add(name)
+    for name in [
+        "float64", "float32", "str", "Vec", "Map", "Tuple", "Range", "Function", "type", "Module",
+        "Handle",
+    ] do
+        add(name)
+    for name in ["Task", "Channel", "Option", "Result"] do add(name)
+    for name in ["int8", "int16", "int32", "uint8", "uint16", "uint32", "uint64"] do
+        out[name].fallback = out["int"]
+    out["float32"].fallback = out["float64"]
+    for (name, parameters) in [
+        ("Vec", "T"),
+        ("Map", "KV"),
+        ("Range", "T"),
+        ("Task", "T"),
+        ("Channel", "T"),
+        ("Option", "T"),
+        ("Result", "TE"),
+    ] do
+        out[name].generics = parameters.chars().map(p => new_param(p, []))
+    return out
+
+## A built-in type by its name.
+fn builtin(name: str) -> TypeDecl = _builtins[name]
+
+## All of them, for the names of the module `core`.
+fn builtins() -> Map(str, TypeDecl) = _builtins
+
+## A list that has the same type `n` times. (`[t; n]` would make copies.)
+fn times(t: Type, n: int) -> Vec(Type) = (0..n).to_vec().map(_ => t)
+
+fn _simple(kind: Tk, name: str) -> Type =
+    Type{ kind: kind, decl: builtin(name), args: [], open: false }
+
+let ANY = _simple(Tk.Any, "any")
+## Like `ANY`, for expressions from which nothing in particular is expected.
+let FREE = _simple(Tk.Any, "any")
+let NEVER = _simple(Tk.Never, "never")
+let VOID = _simple(Tk.Void, "void")
+let BOOL = _simple(Tk.Bool, "bool")
+let INT = _simple(Tk.Int, "int")
+let FLOAT = _simple(Tk.Float, "float64")
+let STR = _simple(Tk.Str, "str")
+let MODULE = _simple(Tk.Named, "Module")
+
+let OPTION = builtin("Option")
+let RESULT = builtin("Result")
+let VEC = builtin("Vec")
+let MAP = builtin("Map")
+let RANGE = builtin("Range")
+let TASK = builtin("Task")
+let CHANNEL = builtin("Channel")
+let FUNCTION = builtin("Function")
+let TUPLE = builtin("Tuple")
+let TYPE = builtin("type")
+
+let _codes: Map(str, int) = {
+    "int": 1,
+    "int8": 2,
+    "int16": 3,
+    "int32": 4,
+    "uint8": 5,
+    "uint16": 6,
+    "uint32": 7,
+    "uint64": 8,
+    "float64": 9,
+    "float32": 10,
+}
+
+const _TO_OPTION = 11
+const _TO_RESULT = 12
+
+fn _open(args: Vec(Type)) -> bool
+    for a in args do
+        if a.open then return true
+    return false
+
+## The type that belongs to a declaration, with arguments for its parameters.
+fn named(decl: TypeDecl, args: Vec(Type) = []) -> Type
+    if decl.sort == Sort.Builtin and args.is_empty() and decl.generics.is_empty() then
+        match decl.name do
+            case "any" then return ANY
+            case "never" then return NEVER
+            case "void" then return VOID
+            case "bool" then return BOOL
+            case "int" then return INT
+            case "float64" then return FLOAT
+            case "str" then return STR
+            case "Module" then return MODULE
+            case "type" then return Type{ kind: Tk.Meta, decl: TYPE, args: [ANY], open: false }
+            case "float32" then return Type{ kind: Tk.Float, decl: decl, args: [], open: false }
+            case "Function" | "Tuple" | "Handle" then
+                return Type{ kind: Tk.Named, decl: decl, args: [], open: false }
+            case _ then return Type{ kind: Tk.Int, decl: decl, args: [], open: false }
+    let mut all = args
+    if args.len() < decl.generics.len() then
+        # `Range` alone means a range of integers; other arguments are not checked
+        all = args.concat(times(
+            if same(decl, RANGE) then INT else ANY, decl.generics.len() - args.len(),
+        ))
+    return Type{ kind: Tk.Named, decl: decl, args: all, open: _open(all) }
+
+fn option_of(t: Type) -> Type = Type{ kind: Tk.Named, decl: OPTION, args: [t], open: t.open }
+
+fn result_of(ok: Type, err: Type) -> Type =
+    Type{ kind: Tk.Named, decl: RESULT, args: [ok, err], open: ok.open or err.open }
+
+fn vec_of(t: Type) -> Type = Type{ kind: Tk.Named, decl: VEC, args: [t], open: t.open }
+
+fn map_of(key: Type, value: Type) -> Type =
+    Type{ kind: Tk.Named, decl: MAP, args: [key, value], open: key.open or value.open }
+
+fn range_of(t: Type) -> Type = Type{ kind: Tk.Named, decl: RANGE, args: [t], open: t.open }
+
+fn task_of(t: Type) -> Type = Type{ kind: Tk.Named, decl: TASK, args: [t], open: t.open }
+
+fn meta_of(t: Type) -> Type = Type{ kind: Tk.Meta, decl: TYPE, args: [t], open: t.open }
+
+fn tuple_of(args: Vec(Type)) -> Type
+    return if args.is_empty() then
+        VOID
+    else
+        Type{ kind: Tk.Tuple, decl: TUPLE, args: args, open: _open(args) }
+
+fn fn_of(params: Vec(Type), result: Type, required: int, variadic: bool = false) -> Type
+    let args = params.concat([result])
+    return Type{
+        kind: Tk.Fn,
+        decl: FUNCTION,
+        args: args,
+        open: _open(args),
+        required: required,
+        variadic: variadic,
+    }
+
+## A type parameter of a declaration.
+fn new_param(name: str, bounds: Vec(Type)) -> Type
+    let decl = TypeDecl{
+        name: name,
+        sort: Sort.Param,
+        module: none,
+        node: ast.nothing(),
+        bounds: bounds,
+    }
+    return Type{ kind: Tk.Param, decl: decl, args: [], open: true }
+
+## A type that is not known yet.
+fn fresh() -> Type = Type{ kind: Tk.Var, decl: ANY.decl, args: [], open: true }
+
+# ---------------------------------------------------------------- looking into types
+
+## The type that a variable stands for.
+fn prune(t: Type) -> Type
+    let mut t = t
+    while t.bound do t = t.link
+    return t
+
+impl Type
+    fn is_free(self) -> bool = same(self, FREE)
+
+    ## Is nothing known about the type?
+    fn is_unknown(self) -> bool = self.kind == Tk.Any or self.kind == Tk.Var
+
+    fn is_number(self) -> bool = self.kind == Tk.Int or self.kind == Tk.Float
+
+    fn is_option(self) -> bool = same(self.decl, OPTION)
+
+    fn is_result(self) -> bool = same(self.decl, RESULT)
+
+    fn is_trait(self) -> bool = self.decl.sort == Sort.Trait
+
+    fn result(self) -> Type = self.args[self.args.len() - 1]
+
+## The type as it is written in a program.
+fn show(t: Type) -> str
+    let t = prune(t)
+    match t.kind do
+        case Tk.Any then return "any"
+        case Tk.Var then return "_"
+        case Tk.Meta then
+            return if t.args[0].is_unknown() then "type" else f"type {show(t.args[0])}"
+        case Tk.Tuple then return "(" + t.args.map(show).join(", ") + ")"
+        case Tk.Fn then
+            let params = t.args.take(t.args.len() - 1).map(show).join(", ")
+            let result = prune(t.result())
+            return if result.kind == Tk.Void then
+                f"fn({params})"
+            else
+                f"fn({params}) -> {show(result)}"
+        case Tk.Named then
+            if t.is_option() then return _operand(t.args[0]) + "?"
+            if t.is_result() then
+                let error = prune(t.args[1])
+                return _operand(t.args[0]) + "!" + (if error.is_unknown() then "" else show(error))
+            if t.args.is_empty() or t.args.all(a => prune(a).kind == Tk.Any) then return t.decl.name
+            return f"{t.decl.name}({t.args.map(show).join(", ")})"
+        case _ then return t.decl.name
+
+fn _operand(t: Type) -> str
+    let text = show(t)
+    return if prune(t).kind == Tk.Fn then f"({text})" else text
+
+## Replaces parameters that are linked to something, and variables whose type is
+## known by now.
+fn subst(t: Type) -> Type
+    if not t.open then return t
+    match t.kind do
+        case Tk.Param then return if t.bound then t.link else t
+        case Tk.Var then return if t.bound then subst(t.link) else t
+        case _ then
+            let args = t.args.map(subst)
+            return Type{
+                kind: t.kind,
+                decl: t.decl,
+                args: args,
+                open: _open(args),
+                required: t.required,
+                variadic: t.variadic,
+            }
+
+## Lets type parameters stand for something while `f` runs.
+fn with_params[T](mut params: Vec(Type), values: Vec(Type), f: fn() -> T) -> T
+    for (i, p) in params.enumerate() do
+        p.link = values[i]
+        p.bound = true
+    defer do
+        for p in params do
+            p.bound = false
+            p.link = none
+    return f()
+
+# ---------------------------------------------------------------- comparing types
+
+## Variables that were given a type; an attempt that fails can be undone.
+let mut _trail: Vec(Type) = []
+
+fn _bind(mut v: Type, t: Type) -> bool
+    if t.open and _occurs(v, t) then return false
+    v.link = t
+    v.bound = true
+    _trail.push(v)
+    return true
+
+fn _occurs(v: Type, t: Type) -> bool
+    let t = prune(t)
+    if same(v, t) then return true
+    if not t.open then return false
+    return t.args.any(a => _occurs(v, a))
+
+fn _undo(mark: int)
+    while _trail.len() > mark do
+        let mut v = _trail.pop().unwrap()
+        v.bound = false
+        v.link = none
+
+## Changes the type that a variable stands for.
+fn rebind(mut v: Type, t: Type)
+    v.link = t
+    v.bound = true
+
+## Tells whether a value of the type `have` can stand where `want` is expected
+## without a conversion. Fills in variables.
+fn unify(want: Type, have: Type) -> bool
+    let mark = _trail.len()
+    let ok = _unify(want, have)
+    if not ok then _undo(mark)
+    if mark == 0 then _trail.clear()
+    return ok
+
+fn _unify(want: Type, have: Type) -> bool
+    let w = prune(want)
+    let h = prune(have)
+    if same(w, h) or w.kind == Tk.Any or h.kind == Tk.Any or h.kind == Tk.Never then return true
+    if w.kind == Tk.Var then return _bind(w, h)
+    if h.kind == Tk.Var then return _bind(h, w)
+    if w.is_trait() and implements(h, w.decl) then
+        let args = trait_args(h, w.decl)
+        for (i, a) in args.enumerate() do
+            if i < w.args.len() and not _unify(w.args[i], a) then return false
+        return true
+    if w.kind == Tk.Meta and h.kind == Tk.Tuple and h.args.all(a => prune(a).kind == Tk.Meta) then
+        # `(int, str)` can also mean the type of such tuples
+        return _unify(w.args[0], tuple_of(h.args.map(a => prune(a).args[0])))
+    if w.kind != h.kind then # `Function` and `Tuple` stand for all functions and tuples
+        return same(w.decl, h.decl) and (w.kind == Tk.Named or h.kind == Tk.Named)
+    if w.kind == Tk.Fn then return _unify_functions(w, h)
+    if w.kind == Tk.Tuple then
+        if w.args.len() != h.args.len() then return false
+    else if not same(w.decl, h.decl) then
+        return false
+    if same(w.decl, RANGE)
+            and prune(w.args[0]).kind == Tk.Int
+            and prune(h.args[0]).kind == Tk.Int then
+        return true
+    for (i, a) in w.args.enumerate() do
+        if not _unify(a, h.args[i]) then return false
+    return true
+
+fn _unify_functions(w: Type, h: Type) -> bool
+    let count = w.args.len() - 1
+    let taken = h.args.len() - 1
+    if h.required > count or (count > taken and not h.variadic) then return false
+    for i in 0..count do
+        let param = h.args[min(i, taken - 1)]
+        if _conversion(param, w.args[i]) < 0 then return false
+    let result = prune(w.result())
+    return result.kind == Tk.Void or _unify(result, h.result())
+
+## Finds out how a value of the type `have` becomes one of the type `want`:
+## 0 = as it is, -1 = not at all, everything else is a conversion that the
+## interpreter knows (CO_* in src/axon.h).
+fn conversion(want: Type, have: Type) -> int
+    let mark = _trail.len()
+    let code = _conversion(want, have)
+    if code < 0 then _undo(mark)
+    if mark == 0 then _trail.clear()
+    return code
+
+fn _conversion(want: Type, have: Type) -> int
+    let w = prune(want)
+    let h = prune(have)
+    if same(w, h) or w.kind == Tk.Any or h.kind == Tk.Any or h.kind == Tk.Never then return 0
+    if w.kind == Tk.Int then
+        if h.kind == Tk.Int then return if same(w.decl, h.decl) then 0 else _codes[w.decl.name]
+    else if w.kind == Tk.Float then
+        if h.is_number() then return if same(w.decl, h.decl) then 0 else _codes[w.decl.name]
+    else if w.kind == Tk.Named and h.kind != Tk.Var then
+        if w.is_option() then
+            # a plain value becomes `Some(value)`
+            let inner = _conversion(w.args[0], if h.is_option() then h.args[0] else h)
+            return if inner < 0 or (inner == 0 and h.is_option()) then
+                inner
+            else
+                _TO_OPTION + (inner << 4)
+        if w.is_result() and h.is_result() then
+            let ok = _conversion(w.args[0], h.args[0])
+            let err = if ok < 0 then -1 else _conversion(w.args[1], h.args[1])
+            return if err < 0 then
+                -1
+            else if ok == 0 and err == 0 then
+                0
+            else
+                _TO_RESULT + (ok << 4) + (err << 20)
+    return if _unify(w, h) then 0 else -1
+
+## Every type can be compared, copied and so on; these traits are for bounds.
+let _natural = ["Eq", "Ord", "Hash", "Clone", "Copy", "Debug", "Send", "Sync"]
+
+fn _is_natural(decl: TypeDecl) -> bool =
+    decl.module is not none and decl.module.name == "core" and _natural.contains(decl.name)
+
+## Does a type implement a trait?
+fn implements(t: Type, wanted: TypeDecl) -> bool
+    let t = prune(t)
+    if t.is_unknown() or _is_natural(wanted) then return true
+    if t.kind == Tk.Param then return t.decl.bounds.any(b => implements(b, wanted))
+    let mut decl: any = t.decl
+    while decl is not none do
+        if same(decl, wanted) or decl.traits.any(i => same(i.trait_type, wanted)) then return true
+        decl = decl.fallback
+    return false
+
+## The arguments with which a type implements a generic trait.
+fn trait_args(t: Type, wanted: TypeDecl) -> Vec(Type)
+    let t = prune(t)
+    if wanted.generics.is_empty() or t.is_unknown() then return []
+    if same(t.decl, wanted) then return t.args
+    if t.kind == Tk.Param then
+        return match t.decl.bounds.find(b => implements(b, wanted)) do
+            case Some(b) then trait_args(b, wanted)
+            case none then []
+    let mut decl: any = t.decl
+    while decl is not none do
+        if let Some(found) = decl.traits.find(i => same(i.trait_type, wanted)) then
+            return impl_args(found, t)
+        decl = decl.fallback
+    return []
+
+## The trait arguments of an `impl` block for a certain type.
+fn impl_args(found: TraitImpl, t: Type) -> Vec(Type)
+    let owner = found.owner
+    if owner.trait_args.is_empty() then return []
+    let fill = owner.generics.map(_ => fresh())
+    let parts = with_params(owner.generics, fill, () =>
+        [owner.self_type].concat(owner.trait_args).map(subst))
+    _unify(parts[0], t)
+    return parts.skip(1)
+
+# ---------------------------------------------------------------- help
+
+## "did you mean `x`?", if one of the names is similar.
+fn similar(name: str, known: Vec(str)) -> str
+    let mut best = ""
+    let mut low = max(1, name.len() / 3) + 1
+    for k in known do
+        if best == "" and k.len() > 2 and name.starts_with(k) and not k.starts_with("_") then
+            best = k
+        if (k.len() - name.len()).abs() >= low then continue
+        let d = if k.to_lower() == name.to_lower() then 0 else name.distance(k)
+        if d < low and not k.starts_with("_") then
+            best = k
+            low = d
+    return if best == "" then "" else f"did you mean `{best}`?"

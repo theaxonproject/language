@@ -6,26 +6,51 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
-  test:
-    name: test (${{ matrix.os }})
+  unix:
+    name: ${{ matrix.os }} (${{ matrix.cc }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        include:
+          - { os: ubuntu-latest, cc: gcc }
+          - { os: ubuntu-latest, cc: clang }
+          - { os: ubuntu-24.04-arm, cc: gcc }
+          - { os: macos-latest, cc: clang }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - run: make -j4 CC=${{ matrix.cc }} CFLAGS=-Werror
+      - run: make test CC=${{ matrix.cc }} CFLAGS=-Werror
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
         with:
-          python-version: "3.12"
-      - name: Run the toolchain test suite
-        run: python -m unittest discover -s tests -v
-      - name: Check the canonical examples
-        run: python tools/axon_tool.py axc check examples/01_hello.ax examples/02_fizzbuzz.ax examples/03_fibonacci.ax examples/04_http_get.ax examples/05_json_file.ax examples/06_concurrent_tasks.ax examples/07_cli_tool.ax examples/08_tcp_echo_server.ax examples/09_struct_trait.ax examples/10_error_chain.ax examples/12_inventory.ax examples/13_testing.ax
-      - name: Run the example unit tests
-        run: python tools/axon_tool.py axc test examples/13_testing.ax
-      - name: Lint the canonical examples
-        run: python tools/axon_tool.py axlint examples/01_hello.ax examples/02_fizzbuzz.ax examples/03_fibonacci.ax examples/04_http_get.ax examples/05_json_file.ax examples/06_concurrent_tasks.ax examples/07_cli_tool.ax examples/08_tcp_echo_server.ax examples/09_struct_trait.ax examples/10_error_chain.ax examples/12_inventory.ax examples/13_testing.ax
-      - name: Formatter is idempotent on the examples
-        run: python tools/axon_tool.py axfmt --check examples
+          msystem: UCRT64
+          install: make mingw-w64-ucrt-x86_64-gcc
+      - run: make -j4 CC=gcc
+      - run: make test CC=gcc
+
+  alpine:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker run --rm -v "$PWD:/axon" -w /axon alpine:3.20 sh -c "apk add --no-cache build-base git openssl && make -j4 && make test"
+
+  sanitizers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: make -j4 test OPT=-O1 STRIP= CFLAGS="-g -fsanitize=address,undefined -fno-omit-frame-pointer"
+        env:
+          ASAN_OPTIONS: detect_leaks=0:allocator_may_return_null=1
+          UBSAN_OPTIONS: halt_on_error=1

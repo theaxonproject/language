@@ -1,0 +1,60 @@
+## Runs the programs in tests/programs, which print what they find out about the
+## library, and compares that with the files next to them. After a change that is
+## meant to be, `UPDATE=1 axc test tests/programs_test.ax` writes them again.
+use axstd.io
+use axstd.process
+use support.{ root, tool }
+
+fn _check(name: str)
+    let dir = root("tests/programs")
+    let out = tool("axc", ["run", io.join(dir, f"{name}.ax")], dir: dir)
+    if out.stderr != "" or not out.success() then
+        panic(f"status {out.status}:\n{out.stdout}{out.stderr}")
+    let file = io.join(dir, f"{name}.out")
+    if process.env("UPDATE").is_some() then io.write_file(file, out.stdout).unwrap()
+    assert_eq(out.stdout, io.read_file(file).unwrap())
+
+@test
+fn collections() = _check("collections")
+
+@test
+fn command_line() = _check("command_line")
+
+@test
+fn dates() = _check("dates")
+
+@test
+fn files() = _check("files")
+
+@test
+fn formats() = _check("formats")
+
+@test
+fn json() = _check("json")
+
+@test
+fn keywords() = _check("keywords")
+
+@test
+fn names() = _check("names")
+
+@test
+fn numbers() = _check("numbers")
+
+@test
+fn references() = _check("references")
+
+@test
+fn regex() = _check("regex")
+
+@test
+fn script() = _check("script")
+
+@test
+fn tasks() = _check("tasks")
+
+@test
+fn time() = _check("time")
+
+@test
+fn yaml() = _check("yaml")

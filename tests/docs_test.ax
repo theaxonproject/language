@@ -1,0 +1,97 @@
+## The documentation: its programs are correct, and print what it says.
+##
+## Texts in README.md and docs/ show programs in blocks that start with
+## "```axon". If a block that starts with "```output" follows, then this is what
+## the program writes. The programs run in an empty directory.
+use axon.errors
+use axstd.io
+use axstd.runtime
+use axstd.task.{ parallel_map }
+use axstd.toml
+use support.{ root, run, tool }
+
+struct Example
+    ## Where it is, such as "README.md:12".
+    place: str
+    program: str
+    output: str? = none
+
+fn _texts() -> Vec(str)
+    let docs = io.walk(root("docs")).unwrap().filter(p => p.ends_with(".md"))
+    return [root("README.md"), root("CHANGELOG.md"), root("packaging/README.md")].concat(docs)
+
+fn _examples(path: str) -> Vec(Example)
+    let mut out: Vec(Example) = []
+    let mut kind = "" # of the block with the current line, or ""
+    let mut lines: Vec(str) = []
+    let mut start = 0
+    # may the next block be the output of the last program?
+    let mut is_after = false
+    for (i, line) in io.read_file(path).unwrap().lines().enumerate() do
+        if kind == "" and line.starts_with("```") then
+            kind = line[3..].trim()
+            if kind == "" then kind = "plain"
+            if kind == "output" and not is_after then
+                panic(f"{path}:{i + 1}: there is no program before this output")
+            lines = []
+            start = i + 2
+        else if line.starts_with("```") then
+            let text = lines.map(l => l + "\n").join("")
+            if kind == "axon" then
+                out.push(Example{
+                    place: f"{io.Path.new(path).file_name()}:{start}",
+                    program: text,
+                })
+            else if kind == "output" then
+                out[out.len() - 1].output = Some(text)
+            is_after = kind == "axon"
+            kind = ""
+        else if kind != "" then
+            lines.push(line)
+        else if not line.trim().is_empty() then
+            is_after = false
+    return out
+
+fn _problem(e: Example) -> str?
+    if e.output is none then
+        let dir = io.TempDir.new().unwrap()
+        defer dir.close()
+        io.write_file(dir.file("main.ax"), e.program).unwrap()
+        let out = tool("axc", ["check", "main.ax"], dir: dir.path)
+        return if out.success() then none else Some(f"{e.place}:\n{out.stdout}{out.stderr}")
+    let out = run(e.program)
+    let text = out.stdout + out.stderr
+    if text == e.output.unwrap() then return none
+    return Some(f"{e.place}: the program prints\n{text}")
+
+@test
+fn programs_in_the_documentation()
+    # the wrong programs in errors.md are checked by errors_test.ax
+    let texts = _texts().filter(p => not p.ends_with("errors.md"))
+    let examples = texts.flat_map(p => _examples(p))
+    assert(examples.len() > 30, f"only {examples.len()} programs")
+    let problems = parallel_map(examples, e => _problem(e), limit: 4).filter_map(p => p)
+    if not problems.is_empty() then panic(problems.join("\n"))
+
+@test
+fn links_in_the_documentation()
+    for path in _texts() do
+        for part in io.read_file(path).unwrap().split("](").skip(1) do
+            let link = part.split(")")[0].split("#")[0]
+            if link.is_empty() or link.contains(":") then continue
+            let target = io.join(io.Path.new(path).parent().text, link)
+            assert(io.exists(target), f"{path}: there is no {link}")
+
+@test
+fn versions()
+    let version = runtime.version()
+    let manifest = toml.parse(io.read_file(root("axon.toml")).unwrap()).unwrap()
+    assert_eq(manifest["package"]["version"], version)
+    let newest = io.read_file(root("CHANGELOG.md")).unwrap().lines().find(l => l.starts_with("## "))
+    assert_eq(newest, Some(f"## {version}"))
+
+@test
+fn list_of_errors()
+    let path = root("docs/errors.md")
+    if io.read_file(path).unwrap() != errors.page() then
+        panic("run `axc explain --markdown > docs/errors.md`")

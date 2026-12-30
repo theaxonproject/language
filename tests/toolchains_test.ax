@@ -1,0 +1,169 @@
+## Installs toolchains from a server on this computer. The archives contain this
+## very interpreter, or programs that only know their version.
+use axstd.axon.bundle
+use axstd.axon.toolchains.{ CHECKSUMS, Release, Toolchains, TOOLS }
+use axstd.crypto
+use axstd.gzip
+use axstd.http.{ HttpServer, Request, Response }
+use axstd.io
+use axstd.io.{ TempDir }
+use axstd.process.{ Command, platform }
+use axstd.runtime
+use axstd.tar
+use axstd.tar.{ Entry }
+
+@shared
+struct Server
+    files: Map(str, Vec(uint8)) = {}
+    server: HttpServer
+    dir: TempDir
+
+impl Server
+    fn new() -> Server
+        let files: Map(str, Vec(uint8)) = {}
+        let mut server = HttpServer.new(req => _answer(files, req)).bind("127.0.0.1:0")
+        server.start().unwrap()
+        return Server{ files: files, server: server, dir: TempDir.new().unwrap() }
+
+    fn toolchains(self) -> Toolchains
+        let mut t = Toolchains.open().unwrap()
+        t.dir = self.dir.file("axon")
+        t.server = f"http://{self.server.local_addr()}"
+        return t
+
+    ## Puts a release on the server.
+    fn publish(self, place: str, version: str, axon: Vec(uint8), target: str = runtime.target())
+        let top = f"axon-{version}-{target}"
+        let name = bundle.executable_name("axon", target)
+        let archive = gzip.compress(tar.pack([
+            Entry.file(f"{top}/bin/{name}", axon, mode: 0o755),
+            Entry.file(f"{top}/share/axon/LICENSE", "MIT"),
+        ]))
+        self.files[f"/{place}/{top}.tar.gz"] = archive
+        let line = f"{crypto.sha256_hex(archive)}  {top}.tar.gz\n"
+        let list = self.files.get(f"/{place}/{CHECKSUMS}").unwrap_or(Vec.zeros(0))
+        self.files[f"/{place}/{CHECKSUMS}"] = list.concat(line.bytes())
+
+    fn close(self)
+        self.server.stop()
+        self.dir.close()
+
+fn _answer(files: Map(str, Vec(uint8)), req: Request) -> Response
+    return match files.get(req.path) do
+        case Some(data) then Response.new(200).body(data)
+        case None then Response.new(404)
+
+## A program that prints a version, and nothing else.
+fn _fake(version: str) -> Vec(uint8) = f"#!/bin/sh\necho axc {version}\n".bytes()
+
+fn _output(path: str, args: Vec(str)) -> str
+    let out = Command.new(path).args(args).output().unwrap()
+    return out.stdout + out.stderr
+
+@test
+fn installs_a_toolchain()
+    let s = Server.new()
+    s.publish("latest/download", runtime.version(), io.read_bytes(runtime.executable()).unwrap())
+    let t = s.toolchains()
+    assert_eq(t.install("stable"), Ok(runtime.version()))
+    assert_eq((t.default, t.installed), ("stable", { "stable": runtime.version() }))
+    # all tools work
+    for tool in TOOLS do
+        assert_eq(_output(io.join(t.bin(), tool), ["--version"]), f"{tool} {runtime.version()}\n")
+    let file = s.dir.file("a.ax")
+    io.write_file(file, "fn main() = println(\"hello\")\n").unwrap()
+    assert_eq(_output(io.join(t.bin(), "axon"), ["run", file]), "hello\n")
+    t.uninstall("stable").unwrap()
+    assert_eq(io.list_dir(t.bin()), Ok([]))
+    assert_eq(io.list_dir(io.join(t.dir, "toolchains")), Ok([]))
+    s.close()
+
+@test
+fn switches_and_updates()
+    if platform() == "windows" then return
+    let s = Server.new()
+    s.publish("latest/download", "3.0.0", _fake("3.0.0"))
+    s.publish("download/v2.5.1", "2.5.1", _fake("2.5.1"))
+    let t = s.toolchains()
+    t.install("stable").unwrap()
+    t.install("v2.5.1").unwrap()
+    let axc = io.join(t.bin(), "axc")
+    assert_eq(_output(axc, []), "axc 3.0.0\n")
+    t.set_default("2.5.1").unwrap()
+    assert_eq(_output(axc, []), "axc 2.5.1\n")
+    # a new release
+    assert_eq(t.update(), Ok([("stable", "3.0.0", "3.0.0")]))
+    s.files.clear()
+    s.publish("latest/download", "3.1.0", _fake("3.1.0"))
+    assert_eq(t.update(), Ok([("stable", "3.0.0", "3.1.0")]))
+    assert_eq(_output(axc, []), "axc 2.5.1\n")
+    assert_eq(io.list_dir(io.join(t.dir, "toolchains")), Ok(["2.5.1", "3.1.0"]))
+    assert(t.uninstall("2.5.1").is_err()) # it is the default
+    t.set_default("stable").unwrap()
+    assert_eq(_output(axc, []), "axc 3.1.0\n")
+    t.uninstall("2.5.1").unwrap()
+    assert_eq(io.list_dir(io.join(t.dir, "toolchains")), Ok(["3.1.0"]))
+    s.close()
+
+@test
+fn refuses_what_is_wrong()
+    if platform() == "windows" then return
+    let s = Server.new()
+    let t = s.toolchains()
+    assert(t.install("stable").unwrap_err().contains("cannot find the release stable"))
+    assert(t.install("steble").unwrap_err().contains("is not a toolchain"))
+    s.publish("download/v2.5.1", "2.5.1", _fake("2.5.1"), target: "riscv64-unknown-linux-gnu")
+    assert(t.install("2.5.1").unwrap_err().contains("has nothing for"))
+    s.publish("download/v2.6.0", "2.6.0", _fake("2.7.0"))
+    assert(t.install("2.6.0").unwrap_err().contains("contains AXON 2.7.0, not 2.6.0"))
+    s.publish("download/v2.7.0", "2.7.0", "#!/bin/sh\nexit 1\n".bytes())
+    assert(t.install("2.7.0").unwrap_err().contains("does not run on this computer"))
+    s.publish("download/v2.8.0", "2.8.0", _fake("2.8.0"))
+    s.files[f"/download/v2.8.0/axon-2.8.0-{runtime.target()}.tar.gz"].push(0_u8)
+    assert(t.install("2.8.0").unwrap_err().contains("is damaged"))
+    assert_eq((t.installed.len(), io.list_dir(io.join(t.dir, "toolchains")).unwrap_or([])), (0, []))
+    s.close()
+
+@test
+fn installs_targets()
+    let s = Server.new()
+    let target = if runtime.target().starts_with("x86_64") then
+        "aarch64-apple-darwin"
+    else
+        "x86_64-apple-darwin"
+    s.publish(
+        f"download/v{runtime.version()}",
+        runtime.version(),
+        "another program".bytes(),
+        target: target,
+    )
+    let t = s.toolchains()
+    assert(t.add_target("z80-spectrum").is_err())
+    t.add_target(target).unwrap()
+    assert_eq(t.targets(runtime.version()), [target])
+    # it becomes the beginning of compiled programs
+    let file = s.dir.file("a.ax")
+    io.write_file(file, "fn main() = println(\"hello\")\n").unwrap()
+    let out = Command.new(runtime.executable())
+        .args(["axc", "compile", file, "--target", target, "-o", s.dir.file("a.out")])
+        .env("AXON_DIR", t.dir)
+        .output()
+        .unwrap()
+    assert(out.success(), out.stderr)
+    assert(
+        str
+            .from_utf8_lossy(io.read_bytes(s.dir.file("a.out")).unwrap())
+            .starts_with("another program"),
+    )
+    t.remove_target(target).unwrap()
+    assert_eq(t.targets(runtime.version()), [])
+    s.close()
+
+@test
+fn finds_releases()
+    let s = Server.new()
+    s.publish("download/nightly", "3.0.0-nightly.7", _fake("x"))
+    let t = s.toolchains()
+    let r: Release = t.release("nightly").unwrap()
+    assert_eq((r.version, r.target), ("3.0.0-nightly.7", runtime.target()))
+    s.close()

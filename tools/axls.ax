@@ -1,0 +1,708 @@
+## axls - the language server, which tells editors about AXON programs.
+##
+## It speaks the Language Server Protocol 3.17 on its standard input and output:
+## https://microsoft.github.io/language-server-protocol/
+use axstd.axon.ast
+use axstd.axon.ast.{ Kind, LineIndex, Node }
+use axstd.axon.docs
+use axstd.axon.editor
+use axstd.axon.editor.{ Analysis, Edit, Problem, Proposal, Symbol }
+use axstd.axon.format
+use axstd.axon.lint
+use axstd.axon.project
+use axstd.axon.project.{ axon_dir, Project }
+use axstd.axon.rpc
+use axstd.axon.types.{ Module }
+use axstd.cli
+use axstd.io
+use axstd.io.{ BufReader }
+use axstd.runtime
+use axstd.sync.{ Channel }
+use axstd.url
+
+struct Document
+    uri: str
+    text: str
+    version: any
+
+struct Server
+    ## The files that are open in the editor, by path.
+    documents: Map(str, Document) = {}
+    ## Do columns count bytes? Otherwise they count UTF-16 units.
+    in_bytes: bool = false
+    root: str = ""
+    ## What is known about the documents, or none if they have changed.
+    analysis: Analysis? = none
+    ## Has the editor yet to be told about new problems?
+    is_dirty: bool = false
+    ## The files for which the editor shows problems.
+    published: Map(str, bool) = {}
+    ## The last list for completion, for questions about its entries.
+    proposals: Vec(Proposal) = []
+    is_shut_down: bool = false
+
+fn main() -> int
+    cli.App.new(
+        name: "axls",
+        version: runtime.version(),
+        about: "The language server for AXON. Editors start it and talk to it on its standard input and output.",
+    )
+        .flag("stdio", help: "This is always the case")
+        .parse_or_exit()
+    let messages: Channel(any) = Channel.new(buffer: 1000)
+    task do
+        let mut reader = BufReader.new(io.stdin())
+        loop do
+            match rpc.read(mut ref reader) do
+                case Ok(Some(message)) then messages.send(message)
+                case Ok(None) then break
+                case Err(message) then
+                    eprintln(f"axls: {message}")
+                    break
+        messages.close()
+    let mut server = Server{}
+    loop do
+        let mut message: any = none
+        if server.is_dirty then
+            # wait until nothing has been typed for a moment
+            select
+                case m = messages.next() then message = m
+                case timeout(120) then
+                    server.publish()
+                    continue
+        else
+            message = messages.next()
+        if message is none then return if server.is_shut_down then 0 else 1
+        if not server.receive(message.unwrap()) then return if server.is_shut_down then 0 else 1
+
+fn _send(message: Map(str, any))
+    let all: Map(str, any) = { "jsonrpc": "2.0" }
+    let _ = rpc.write(io.stdout(), all.merge(message))
+    let _ = io.stdout().flush()
+
+## The path of a file from its address, and the other way round.
+fn path_of(uri: str) -> str
+    let path = url.decode(uri.strip_prefix("file://").unwrap_or(uri))
+    # Windows: "/c:/dir/file.ax"
+    return if path.len() > 2 and path[2..3] == ":" then path[1..] else path
+
+fn uri_of(path: str) -> str
+    let path = path.replace("\\", "/")
+    return "file://" + (if path.starts_with("/") then "" else "/") + url.encode(path, "/")
+
+## Positions in a text, as editors count them: lines, and columns in bytes or
+## in units of UTF-16.
+struct Positions
+    text: str
+    index: LineIndex
+    in_bytes: bool
+
+impl Positions
+    fn new(text: str, in_bytes: bool) -> Positions =
+        Positions{ text: text, index: LineIndex.new(text), in_bytes: in_bytes }
+
+    fn position(self, at: int) -> Map(str, int)
+        let line = self.index.line(at)
+        let before = self.text[self.index.starts[line]..at]
+        return { "line": line, "character": if self.in_bytes then before.len() else _units(before) }
+
+    fn range(self, start: int, end: int) -> any =
+        { "start": self.position(start), "end": self.position(end) }
+
+    fn offset(self, position: any) -> int
+        let line = position["line"]
+        if line >= self.index.starts.len() then return self.text.len()
+        let start = self.index.starts[line]
+        let end = self.text.scan("\n", start)
+        let wanted = position["character"]
+        if self.in_bytes then return min(start + wanted, end)
+        let mut at = start
+        let mut units = 0
+        for c in self.text[start..end].chars() do
+            if units >= wanted then break
+            units += if c.len() == 4 then 2 else 1
+            at += c.len()
+        return at
+
+fn _units(text: str) -> int = text.char_count() + text.chars().count(c => c.len() == 4)
+
+impl Server
+    ## Handles a message; returns false at the end of the session.
+    fn receive(mut self, message: any) -> bool
+        let method = message.get("method")
+        if method is none then return true # an answer to a request, but there are none
+        let method = method.unwrap()
+        let params = message.get("params").unwrap_or({})
+        if method == "exit" then return false
+        let id = message.get("id")
+        let result = runtime.guard(() => self.handle(method, params))
+        if id is none then
+            if let Err(problem) = result then eprintln(f"axls: {method}: {problem}")
+            return true
+        match result do
+            case Ok(Ok(value)) then _send({ "id": id.unwrap(), "result": value })
+            case Ok(Err(Failure.Problem(code, text))) then
+                _send({ "id": id.unwrap(), "error": { "code": code, "message": text } })
+            case Err(problem) then
+                eprintln(f"axls: {method}: {problem}\n{runtime.last_trace()}")
+                _send({ "id": id.unwrap(), "error": { "code": -32603, "message": problem } })
+        return true
+
+    fn handle(mut self, method: str, params: any) -> any!Failure
+        if self.is_shut_down and method != "exit" then
+            return Err(Failure.Problem(-32600, "the server has been shut down"))
+        match method do
+            case "initialize" then return Ok(self.initialize(params))
+            case "shutdown" then
+                self.is_shut_down = true
+                return Ok(none)
+            case "textDocument/didOpen" then
+                let d = params["textDocument"]
+                self.documents[path_of(d["uri"])] = Document{
+                    uri: d["uri"],
+                    text: d["text"],
+                    version: d["version"],
+                }
+                self.change()
+            case "textDocument/didChange" then
+                let path = path_of(params["textDocument"]["uri"])
+                let mut d = self.documents[path]
+                for c in params["contentChanges"] do
+                    match c.get("range") do
+                        case Some(range) then
+                            let p = Positions.new(d.text, self.in_bytes)
+                            d.text = d.text[0..p.offset(range["start"])] + c["text"] + d.text[p.offset(range["end"])..]
+                        case None then d.text = c["text"]
+                d.version = params["textDocument"]["version"]
+                self.change()
+            case "textDocument/didClose" then
+                self.documents.remove(path_of(params["textDocument"]["uri"]))
+                self.change()
+            case "textDocument/didSave" | "workspace/didChangeWatchedFiles" then self.change()
+            case "textDocument/completion" then return Ok(self.completion(params))
+            case "completionItem/resolve" then return Ok(self.resolve(params))
+            case "textDocument/hover" then return Ok(self.hover(params))
+            case "textDocument/signatureHelp" then return Ok(self.signature_help(params))
+            case "textDocument/definition" | "textDocument/declaration" then
+                return Ok(self.definition(params))
+            case "textDocument/references" then return Ok(self.references(params))
+            case "textDocument/documentHighlight" then return Ok(self.highlights(params))
+            case "textDocument/prepareRename" then return self.prepare_rename(params)
+            case "textDocument/rename" then return self.rename(params)
+            case "textDocument/formatting" then return Ok(self.formatting(params))
+            case "textDocument/codeAction" then return Ok(self.actions(params))
+            case "textDocument/inlayHint" then return Ok(self.hints(params))
+            case "textDocument/semanticTokens/full" then return Ok(self.colors(params))
+            case "textDocument/documentSymbol" then return Ok(self.symbols(params))
+            case "textDocument/foldingRange" then return Ok(self.folding(params))
+            case "workspace/symbol" then return Ok(self.find_symbols(params))
+            case "textDocument/prepareCallHierarchy" then return Ok(self.prepare_calls(params))
+            case "callHierarchy/incomingCalls" then return Ok(self.calls(params, true))
+            case "callHierarchy/outgoingCalls" then return Ok(self.calls(params, false))
+            case _ if method.starts_with("$/") or method == "initialized" then ()
+            case _ then return Err(Failure.Problem(-32601, f"there is no method {method}"))
+        return Ok(none)
+
+    fn initialize(mut self, params: any) -> any
+        let offered = params
+            .get("capabilities")
+            .and_then(c => c.get("general"))
+            .and_then(g => g.get("positionEncodings"))
+            .unwrap_or([])
+        self.in_bytes = offered.contains("utf-8")
+        if let Some(root) = params.get("rootUri") then
+            if root is not none then self.root = path_of(root)
+        return {
+            "capabilities": {
+                "positionEncoding": if self.in_bytes then "utf-8" else "utf-16",
+                "textDocumentSync": { "openClose": true, "change": 2, "save": true },
+                "completionProvider": { "triggerCharacters": [".", "@"], "resolveProvider": true },
+                "hoverProvider": true,
+                "signatureHelpProvider": { "triggerCharacters": ["(", ","] },
+                "definitionProvider": true,
+                "declarationProvider": true,
+                "referencesProvider": true,
+                "documentHighlightProvider": true,
+                "renameProvider": { "prepareProvider": true },
+                "documentFormattingProvider": true,
+                "codeActionProvider": { "codeActionKinds": ["quickfix", "source.fixAll"] },
+                "inlayHintProvider": true,
+                "documentSymbolProvider": true,
+                "workspaceSymbolProvider": true,
+                "foldingRangeProvider": true,
+                "callHierarchyProvider": true,
+                "semanticTokensProvider": {
+                    "legend": { "tokenTypes": COLORS.map(c => c.1), "tokenModifiers": ["readonly"] },
+                    "full": true,
+                },
+            },
+            "serverInfo": { "name": "axls", "version": runtime.version() },
+        }
+
+    # ------------------------------------------------------------ documents
+
+    fn change(mut self)
+        self.analysis = none
+        self.is_dirty = true
+
+    fn texts(self) -> Map(str, str)
+        let mut out: Map(str, str) = {}
+        for (path, d) in self.documents do out[path] = d.text
+        return out
+
+    ## Everything about the open files, and about the projects they belong to.
+    fn current(mut self) -> Analysis
+        if let Some(a) = self.analysis then return a
+        let mut files: Vec(str) = []
+        let mut roots: Vec(str) = []
+        for path in self.documents.keys() do
+            if _is_library(path) then continue
+            files.push(path)
+            if let Ok(p) = Project.find(io.Path.new(path).parent().text) then
+                if not roots.contains(p.root) then
+                    roots.push(p.root)
+                    files.extend(project.source_files([p.root]).unwrap_or([]))
+        let a = editor.analyze(files.unique(), self.texts())
+        self.analysis = Some(a)
+        return a
+
+    fn positions(self, m: Module) -> Positions = Positions.new(m.text, self.in_bytes)
+
+    ## The path of the document and the position in it that a request is about.
+    fn place(self, params: any) -> (str, int)
+        let path = path_of(params["textDocument"]["uri"])
+        let text = match self.documents.get(path) do
+            case Some(d) then d.text
+            case None then io.read_file(path).unwrap_or("")
+        return (path, Positions.new(text, self.in_bytes).offset(params["position"]))
+
+    fn location(self, m: Module, start: int, end: int) -> any =
+        { "uri": uri_of(file_of(m)), "range": self.positions(m).range(start, end) }
+
+    ## Tells the editor about all problems.
+    fn publish(mut self)
+        self.is_dirty = false
+        if let Err(problem) = runtime.guard(() => self._publish()) then
+            eprintln(f"axls: {problem}\n{runtime.last_trace()}")
+
+    fn _publish(mut self)
+        let a = self.current()
+        let mut now: Map(str, bool) = {}
+        for m in a.report.modules do
+            let is_open = self.documents.contains_key(m.path)
+            if m.path.contains("/.axon/") or m.path.contains("/vendor/") then continue
+            let found = if is_open then
+                editor.problems(a, m, _allowed(m.path))
+            else
+                m.found.filter(d => d.is_error()).map(d => Problem{ diagnostic: d })
+            if found.is_empty() and not self.published.contains_key(m.path) then continue
+            if not found.is_empty() then now[m.path] = true
+            let p = self.positions(m)
+            self.send_problems(m.path, found.map(x => _diagnostic(x, p)))
+        for path in self.published.keys() do
+            if not now.contains_key(path) and a.module(path) is none then
+                self.send_problems(path, [])
+        self.published = now
+
+    fn send_problems(self, path: str, found: Vec(any))
+        let mut params: Map(str, any) = { "uri": uri_of(path), "diagnostics": found }
+        if let Some(d) = self.documents.get(path) then
+            params["uri"] = d.uri
+            params["version"] = d.version
+        _send({ "method": "textDocument/publishDiagnostics", "params": params })
+
+    # ------------------------------------------------------------ typing
+
+    fn completion(mut self, params: any) -> any
+        let (path, at) = self.place(params)
+        self.proposals = editor.proposals(path, self.texts(), at)
+        let text = self.documents.get(path).map(d => d.text).unwrap_or("")
+        let p = Positions.new(text, self.in_bytes)
+        let mut items: Vec(any) = []
+        for (i, x) in self.proposals.enumerate() do
+            let mut item: Map(str, any) = {
+                "label": x.candidate.name,
+                "kind": _item_kind(x.candidate.kind),
+                "data": i,
+                # the most likely ones first, even if the editor sorts them
+                "sortText": f"{if x.import != "" then "9" else if x.candidate.kind == "keyword" then "8" else "1"}{i:05}",
+            }
+            if x.candidate.detail != "" then item["detail"] = x.candidate.detail
+            if x.insert != "" then item["insertText"] = x.insert
+            if x.import != "" then
+                item["additionalTextEdits"] = [_text_edit(
+                    editor.import_edit(path, text, x.import), p,
+                )]
+            items.push(item)
+        return { "isIncomplete": false, "items": items }
+
+    ## The signature and the documentation of an entry of the last list.
+    fn resolve(self, mut item: any) -> any
+        let x = match self.proposals.get(item.get("data").unwrap_or(-1)) do
+            case Some(x) if x.candidate.name == item["label"] then x.candidate
+            case _ then return item
+        if x.node is none then return item
+        if x.node.kind == Kind.Module then
+            item["documentation"] = _markdown(docs.module_doc(x.module.text))
+            return item
+        if [
+            Kind.Fn, Kind.Struct, Kind.Enum, Kind.Trait, Kind.Alias, Kind.Variant, Kind.Const,
+        ].contains(x.node.kind) then
+            item["detail"] = docs.signature(x.module.text, x.node)
+        if x.kind != "variable" and x.module is not none then
+            item["documentation"] = _markdown(docs.doc_of(x.module.text, x.node))
+        return item
+
+    fn signature_help(self, params: any) -> any
+        let (path, at) = self.place(params)
+        return match editor.signature_help(path, self.texts(), at) do
+            case None then none
+            case Some(h) then {
+                "signatures": [
+                    {
+                        "label": h.signature,
+                        "documentation": _markdown(h.doc),
+                        "parameters": h.parameters.map(p => { "label": p }),
+                    },
+                ],
+                "activeSignature": 0,
+                "activeParameter": if h.current < 0 then h.parameters.len() else h.current,
+            }
+
+    fn formatting(self, params: any) -> any
+        let path = path_of(params["textDocument"]["uri"])
+        let text = self.documents[path].text
+        return match format.format(text) do
+            case Ok(result) if result == text then []
+            case Ok(result) then _changes(text, result, Positions.new(text, self.in_bytes))
+            case Err(_) then none # there are mistakes, which are shown already
+
+    fn actions(mut self, params: any) -> any
+        let path = path_of(params["textDocument"]["uri"])
+        let a = self.current()
+        let m = match a.module(path) do
+            case Some(m) then m
+            case None then return []
+        let p = self.positions(m)
+        let (start, end) = (p.offset(params["range"]["start"]), p.offset(params["range"]["end"]))
+        let only = params.get("context").and_then(c => c.get("only"))
+        let mut out: Vec(any) = []
+        let found = editor.problems(a, m, _allowed(path))
+        for x in found do
+            if x.diagnostic.end < start or x.diagnostic.start > end then continue
+            for (title, edits) in x.fixes do
+                out.push({
+                    "title": title,
+                    "kind": "quickfix",
+                    "diagnostics": [_diagnostic(x, p)],
+                    "isPreferred": x.fixes.len() == 1,
+                    "edit": self.workspace_edit(edits),
+                })
+        let warnings = if m.found.is_empty() then lint.lint(a.report, m, _allowed(path)) else []
+        let repaired = lint.fix(m.text, warnings)
+        if repaired != m.text then
+            out.push({
+                "title": "repair everything that axlint can repair",
+                "kind": "source.fixAll",
+                "edit": { "changes": { uri_of(path): _changes(m.text, repaired, p) } },
+            })
+        return match only do
+            case Some(kinds) if kinds is not none then
+                out.filter(x => kinds.any(k => x["kind"] == k or x["kind"].starts_with(k + ".")))
+            case _ then out
+
+    fn hints(mut self, params: any) -> any
+        let path = path_of(params["textDocument"]["uri"])
+        let mut a = self.current()
+        let m = match a.module(path) do
+            case Some(m) then m
+            case None then return []
+        let p = self.positions(m)
+        let (start, end) = (p.offset(params["range"]["start"]), p.offset(params["range"]["end"]))
+        return a.hints(path)
+            .filter(h => h.0 >= start and h.0 <= end)
+            .map(h => { "position": p.position(h.0), "label": h.1, "kind": 1 })
+
+    # ------------------------------------------------------------ names
+
+    fn hover(mut self, params: any) -> any
+        let (path, at) = self.place(params)
+        let mut a = self.current()
+        return match a.hover(path, at) do
+            case None then none
+            case Some((text, start, end)) then
+                {
+                    "contents": _markdown(text),
+                    "range": self.positions(a.module(path).unwrap()).range(start, end),
+                }
+
+    fn definition(mut self, params: any) -> any
+        let (path, at) = self.place(params)
+        let mut a = self.current()
+        return match a.definition(path, at) do
+            case None then none
+            case Some((m, start, end)) then self.location(m, start, end)
+
+    fn references(mut self, params: any) -> any
+        let (path, at) = self.place(params)
+        let all = params.get("context").and_then(c => c.get("includeDeclaration")).unwrap_or(true)
+        let mut a = self.current()
+        return a.uses(path, at)
+            .filter(u => all or not u.1.is_declaration)
+            .map(u => self.location(u.0, u.1.start, u.1.end))
+
+    fn highlights(mut self, params: any) -> any
+        let (path, at) = self.place(params)
+        let mut a = self.current()
+        return a.uses(path, at)
+            .filter(u => u.0.path == path)
+            .map(u => {
+                "range": self.positions(u.0).range(u.1.start, u.1.end),
+                "kind": if u.1.is_declaration then 3 else 2,
+            })
+
+    fn prepare_rename(mut self, params: any) -> any!Failure
+        let (path, at) = self.place(params)
+        let mut a = self.current()
+        return match a.mark_at(path, at) do
+            case None then Err(Failure.Problem(-32602, "there is no name here"))
+            case Some(x) then Ok(self.positions(a.module(path).unwrap()).range(x.start, x.end))
+
+    fn rename(mut self, params: any) -> any!Failure
+        let (path, at) = self.place(params)
+        let mut a = self.current()
+        return match a.rename(path, at, params["newName"]) do
+            case Ok(edits) then Ok(self.workspace_edit(edits))
+            case Err(message) then Err(Failure.Problem(-32602, message))
+
+    fn workspace_edit(self, edits: Vec(Edit)) -> any
+        let mut changes: Map(str, any) = {}
+        for e in edits do
+            let m = self.analysis.unwrap().module(e.path).unwrap()
+            changes.get_or_insert(uri_of(e.path), []).push(_text_edit(e, self.positions(m)))
+        return { "changes": changes }
+
+    # ------------------------------------------------------------ overviews
+
+    fn symbols(mut self, params: any) -> any
+        let path = path_of(params["textDocument"]["uri"])
+        let a = self.current()
+        let m = match a.module(path) do
+            case Some(m) then m
+            case None then return []
+        let p = self.positions(m)
+        return a.symbols(path).map(s => _symbol(s, p))
+
+    fn find_symbols(mut self, params: any) -> any
+        let query = params["query"].to_lower()
+        let a = self.current()
+        let mut out: Vec(any) = []
+        for m in a.report.modules do
+            for s in a.symbols(m.path) do
+                for (x, container) in [(s, "")].concat(s.members.map(x => (x, s.name))) do
+                    if not x.name.to_lower().contains(query) then continue
+                    out.push({
+                        "name": x.name,
+                        "kind": _symbol_kind(x.node, container != ""),
+                        "containerName": if container == "" then m.name else container,
+                        "location": self.location(m, x.start, x.end),
+                    })
+        return out.take(500)
+
+    fn folding(mut self, params: any) -> any
+        let m = match self.current().module(path_of(params["textDocument"]["uri"])) do
+            case Some(m) then m
+            case None then return []
+        let index = LineIndex.new(m.text)
+        let mut out: Map(int, any) = {}
+        for n in editor.all_nodes(m.tree) do
+            if n.kind == Kind.Module or n.end <= n.pos then continue
+            let (start, end) = (index.line(n.pos), index.line(n.end - 1))
+            if end > start and not out.contains_key(start) then
+                out[start] = { "startLine": start, "endLine": end }
+        return out.values()
+
+    fn colors(mut self, params: any) -> any
+        let a = self.current()
+        let m = match a.module(path_of(params["textDocument"]["uri"])) do
+            case Some(m) then m
+            case None then return { "data": [] }
+        let p = self.positions(m)
+        let numbers = COLORS.enumerate().map(c => (c.1.0, c.0)).to_map()
+        let mut data: Vec(int) = []
+        let (mut line, mut column) = (0, 0)
+        for (start, end, role) in editor.colors(a, m) do
+            # texts can have several lines, but the parts must not
+            let mut at = start
+            while at < end do
+                let stop = min(m.text.scan("\n", at), end)
+                let from = p.position(at)
+                let length = p.position(stop)["character"] - from["character"]
+                if length > 0 then
+                    if from["line"] != line then column = 0
+                    let modifiers = if role == "constant" then 1 else 0
+                    data.extend([
+                        from["line"] - line,
+                        from["character"] - column,
+                        length,
+                        numbers[role],
+                        modifiers,
+                    ])
+                    line = from["line"]
+                    column = from["character"]
+                at = stop + 1
+        return { "data": data }
+
+    # ------------------------------------------------------------ calls
+
+    fn prepare_calls(mut self, params: any) -> any
+        let (path, at) = self.place(params)
+        let mut a = self.current()
+        let x = match a.mark_at(path, at) do
+            case Some(x) if x.node.kind == Kind.Fn and x.module is not none then x
+            case _ then return none
+        return [self.call_item(x.module, x.node)]
+
+    fn call_item(self, m: Module, f: Node) -> any
+        let p = self.positions(m)
+        let (start, end) = ast.name_range(m.text, f, f.name).unwrap()
+        return {
+            "name": f.name,
+            "kind": _symbol_kind(f, false),
+            "detail": m.name,
+            "uri": uri_of(file_of(m)),
+            "range": p.range(f.pos, f.end),
+            "selectionRange": p.range(start, end),
+            "data": { "path": m.path, "at": start },
+        }
+
+    fn calls(mut self, params: any, incoming: bool) -> any
+        let data = params["item"]["data"]
+        let mut a = self.current()
+        let x = match a.mark_at(data["path"], data["at"]) do
+            case Some(x) then x
+            case None then return []
+        let home = a.module(data["path"]).unwrap()
+        return a.calls(x.node, incoming).map(c => {
+            (if incoming then "from" else "to"): self.call_item(c.0, c.1),
+            "fromRanges": c.2.map(r =>
+                self.positions(if incoming then c.0 else home).range(r.0, r.1)),
+        })
+
+## Why a request could not be answered.
+enum Failure
+    Problem(code: int, message: str)
+
+## The names of colors in lib/axon/editor.ax and in the protocol.
+const COLORS = [
+    ("module", "namespace"),
+    ("type", "type"),
+    ("type_parameter", "typeParameter"),
+    ("function", "function"),
+    ("method", "method"),
+    ("variant", "enumMember"),
+    ("field", "property"),
+    ("parameter", "parameter"),
+    ("variable", "variable"),
+    ("constant", "variable"),
+    ("keyword", "keyword"),
+    ("string", "string"),
+    ("number", "number"),
+    ("comment", "comment"),
+    ("decorator", "decorator"),
+]
+
+## The file of a module. Those of the standard library are part of the
+## executable, so they are written to a directory where editors can open them.
+fn file_of(m: Module) -> str
+    if not m.is_std then return m.path
+    let file = io.join(_library_dir(), m.path.strip_prefix("axstd/").unwrap())
+    if io.read_file(file).ok() != Some(m.text) then
+        io.create_dir_all(io.Path.new(file).parent().text).unwrap()
+        io.write_file(file, m.text).unwrap()
+    return file
+
+fn _library_dir() -> str = io.join(axon_dir(), f"lib/{runtime.version()}")
+
+fn _is_library(path: str) -> bool = path.starts_with(_library_dir() + "/")
+
+## The rules that the project of a file does not want.
+fn _allowed(path: str) -> Vec(str)
+    let settings = Project.find(io.Path.new(path).parent().text)
+        .ok()
+        .and_then(p => p.get("lint.allow"))
+    return settings.unwrap_or([]).map(x => f"{x}".to_upper())
+
+fn _markdown(text: str) -> any = { "kind": "markdown", "value": text }
+
+fn _text_edit(e: Edit, p: Positions) -> any =
+    { "range": p.range(e.start, e.end), "newText": e.text }
+
+## The changes that make a text out of another one: whole lines, but only the
+## ones that differ.
+fn _changes(old: str, new: str, p: Positions) -> Vec(any)
+    let (a, b) = (old.split("\n"), new.split("\n"))
+    let mut start = 0
+    while start < min(a.len(), b.len()) - 1 and a[start] == b[start] do start += 1
+    let mut end = 0
+    while end < min(a.len(), b.len()) - start - 1
+            and a[a.len() - 1 - end] == b[b.len() - 1 - end] do
+        end += 1
+    let last = a.len() - 1 - end
+    let range = p.range(p.index.starts[start], p.index.starts[last] + a[last].len())
+    return [{ "range": range, "newText": b[start..b.len() - end].join("\n") }]
+
+fn _diagnostic(x: Problem, p: Positions) -> any
+    let d = x.diagnostic
+    let mut out: Map(str, any) = {
+        "range": p.range(d.start, max(d.end, d.start)),
+        "severity": if d.is_error() then 1 else 2,
+        "code": d.code,
+        "source": if d.is_error() then "axc" else "axlint",
+        "message": d.message + (if d.help == "" then "" else "\n" + d.help),
+    }
+    if d.is_error() then
+        out["codeDescription"] = {
+            "href": f"https://m5rcel.neocities.org/axon/errors/{d.code}.xhtml",
+        }
+    # shown faded instead of underlined
+    if ["W020", "W021", "W022"].contains(d.code) then out["tags"] = [1]
+    return out
+
+fn _item_kind(kind: str) -> int = match kind do
+    case "method" then 2
+    case "function" then 3
+    case "field" then 5
+    case "variable" then 6
+    case "type" then 7
+    case "module" then 9
+    case "keyword" then 14
+    case "variant" then 20
+    case "constant" then 21
+    case _ then 1
+
+fn _symbol(s: Symbol, p: Positions) -> any
+    return {
+        "name": s.name,
+        "kind": _symbol_kind(s.node, false),
+        "range": p.range(s.node.pos, max(s.node.end, s.end)),
+        "selectionRange": p.range(s.start, s.end),
+        "children": s.members.map(m => {
+            "name": m.name,
+            "kind": _symbol_kind(m.node, true),
+            "range": p.range(m.node.pos, max(m.node.end, m.end)),
+            "selectionRange": p.range(m.start, m.end),
+        }),
+    }
+
+fn _symbol_kind(n: Node, is_member: bool) -> int = match n.kind do
+    case Kind.Fn then if is_member then 6 else 12
+    case Kind.Struct then 23
+    case Kind.Enum then 10
+    case Kind.Trait then 11
+    case Kind.Impl then 5
+    case Kind.FieldDef then 8
+    case Kind.Variant then 22
+    case Kind.Const then 14
+    case Kind.Alias then 26
+    case _ then 13

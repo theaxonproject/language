@@ -1,0 +1,25 @@
+## The messages between an editor and a language server: JSON-RPC, with a
+## header in front of each message that tells its length.
+use axstd.json
+
+## Reads the next message; `none` at the end of the input.
+fn read(mut reader: any) -> any?!str
+    let mut length = -1
+    loop do
+        let line = match try reader.read_line() do
+            case Some(line) then line.trim()
+            case None then return Ok(none)
+        if line == "" then
+            if length < 0 then continue else break
+        let (name, value) = line.split_once(":").unwrap_or((line, ""))
+        if name.trim().to_lower() == "content-length" then
+            length = try value.trim().parse(int).map_err(_ => f"`{line}` is not a header")
+    let text = try str
+        .from_utf8(try reader.read_exact(length))
+        .map_err(_ => "a message is not text")
+    return Ok(Some(try json.parse(text)))
+
+fn write(output: any, message: any) -> void!str
+    let text = json.stringify(message)
+    try output.write_all(f"Content-Length: {text.len()}\r\n\r\n{text}")
+    return Ok(())

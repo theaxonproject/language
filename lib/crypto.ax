@@ -1,0 +1,103 @@
+## Checksums, message authentication, random bytes, and encodings.
+##
+## Functions that take data accept a `str` or a `Vec(uint8)`.
+use random
+
+extern fn _digest(algorithm: str, data: any) -> Vec(uint8)
+
+fn sha256(data: any) -> Vec(uint8) = _digest("sha256", data)
+
+fn sha512(data: any) -> Vec(uint8) = _digest("sha512", data)
+
+## Not safe against attacks; for compatibility with old formats only.
+fn sha1(data: any) -> Vec(uint8) = _digest("sha1", data)
+
+## Not safe against attacks; for compatibility with old formats only.
+fn md5(data: any) -> Vec(uint8) = _digest("md5", data)
+
+## The SHA-256 checksum as hexadecimal text.
+fn sha256_hex(data: any) -> str = hex_encode(sha256(data))
+
+fn _bytes(data: any) -> Vec(uint8) = if type_of(data) == str then data.bytes() else data
+
+fn _hmac(algorithm: str, block: int, key: any, message: any) -> Vec(uint8)
+    let mut secret = _bytes(key)
+    if secret.len() > block then secret = _digest(algorithm, secret)
+    let mut inner = Vec.zeros(block)
+    let mut outer = Vec.zeros(block)
+    for i in 0..block do
+        let b = if i < secret.len() then secret[i] as int else 0
+        inner[i] = (b ^ 0x36) as uint8
+        outer[i] = (b ^ 0x5c) as uint8
+    inner.extend(_bytes(message))
+    outer.extend(_digest(algorithm, inner))
+    return _digest(algorithm, outer)
+
+## Authenticates a message with a secret key.
+fn hmac_sha256(key: any, message: any) -> Vec(uint8) = _hmac("sha256", 64, key, message)
+
+fn hmac_sha512(key: any, message: any) -> Vec(uint8) = _hmac("sha512", 128, key, message)
+
+## Derives a key from a password. `rounds` makes guessing expensive.
+fn pbkdf2_sha256(password: any, salt: any, rounds: int, length: int = 32) -> Vec(uint8)
+    let mut out = Vec.zeros(0)
+    let mut index = 1
+    while out.len() < length do
+        let mut start = _bytes(salt).to_vec()
+        for shift in [24, 16, 8, 0] do
+            start.push(((index >> shift) & 0xff) as uint8)
+        let mut u = hmac_sha256(password, start)
+        let mut sum = u.to_vec()
+        for _ in 1..rounds do
+            u = hmac_sha256(password, u)
+            for i in 0..32 do
+                sum[i] = sum[i] ^ u[i]
+        out.extend(sum)
+        index += 1
+    return out[0..length]
+
+## Random bytes from the operating system, suitable for keys and tokens.
+fn random_bytes(n: int) -> Vec(uint8) = random._os_bytes(n)
+
+## A random token for web sessions and the like, with `n` bytes of randomness.
+fn random_token(n: int = 32) -> str = base64url_encode(random_bytes(n))
+
+## Compares two secrets without revealing by the time it takes where they
+## differ.
+fn constant_time_eq(a: any, b: any) -> bool
+    let x = _bytes(a)
+    let y = _bytes(b)
+    if x.len() != y.len() then return false
+    let mut difference = 0
+    for i in 0..x.len() do
+        difference = difference | (x[i] ^ y[i]) as int
+    return difference == 0
+
+# ---------------------------------------------------------------- encodings
+
+const _BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+extern fn _to_base64(data: any, alphabet: str, pad: bool) -> str
+
+extern fn _from_base64(text: str, alphabet: str) -> Vec(uint8)?
+
+extern fn _to_hex(data: any) -> str
+
+extern fn _from_hex(text: str) -> Vec(uint8)?
+
+fn base64_encode(data: any) -> str = _to_base64(data, _BASE64, true)
+
+fn base64_decode(text: str) -> Vec(uint8)!str =
+    _from_base64(text, _BASE64).ok_or("the text is not valid base64")
+
+## Base64 with `-` and `_` and without `=`, for addresses and file names.
+fn base64url_encode(data: any) -> str = _to_base64(data, _BASE64[0..62] + "-_", false)
+
+fn base64url_decode(text: str) -> Vec(uint8)!str =
+    _from_base64(text, _BASE64[0..62] + "-_").ok_or("the text is not valid base64")
+
+## Two hexadecimal digits for each byte.
+fn hex_encode(data: any) -> str = _to_hex(data)
+
+fn hex_decode(text: str) -> Vec(uint8)!str =
+    _from_hex(text).ok_or("the text is not valid hexadecimal")

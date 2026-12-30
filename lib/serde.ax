@@ -1,0 +1,238 @@
+## Conversion of values to plain data and back.
+##
+## Plain data is what formats like JSON can express: `Map` with strings as
+## keys, `Vec`, `str`, numbers, `bool`, and `none`. The modules `json`, `toml`,
+## `yaml`, `csv`, and `msgpack` read and write plain data, and use this module
+## for everything else:
+##
+## - A struct becomes a map of its fields. When reading, missing fields get
+##   their default value; `T?` fields are `none` by default.
+## - An enum value becomes its name, or `{ name: payload }`.
+## - `Some(x)` becomes `x`, and tuples and sets become lists.
+##
+## A type can choose another form by implementing `Serialize` and
+## `Deserialize`.
+use reflect
+
+## Types with their own form in data formats.
+trait Serialize
+    ## Data that represents the value.
+    fn serialize(self) -> any = _fields(self)
+
+## Types that are read from their own form in data formats.
+trait Deserialize
+    ## Creates a value from data that `serialize` returned.
+    fn deserialize(data: any) -> Self!str = _from_fields(Self, data).map_err(e => e.to_string())
+
+fn _fields(value: any) -> any
+    let T = type_of(value)
+    return match T.kind() do
+        case "struct" then _struct_fields(value)
+        case "enum" then _variant(value)
+        case _ then value
+
+fn _struct_fields(value: any) -> any
+    # sets, queues, and the like become lists
+    if type_of(value).implements(Iterable) then return value.to_vec()
+    return reflect.to_map(value)
+
+fn _variant(value: any) -> any
+    let name = reflect.variant_name(value)
+    let payload = reflect.values(value)
+    if payload.is_empty() then return name
+    let fields = type_of(value).variants().find(v => v.0 == name).unwrap().1
+    if fields[0].0 != "0" then
+        let mut named: Map(str, any) = {}
+        for i in 0..payload.len() do
+            named.insert(fields[i].0, payload[i])
+        return { name: named }
+    return { name: if payload.len() == 1 then payload[0] else payload }
+
+## Converts the outermost layer of a value to plain data, but not what is
+## inside of it.
+fn simplify(value: any) -> any
+    let T = type_of(value)
+    if let Some(serialize) = reflect.method(T, "serialize") then return serialize(value)
+    return match T.kind() do
+        case "struct" | "enum" then _fields(value)
+        case "Option" then if value is none then none else value.unwrap()
+        case "tuple" then reflect.values(value)
+        case "Range" then value.to_vec()
+        case "bool" | "str" | "Vec" | "Map" | "void" then value
+        case "int" | "int8" | "int16" | "int32" | "uint8" | "uint16" | "uint32" | "uint64" | "float64" | "float32" then
+            value
+        case _ then panic(f"a value of type {T.name()} cannot be converted to data")
+
+## Converts a value to plain data.
+fn to_data(value: any) -> any
+    let data = simplify(value)
+    let T = type_of(data)
+    if T == Vec then return data.map(x => to_data(x))
+    if T == Map then
+        let mut out: Map(str, any) = {}
+        for (key, item) in data do
+            out.insert(_key(key), to_data(item))
+        return out
+    return if T == type_of(value) then data else to_data(data)
+
+## Map keys are strings in data formats.
+fn _key(key: any) -> str
+    let data = simplify(key)
+    let T = type_of(data)
+    if T == Vec or T == Map then
+        panic(f"a key of type {type_of(key).name()} cannot be converted to a string")
+    return data.to_string()
+
+# ---------------------------------------------------------------- reading
+
+## Why data does not fit a type, and where.
+struct _Mismatch
+    path: str
+    message: str
+
+impl _Mismatch
+    fn within(self, part: str) -> _Mismatch
+        let dot = if self.path.is_empty() or self.path.starts_with("[") then "" else "."
+        return _Mismatch{ path: part + dot + self.path, message: self.message }
+
+impl _Mismatch as Printable
+    fn print(self) -> str =
+        if self.path.is_empty() then self.message else f"{self.path}: {self.message}"
+
+## What data formats call a value of this type.
+fn _describe(data: any) -> str = match type_of(data).name() do
+    case "str" then "a string"
+    case "bool" then "a bool"
+    case "Map" then "a table"
+    case "Vec" then "a list"
+    case "Option" | "void" then "nothing"
+    case name if name.contains("int") then "an integer"
+    case name if name.contains("float") then "a float"
+    case name then name
+
+fn _wrong(expected: str, data: any) -> any!_Mismatch
+    return Err(_Mismatch{ path: "", message: f"expected {expected}, but found {_describe(data)}" })
+
+fn _is_int(data: any) -> bool = type_of(data).kind().contains("int")
+
+fn _is_float(data: any) -> bool = type_of(data) == float64 or type_of(data) == float32
+
+## Converts plain data to a value of a type.
+##
+##     let config = try from_data(Config)({ "port": 80 })
+fn from_data(T: type) -> fn(any) -> any!str = data => read(T, data)
+
+## Like `from_data`, as an ordinary function.
+fn read(T: type, data: any) -> any!str = _read(T, data).map_err(e => e.to_string())
+
+fn _read(T: type, data: any) -> any!_Mismatch
+    let kind = T.kind()
+    return match kind do
+        case "struct" | "enum" then _read_custom(T, data)
+        case "any" | "trait" then Ok(data)
+        case "str" then if type_of(data) == str then Ok(data) else _wrong("a string", data)
+        case "int" then if type_of(data) == int then Ok(data) else _read_int(T, data)
+        case "int8" | "int16" | "int32" | "uint8" | "uint16" | "uint32" | "uint64" then
+            _read_int(T, data)
+        case "float64" | "float32" then
+            if _is_int(data) or _is_float(data) then Ok(data as T) else _wrong("a number", data)
+        case "bool" then if type_of(data) == bool then Ok(data) else _wrong("a bool", data)
+        case "Option" then _read_option(T, data)
+        case "Vec" then _read_vec(T, data)
+        case "Map" then _read_map(T, data)
+        case "tuple" then _read_tuple(T, data)
+        case "void" then Ok(())
+        case _ then panic(f"a value of type {T.name()} cannot be read from data")
+
+fn _read_int(T: type, data: any) -> any!_Mismatch
+    if not _is_int(data) then return _wrong("an integer", data)
+    return catch_panic(() => data as T).map_err(_ =>
+        _Mismatch{ path: "", message: f"{data} is out of range for {T.name()}" })
+
+fn _read_option(T: type, data: any) -> any!_Mismatch
+    if data is none then return Ok(none)
+    let args = T.args()
+    if args.is_empty() then return Ok(Some(data))
+    return Ok(Some(try _read(args[0], data)))
+
+fn _read_vec(T: type, data: any) -> any!_Mismatch
+    if type_of(data) != Vec then return _wrong("a list", data)
+    let args = T.args()
+    if args.is_empty() or args[0].kind() == "any" then return Ok(data)
+    let mut out = []
+    for i in 0..data.len() do
+        out.push(try _read(args[0], data[i]).map_err(e => e.within(f"[{i}]")))
+    return Ok(out)
+
+fn _read_map(T: type, data: any) -> any!_Mismatch
+    if type_of(data) != Map then return _wrong("a table", data)
+    let args = T.args()
+    if args.is_empty() then return Ok(data)
+    let mut out = {}
+    for (key, item) in data do
+        let value = try _read(args[1], item).map_err(e => e.within(key.to_string()))
+        out.insert(try _read_key(args[0], key), value)
+    return Ok(out)
+
+fn _read_key(T: type, key: any) -> any!_Mismatch
+    if type_of(key) != str or T == str or T.kind() == "any" then return _read(T, key)
+    if T == bool or T.name().contains("int") or T.name().contains("float") then
+        return key.parse(T).map_err(_ =>
+            _Mismatch{ path: "", message: f"the key `{key}` is not a value of type {T.name()}" })
+    return _read(T, key)
+
+fn _read_tuple(T: type, data: any) -> any!_Mismatch
+    if type_of(data) != Vec then return _wrong("a list", data)
+    let args = T.args()
+    if data.len() != args.len() then
+        return Err(_Mismatch{
+            path: "",
+            message: f"expected {args.len()} values, but found {data.len()}",
+        })
+    let mut out = []
+    for i in 0..args.len() do
+        out.push(try _read(args[i], data[i]).map_err(e => e.within(f"[{i}]")))
+    return Ok(reflect.make_tuple(out))
+
+fn _read_custom(T: type, data: any) -> any!_Mismatch
+    if let Some(deserialize) = reflect.method(T, "deserialize") then
+        if T.implements(Deserialize) then
+            return deserialize(data).map_err(e => _Mismatch{ path: "", message: e.to_string() })
+    return _from_fields(T, data)
+
+fn _from_fields(T: type, data: any) -> any!_Mismatch
+    if T.kind() == "enum" then return _read_enum(T, data)
+    if T.implements(Iterable) then
+        let items = try _read_vec(T, data)
+        return Ok(reflect.method(T, "new").unwrap()(items))
+    if type_of(data) != Map then return _wrong("a table", data)
+    let mut fields: Map(str, any) = {}
+    for (name, field_type) in T.fields() do
+        if let Some(item) = data.get(name) then
+            fields.insert(name, try _read(field_type, item).map_err(e => e.within(name)))
+    return reflect.make_struct(T, fields).map_err(e => _Mismatch{ path: "", message: e })
+
+fn _read_enum(T: type, data: any) -> any!_Mismatch
+    let (name, payload): (any, any) = if type_of(data) == Map and data.len() == 1 then
+        data.entries()[0]
+    else
+        (data, none)
+    let names = T.variants().map(v => v.0)
+    if type_of(name) != str or not names.contains(name) then
+        let expected = names.map(n => f"`{n}`").join(", ")
+        return Err(_Mismatch{
+            path: "",
+            message: f"expected one of {expected}, but found {if type_of(data) == str then f"`{data}`" else _describe(data)}",
+        })
+    let fields = T.variants().find(v => v.0 == name).unwrap().1
+    let mut values = []
+    if fields.len() == 1 and fields[0].0 == "0" then
+        values.push(try _read(fields[0].1, payload).map_err(e => e.within(name)))
+    else if not fields.is_empty() then
+        let named = fields[0].0 != "0"
+        if type_of(payload) != (if named then Map else Vec) or payload.len() != fields.len() then
+            return _wrong(f"{fields.len()} values for `{name}`", payload)
+        for i in 0..fields.len() do
+            let item = if named then payload.get(fields[i].0).unwrap_or(none) else payload[i]
+            values.push(try _read(fields[i].1, item).map_err(e => e.within(name)))
+    return reflect.make_variant(T, name, values).map_err(e => _Mismatch{ path: "", message: e })

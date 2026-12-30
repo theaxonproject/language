@@ -1,0 +1,136 @@
+## Messages about what a program does, with a time and a level.
+##
+##     let log = Logger.new("shop")
+##     log.info("started")
+##     log.with("user", 5).warn("login failed")
+##
+## The environment variable AXON_LOG (trace, debug, info, warn, error, off) sets
+## the lowest level that is written.
+use io
+use json
+use process
+use time.{ DateTime }
+
+## How important a message is.
+enum LogLevel
+    TRACE
+    DEBUG
+    INFO
+    WARN
+    ERROR
+    OFF
+
+impl LogLevel
+    fn parse(text: str) -> LogLevel? = match text.trim().to_lower() do
+        case "trace" then Some(LogLevel.TRACE)
+        case "debug" then Some(LogLevel.DEBUG)
+        case "info" then Some(LogLevel.INFO)
+        case "warn" | "warning" then Some(LogLevel.WARN)
+        case "error" then Some(LogLevel.ERROR)
+        case "off" then Some(LogLevel.OFF)
+        case _ then none
+
+## A single message.
+struct Record
+    time: DateTime
+    level: LogLevel
+    logger: str
+    message: str
+    fields: Map(str, any)
+
+impl Record as Printable
+    fn print(self) -> str
+        let fields = self.fields.entries().map(e => f" {e.0}={_field(e.1)}").join("")
+        return f"{self.time.format("%Y-%m-%dT%H:%M:%SZ")} {self.level.to_string():<5} {self.logger}: {self.message}{fields}"
+
+fn _field(value: any) -> str
+    let text = value.to_string()
+    return if text.is_empty() or text.contains(" ") or text.contains("\"") then
+        json.quote(text)
+    else
+        text
+
+impl Record
+    ## The message as a line of JSON.
+    fn to_json(self) -> str
+        let mut data: Map(str, any) = {
+            "time": self.time.format_iso8601(),
+            "level": self.level.to_string().to_lower(),
+            "logger": self.logger,
+            "message": self.message,
+        }
+        data.extend(self.fields)
+        return json.stringify(data)
+
+fn _default_level() -> LogLevel =
+    process.env("AXON_LOG").and_then(v => LogLevel.parse(v)).unwrap_or(LogLevel.INFO)
+
+## Writes messages to standard error, unless it is told to write them somewhere
+## else.
+struct Logger
+    name: str
+    level: LogLevel
+    fields: Map(str, any)
+    sink: fn(Record) -> any
+
+impl Logger
+    fn new(name: str = "app") -> Logger
+        return Logger{ name: name, level: _default_level(), fields: {}, sink: r => eprintln(r) }
+
+    ## Sets the lowest level that is written.
+    fn set_level(mut self, level: LogLevel) -> Logger
+        self.level = level
+        return self
+
+    ## Sets a function that gets all messages instead of standard error.
+    fn set_sink(mut self, sink: fn(Record) -> any) -> Logger
+        self.sink = sink
+        return self
+
+    ## Writes the messages as lines of JSON.
+    fn use_json(mut self) -> Logger = self.set_sink(r => eprintln(r.to_json()))
+
+    ## Appends the messages to a file.
+    fn use_file(mut self, path: str) -> Logger = self.set_sink(r => io.append_file(path, f"{r}\n"))
+
+    ## A logger that adds a field to all of its messages.
+    fn with(self, name: str, value: any) -> Logger
+        let mut fields = self.fields.clone()
+        fields.insert(name, value)
+        return Logger{ name: self.name, level: self.level, fields: fields, sink: self.sink }
+
+    fn is_enabled(self, level: LogLevel) -> bool =
+        level >= self.level and self.level != LogLevel.OFF
+
+    fn log(self, level: LogLevel, message: any)
+        if not self.is_enabled(level) then return
+        (self.sink)(Record{
+            time: DateTime.now(),
+            level: level,
+            logger: self.name,
+            message: message.to_string(),
+            fields: self.fields,
+        })
+
+    fn trace(self, message: any) = self.log(LogLevel.TRACE, message)
+
+    fn debug(self, message: any) = self.log(LogLevel.DEBUG, message)
+
+    fn info(self, message: any) = self.log(LogLevel.INFO, message)
+
+    fn warn(self, message: any) = self.log(LogLevel.WARN, message)
+
+    fn error(self, message: any) = self.log(LogLevel.ERROR, message)
+
+let _root: Logger = Logger.new("app")
+
+## The logger behind the functions below.
+fn root() -> Logger = _root
+
+fn debug(message: any) = _root.debug(message)
+
+fn info(message: any) = _root.info(message)
+
+fn warn(message: any) = _root.warn(message)
+
+fn error(message: any) = _root.error(message)

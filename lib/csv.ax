@@ -1,0 +1,121 @@
+## Reading and writing tables as CSV (comma-separated values).
+##
+##     for row in try csv.parse("name,age\nAda,36\n") do
+##         println(row)
+use serde
+
+## Reads CSV text into rows of fields. Fields may be quoted with `"` and then
+## contain delimiters, line breaks, and doubled quotes.
+fn parse(text: str, delimiter: str = ",") -> Vec(Vec(str))!str
+    if delimiter.len() != 1 then panic("the delimiter must be a single ASCII character")
+    let mut rows: Vec(Vec(str)) = []
+    let mut row: Vec(str) = []
+    let stop = delimiter + "\r\n"
+    let split = delimiter.byte_at(0)
+    let mut at = if text.starts_with("\u{feff}") then 3 else 0
+    if at == text.len() then return Ok(rows)
+    loop do
+        let mut field = ""
+        if text.byte_at(at) == 34 then
+            let start = at
+            at += 1
+            loop do
+                let end = text.scan("\"", at)
+                if end == text.len() then
+                    return Err(f"invalid csv: the quoted field in line {text[0..start].count("\n") + 1} does not end")
+                field += text[at..end]
+                at = end + 1
+                if text.byte_at(at) != 34 then break
+                field += "\""
+                at += 1
+        let end = text.scan(stop, at)
+        field += text[at..end]
+        at = end
+        row.push(field)
+        let c = text.byte_at(at)
+        if c == split then
+            at += 1
+            continue
+        if c == 13 then at += 1
+        if text.byte_at(at) == 10 then at += 1
+        rows.push(row)
+        if at >= text.len() then return Ok(rows)
+        row = []
+
+## Reads CSV text whose first row contains the names of the columns.
+fn parse_records(text: str, delimiter: str = ",") -> Vec(Map(str, str))!str
+    let rows = try parse(text, delimiter)
+    if rows.is_empty() then return Ok([])
+    let names = rows[0]
+    let mut records: Vec(Map(str, str)) = []
+    for i in 1..rows.len() do
+        if rows[i].len() != names.len() then
+            return Err(
+                f"invalid csv: row {i + 1} has {rows[i].len()} fields instead of {names.len()}",
+            )
+        let mut record: Map(str, str) = {}
+        for j in 0..names.len() do
+            record.insert(names[j], rows[i][j])
+        records.push(record)
+    return Ok(records)
+
+## Returns a function that reads CSV text as a list of structs. The first row
+## contains the names of the fields: `csv.parse_as(Person)(text)`.
+fn parse_as(T: type) -> fn(str) -> any!str
+    fn read_text(text: str) -> any!str
+        let mut types: Map(str, type) = {}
+        for (name, field_type) in T.fields() do
+            types.insert(name, field_type)
+        let mut out = []
+        for (i, record) in (try parse_records(text)).enumerate() do
+            let mut data: Map(str, any) = {}
+            for (name, field) in record do
+                if let Some(field_type) = types.get(name) then
+                    data.insert(
+                        name,
+                        try _convert(field, field_type).map_err(e =>
+                            f"invalid csv: row {i + 2}, {name}: {e}"),
+                    )
+            out.push(try serde.read(T, data).map_err(e => f"invalid csv: row {i + 2}: {e}"))
+        return Ok(out)
+
+    return read_text
+
+## Fields are text; numbers and bools have to be converted.
+fn _convert(field: str, T: type) -> any!str
+    let name = T.kind()
+    if name == "Option" then
+        return if field.is_empty() then
+            Ok(none)
+        else
+            _convert(field, T.args().get(0).unwrap_or(str))
+    if name == "bool" or name.contains("int") or name.contains("float") then
+        return field.trim().parse(T).map_err(_ => f"`{field}` is not a value of type {T.name()}")
+    return Ok(field)
+
+## Writes rows as CSV. The elements are lists of fields, or structs or maps with
+## the same fields: then the first row contains their names.
+fn stringify(rows: Vec(any), delimiter: str = ",") -> str
+    let mut out = ""
+    let mut names: Vec(str) = []
+    for (i, row) in rows.enumerate() do
+        let data = serde.simplify(row)
+        if type_of(data) == Map then
+            if i == 0 then
+                names = data.keys().map(k => k.to_string())
+                out += _line(names, delimiter)
+            out += _line(names.map(n => data.get(n).unwrap_or("")), delimiter)
+        else
+            out += _line(data, delimiter)
+    return out
+
+fn _line(fields: Vec(any), delimiter: str) -> str =
+    fields.map(f => _field(f, delimiter)).join(delimiter) + "\n"
+
+fn _field(value: any, delimiter: str) -> str
+    let data = serde.simplify(value)
+    if type_of(data) == Map or type_of(data) == Vec then
+        panic(f"a value of type {type_of(value).name()} does not fit into a field")
+    let text = if data is none then "" else data.to_string()
+    let plain = text.scan("\"\r\n" + delimiter) == text.len() and text.trim() == text
+    return if plain then text else "\"" + text.replace("\"", "\"\"") + "\""

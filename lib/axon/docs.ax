@@ -1,0 +1,221 @@
+## Documentation comments and signatures, for the REPL, for editors, and for
+## `axbuild doc`.
+use axstd.axon.ast
+use axstd.axon.ast.{ Kind, Node }
+use axstd.axon.modules
+use axstd.axon.types.{ Decl, Member, Module, TypeDecl }
+
+## The comment of a file: the lines at its beginning that start with `##`.
+fn module_doc(text: str) -> str
+    return _strip(text.lines().take_while(l => l.starts_with("##")))
+
+fn _strip(lines: Vec(str)) -> str
+    return lines
+        .map(l => l.trim().strip_prefix("##").unwrap().strip_prefix(" ").unwrap_or(l.trim()[2..]))
+        .join("\n")
+
+## The comment above a declaration, which may have attributes in between.
+fn doc_of(text: str, node: Node) -> str
+    let mut end = text[0..node.pos].rfind("\n").unwrap_or(-1)
+    let mut lines: Vec(str) = []
+    while end > 0 do
+        let start = text[0..end].rfind("\n").unwrap_or(-1)
+        let line = text[start + 1..end].trim()
+        if line.starts_with("##") then lines.push(line)
+        else if not line.starts_with("@") or not lines.is_empty() then break
+        end = start
+    # the comment of the file is not that of the first declaration
+    if end <= 0
+            and not lines.is_empty()
+            and text.starts_with("##")
+            and not _touches(text, node) then
+        return ""
+    return _strip(lines.reverse())
+
+## Does the comment at the beginning of the text belong to the declaration? Not
+## if there is more after it, such as the lines with `use`.
+fn _touches(text: str, node: Node) -> bool =
+    text[0..node.pos]
+        .lines()
+        .all(l => l.trim() == "" or l.trim().starts_with("##") or l.trim().starts_with("@"))
+
+## A declaration without its body: `fn area(self) -> float64`.
+fn signature(text: str, node: Node) -> str
+    let mut end = node.end
+    if node.kind == Kind.Fn then
+        if node.c.exists() then end = node.c.pos
+        else if node.b.exists() then end = node.b.end
+    if node.kind == Kind.Let or node.kind == Kind.Const then end = node.end
+    let head = text[node.pos..end]
+    # up to the end of the line, unless there are open brackets
+    let mut depth = 0
+    let mut stop = head.len()
+    let (tokens, _) = ast.tokenize(head)
+    for (kind, start, _) in tokens do
+        if kind == "(" or kind == "[" or kind == "{" then depth += 1
+        if kind == ")" or kind == "]" or kind == "}" then depth -= 1
+        if depth == 0 and kind == "newline" then
+            stop = start
+            break
+    let one_line = _without_comments(head[0..stop])
+        .split()
+        .join(" ")
+        .replace("( ", "(")
+        .replace(" )", ")")
+        .replace(",)", ")")
+    return if node.kind == Kind.Fn then
+        # what is left of a body in parentheses: `= (`
+        one_line.trim_end("( ").strip_suffix("=").unwrap_or(one_line).trim_end()
+    else
+        one_line
+
+fn _without_comments(text: str) -> str
+    let mut out = ""
+    let mut at = 0
+    for (kind, start, end) in ast.tokenize(text, comments: true).0 do
+        if kind != "comment" then continue
+        out += text[at..start]
+        at = end
+    return out + text[at..]
+
+## Something that is documented.
+struct Entry
+    kind: Kind
+    name: str
+    signature: str
+    doc: str
+    ## Where it is declared.
+    module: Module
+    node: Node
+    ## Fields, variants, and methods.
+    members: Vec(Entry) = []
+
+fn _entry(m: Module, n: Node) -> Entry
+    return Entry{
+        kind: n.kind,
+        name: n.name,
+        signature: signature(m.text, n),
+        doc: doc_of(m.text, n),
+        module: m,
+        node: n,
+    }
+
+fn _is_public(name: str) -> bool = name != "" and not name.starts_with("_")
+
+## Everything that a module offers to others, in the order of the text. Methods
+## are listed with their types, even if these are defined elsewhere.
+fn entries(m: Module) -> Vec(Entry)
+    let mut out: Vec(Entry) = []
+    let mut by_type: Map(str, Entry) = {}
+    for n in m.tree.list do
+        match n.kind do
+            case Kind.Fn if not n.has(ast.LAMBDA) and _is_public(n.name) then out.push(_entry(m, n))
+            case Kind.Struct | Kind.Enum | Kind.Trait if _is_public(n.name) then
+                let mut e = _entry(m, n)
+                for member in n.list do
+                    if _is_public(member.name) and member.kind != Kind.Error then
+                        e.members.push(_entry(m, member))
+                by_type[n.name] = e
+                out.push(e)
+            case Kind.Const | Kind.Alias if _is_public(n.name) then out.push(_entry(m, n))
+            case Kind.Let if n.a.kind == Kind.PBind and _is_public(n.a.name) then
+                let mut e = _entry(m, n)
+                e.name = n.a.name
+                out.push(e)
+            case Kind.Extern then
+                for f in n.list do
+                    if f.kind == Kind.Fn and _is_public(f.name) then out.push(_entry(m, f))
+            case _ then ()
+    for n in m.tree.list do
+        if n.kind != Kind.Impl then continue
+        let name = n.a.name
+        if not _is_public(name) then continue
+        let mut e = by_type.get_or_insert(name, Entry{
+            kind: Kind.Impl,
+            name: name,
+            signature: _type_text(m, n.a),
+            doc: "",
+            module: m,
+            node: n,
+        })
+        if e.kind == Kind.Impl and not out.any(o => same(o, e)) then out.push(e)
+        for member in n.list do
+            if _is_public(member.name)
+                    and (member.kind == Kind.Fn or member.kind == Kind.Const) then
+                e.members.push(_entry(m, member))
+    return out
+
+fn _type_text(m: Module, n: Node) -> str = m.text[n.pos..n.end]
+
+## The documentation of a module or of something in it.
+struct Page
+    title: str
+    signature: str
+    doc: str
+    members: Vec(Entry)
+
+## Looks for a name such as `json`, `json.parse`, `Vec.sort`, or `Vec`, as seen
+## from a module.
+fn look_up(name: str, from: Module) -> Page?
+    let parts = name.split(".")
+    let found: Decl? = from.lookup(parts[0])
+    if found is none or parts.len() > 1 and _is_namespace_better(parts, found) then
+        # a module of the library that has not been imported
+        for n in [parts.len(), parts.len() - 1, parts.len() - 2] do
+            if n < 1 then continue
+            let path = parts
+                .take(n)
+                .join(".")
+                .strip_prefix("axstd.")
+                .unwrap_or(parts.take(n).join("."))
+            if let Some(p) = ast.find_module(f"axstd.{path}", "") then
+                return _inside(Decl.Namespace(modules.library(p)), parts.skip(n))
+    return _inside(try found, parts.skip(1))
+
+fn _is_namespace_better(parts: Vec(str), found: Decl?) -> bool = match found do
+    case Some(Decl.Named(_)) then _inside(found.unwrap(), parts.skip(1)) is none
+    case _ then false
+
+fn _inside(d: Decl, rest: Vec(str)) -> Page?
+    match d do
+        case Decl.Namespace(m) then
+            if not rest.is_empty() then return _inside(try m.names.get(rest[0]), rest.skip(1))
+            return Some(Page{
+                title: f"module {m.name}",
+                signature: f"use axstd.{m.name}",
+                doc: module_doc(m.text),
+                members: entries(m),
+            })
+        case Decl.Function(f) then
+            return if rest.is_empty() then Some(_page(f.module, f.node)) else none
+        case Decl.Variable(g) then
+            return if rest.is_empty() then Some(_page(g.module, g.node)) else none
+        case Decl.Alias(a) then
+            return if rest.is_empty() then Some(_page(a.module, a.node)) else none
+        case Decl.Case(w) then return Some(_page(w.variant.decl.module, w.variant.node))
+        case Decl.Named(t) then return _of_type(t, rest)
+
+fn _page(m: Module, n: Node) -> Page
+    let e = _entry(m, n)
+    return Page{ title: e.name, signature: e.signature, doc: e.doc, members: e.members }
+
+fn _of_type(t: TypeDecl, rest: Vec(str)) -> Page?
+    let home = if t.module is none then modules.core() else t.module
+    let own = entries(home).find(e => e.name == t.name)
+    if rest.is_empty() then
+        let e = try own
+        return Some(Page{ title: e.name, signature: e.signature, doc: e.doc, members: e.members })
+    let mut decl: any = t
+    while decl is not none do
+        for v in decl.variants do
+            if v.name == rest[0] then return Some(_page(decl.module, v.node))
+        match decl.members.get(rest[0]) do
+            case Some(Member.Method(f)) then return Some(_page(f.module, f.node))
+            case Some(Member.Constant(g)) then return Some(_page(g.module, g.node))
+            case _ then ()
+        for i in decl.traits do
+            if let Some(Member.Method(f)) = i.trait_type.members.get(rest[0]) then
+                return Some(_page(f.module, f.node))
+        decl = decl.fallback
+    let field = try own.and_then(e => e.members.find(m => m.name == rest[0]))
+    return Some(Page{ title: field.name, signature: field.signature, doc: field.doc, members: [] })

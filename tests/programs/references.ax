@@ -1,0 +1,49 @@
+struct P
+    x: int
+    v: Vec(int)
+
+fn reset(v: mut ref Vec(int))
+    *v = [9]
+
+fn change(v: mut ref Vec(int))
+    v.push(4)
+
+fn bump(n: mut ref int)
+    *n += 1
+
+fn text(s: mut ref str)
+    *s = s + "!"
+
+fn opt(o: mut ref int?)
+    *o = Some(5)
+
+fn swap(a: mut ref any, b: mut ref any)
+    let t = *a
+    *a = *b
+    *b = t
+
+fn main()
+    let mut v = [1, 2]
+    change(mut ref v)
+    println(v)
+    reset(mut ref v)
+    println(v)
+    let mut n = 1
+    bump(mut ref n)
+    println(n)
+    let mut p = P{ x: 1, v: [1] }
+    bump(mut ref p.x)
+    reset(mut ref p.v)
+    println(p)
+    bump(mut ref v[0])
+    println(v)
+    let mut s = "a"
+    text(mut ref s)
+    println(s)
+    let mut o: int? = none
+    opt(mut ref o)
+    println(o)
+    let mut a = [1]
+    let mut b = [2]
+    swap(mut ref a, mut ref b)
+    println(a, b)

@@ -1,0 +1,285 @@
+## The tools, used like people use them: as programs with arguments.
+use axstd.io
+use axstd.io.{ TempDir }
+use axstd.process
+use axstd.runtime
+use axstd.test.{ expect }
+use support.{ output, root, run, tool }
+
+# ---------------------------------------------------------------- axc run
+
+@test
+fn programs_get_their_arguments()
+    let program = "fn main(args: Vec(str)) -> int\n    println(args == Process.args(), args)\n    return 17\n"
+    let out = run(program, args: ["with space", "--release", "; literal", "-h"])
+    assert_eq(
+        (out.status, out.stdout),
+        (17, "true [with space, --release, ; literal, -h]\n"),
+    )
+    assert_eq(run("fn main() = Process.exit(4)\n").status, 4)
+    assert_eq(tool("axc", ["run", "--help"]).status, 0)
+    assert_eq(tool("axc", ["run"]).status, 2)
+    assert_ne(tool("axc", ["run", "missing.ax"]).status, 0)
+
+@test
+fn programs_fail()
+    let panic = run("fn main()\n    let v = [1]\n    println(v[5])\n")
+    assert_eq((panic.status, panic.stdout), (101, ""))
+    expect(panic.stderr).to_contain("axon: panic: index out of range")
+    expect(panic.stderr).to_contain("main (main.ax:3:13)")
+    let error = run("fn main() -> void!str = Err(\"no luck\")\n")
+    assert_eq((error.status, error.stderr), (1, "error: no luck\n"))
+
+@test
+fn wrong_programs_do_not_run()
+    let out = run("fn main()\n    println(\"must not run\")\n    println(undefined)\n")
+    assert_eq((out.status, out.stdout), (1, ""))
+    expect(out.stderr).to_contain("error[E100]: unknown symbol")
+    expect(out.stderr).to_contain("--> main.ax:3:13")
+
+@test
+fn overflow_depends_on_the_profile()
+    let program = "fn main()\n    let big = int.MAX\n    println(big + 1)\n"
+    expect(run(program).stderr).to_contain("integer overflow")
+    assert_eq(run(program, options: ["--release"]).stdout, "-9223372036854775808\n")
+
+@test
+fn input_from_the_console()
+    let program = "fn main()\n    while let Some(line) = read_line() do println(f\"[{line}]\")\n"
+    let long = "Zażółć gęślą jaźń 🐱 ".repeat(1000)
+    assert_eq(output(program, stdin: ""), "")
+    assert_eq(output(program, stdin: "\nhello\r\nlast"), "[]\n[hello]\n[last]\n")
+    assert_eq(output(program, stdin: long + "\n"), f"[{long}]\n")
+
+@test
+fn single_expressions()
+    assert_eq(tool("axc", ["-e", "println((1..=3).sum())"]).stdout, "6\n")
+    assert_eq(tool("axc", ["--version"]).stdout, f"axc {runtime.version()}\n")
+
+@test
+fn programs_without_a_main_function()
+    # the first line uses nothing but a method of a built-in type
+    assert_eq(output("let mut a = [3, 1]\na.push(2)\nprintln(a.sort())\n"), "[1, 2, 3]\n")
+    assert_eq(output("for c in \"ab\".to_upper() do print(c)\n"), "AB")
+
+@test
+fn modules_of_a_program()
+    let dir = TempDir.new().unwrap()
+    io.create_dir_all(dir.file("shapes")).unwrap()
+    io.write_file(
+        dir.file("main.ax"),
+        "use shapes.circle\nuse shapes.circle.{ area as size }\nfn main() = println(circle.area(1.0) == size(1.0))\n",
+    ).unwrap()
+    io
+        .write_file(dir.file("shapes/circle.ax"), "fn area(r: float64) -> float64 = 3.0 * r * r\n")
+        .unwrap()
+    assert_eq(tool("axc", ["main.ax"], dir: dir.path).stdout, "true\n")
+    io.write_file(dir.file("main.ax"), "use shapes.square\nfn main() = println(1)\n").unwrap()
+    expect(tool("axc", ["check", "main.ax"], dir: dir.path).stderr).to_contain("E200")
+    dir.close()
+
+# ---------------------------------------------------------------- axc compile
+
+@test
+fn compiled_programs()
+    let dir = TempDir.new().unwrap()
+    io.write_file(
+        dir.file("main.ax"),
+        "use helper\nfn main(args: Vec(str)) -> int\n    println(helper.greet(args[0]))\n    let half: Vec(float64) = [1]\n    println(half[0] / 2)\n    return 3\n",
+    ).unwrap()
+    io
+        .write_file(dir.file("helper.ax"), "fn greet(name: str) -> str = f\"hello {name}\"\n")
+        .unwrap()
+    let out = tool("axc", ["compile", "main.ax", "-o", "app"], dir: dir.path)
+    assert(out.success(), out.stderr)
+    # it needs neither the sources nor the toolchain
+    let app = dir.file(if process.platform() == "windows" then "app.exe" else "app")
+    io.remove_file(dir.file("main.ax")).unwrap()
+    io.remove_file(dir.file("helper.ax")).unwrap()
+    let start = io.read_bytes(app).unwrap().take(4)
+    assert(
+        [[127, 69, 76, 70], [207, 250, 237, 254]].contains(start.map(b => b as int))
+            or start.take(2) == [77, 90],
+    )
+    let ran = process.Command.new(app).arg("Zoe").output().unwrap()
+    assert_eq((ran.status, ran.stdout, ran.stderr), (3, "hello Zoe\n0.5\n", ""))
+    dir.close()
+
+@test
+fn compiled_programs_fail_like_others()
+    let dir = TempDir.new().unwrap()
+    io
+        .write_file(dir.file("main.ax"), "fn main()\n    let big = int.MAX\n    println(big + 1)\n")
+        .unwrap()
+    tool("axc", ["compile", "main.ax", "-o", "a"], dir: dir.path)
+    tool("axc", ["compile", "--release", "main.ax", "-o", "b"], dir: dir.path)
+    let suffix = if process.platform() == "windows" then ".exe" else ""
+    let a = process.Command.new(dir.file("a" + suffix)).output().unwrap()
+    let b = process.Command.new(dir.file("b" + suffix)).output().unwrap()
+    assert_eq((a.status, b.status, b.stdout), (101, 0, "-9223372036854775808\n"))
+    expect(a.stderr).to_contain("integer overflow")
+    dir.close()
+
+# ---------------------------------------------------------------- axc test
+
+const TESTS = """@test
+fn passes()
+    assert_eq(2 + 2, 4)
+
+@test
+fn fails()
+    assert_eq(2 + 2, 5)
+
+@test
+fn errs() -> int!str
+    return Err("nope")
+
+@test
+@skip("not now")
+fn skipped()
+    panic("never")
+
+@test
+@should_panic
+fn panics()
+    panic("as expected")
+
+@test
+@timeout(50)
+fn hangs()
+    loop do sleep(1)
+
+@property_test
+fn holds(a: int8, b: str)
+    assert_eq(b.chars().join(""), b)
+
+@property_test
+fn breaks(a: uint8)
+    assert(a < 100)
+
+fn helper() = ()
+"""
+
+@test
+fn the_test_runner()
+    let dir = TempDir.new().unwrap()
+    io.write_file(dir.file("m_test.ax"), TESTS).unwrap()
+    io.write_file(dir.file("other.ax"), "fn main() = println(1)\n").unwrap()
+    let out = tool("axc", ["test"], dir: dir.path)
+    assert_eq(out.status, 1)
+    for line in [
+        "test passes ... ok",
+        "test fails ... FAILED",
+        "assert_eq failed: 4 != 5",
+        "returned Err(nope)",
+        "test skipped ... ignored",
+        "test panics ... ok",
+        "test hangs ... FAILED",
+        "test holds ... ok",
+        "test breaks ... FAILED",
+        "a = 100", # the smallest value that fails
+        "3 passed; 4 failed; 1 ignored",
+    ] do
+        expect(out.stdout).to_contain(line)
+    dir.close()
+
+@test
+fn coverage_of_tests()
+    let dir = TempDir.new().unwrap()
+    io.write_file(
+        dir.file("a.ax"),
+        "fn f(x: int) -> int\n    if x > 0 then\n        return 1\n    return 2\n\n@test\nfn one()\n    assert_eq(f(1), 1)\n",
+    ).unwrap()
+    let out = tool("axc", ["test", "--coverage", "a.ax"], dir: dir.path)
+    assert(out.success(), out.stderr)
+    expect(out.stdout).to_contain("a.ax")
+    expect(out.stdout).to_contain("%")
+    dir.close()
+
+# ---------------------------------------------------------------- axfmt and axlint
+
+@test
+fn the_formatter()
+    let dir = TempDir.new().unwrap()
+    let messy = "fn  main( )\n    let x=1+2 # sum\n\n\n\n    println( x,[1,2] )\n"
+    let tidy = "fn main()\n    let x = 1 + 2 # sum\n\n    println(x, [1, 2])\n"
+    io.write_file(dir.file("a.ax"), messy).unwrap()
+    let check = tool("axfmt", ["--check", "a.ax"], dir: dir.path)
+    assert_eq((check.status, io.read_file(dir.file("a.ax"))), (1, Ok(messy)))
+    expect(tool("axfmt", ["--diff", "a.ax"], dir: dir.path).stdout).to_contain(
+        "+     let x = 1 + 2 # sum",
+    )
+    assert_eq(tool("axfmt", ["a.ax"], dir: dir.path).status, 0)
+    assert_eq(io.read_file(dir.file("a.ax")), Ok(tidy))
+    assert_eq(tool("axfmt", ["--check", "a.ax"], dir: dir.path).status, 0)
+    assert_eq(tool("axfmt", ["-"], stdin: messy).stdout, tidy)
+    dir.close()
+
+@test
+fn the_linter()
+    let dir = TempDir.new().unwrap()
+    io.write_file(
+        dir.file("a.ax"),
+        "use axstd.json\nfn main() -> int\n    let unused = 1\n    let _ok = 2\n    return 0\n    println(\"never\")\n",
+    ).unwrap()
+    let out = tool("axlint", ["a.ax"], dir: dir.path)
+    expect(out.stderr).to_contain("warning[W020]: unused variable `unused`")
+    expect(out.stderr).to_contain("W021")
+    expect(out.stderr).not().to_contain("`_ok`")
+    assert_eq(tool("axlint", ["--deny", "all", "a.ax"], dir: dir.path).status, 1)
+    tool("axlint", ["--fix", "a.ax"], dir: dir.path)
+    expect(io.read_file(dir.file("a.ax")).unwrap()).not().to_contain("use axstd.json")
+    dir.close()
+
+@test
+fn this_repository_is_tidy()
+    let paths = ["lib", "tools", "tests", "examples", "packaging"].map(p => root(p))
+    let format = tool("axfmt", ["--check"].concat(paths))
+    assert(format.success(), format.stdout + format.stderr)
+    let lint = tool("axlint", ["--deny", "all"].concat(paths))
+    assert(lint.success(), lint.stderr)
+
+# ---------------------------------------------------------------- axrepl
+
+@test
+fn the_console()
+    let script = "let x = 5\nx * 2\nfn sq(n: int) -> int\n    return n * n\n\nsq(x)\nlet mut t = 0\nfor i in 0..4 do\n    t += i\n\nt\nx.nope()\nlet x = \"text\"\nx.len()\n[1][3]\n\"still here\"\n"
+    let out = tool("axrepl", [], stdin: script)
+    let lines = out.stdout.lines().filter(l => l != "").skip(1)
+    assert_eq(lines, ["10", "defined sq", "25", "6", "4", "\"still here\""])
+    expect(out.stderr).to_contain("has no method `nope`")
+    expect(out.stderr).to_contain("index out of range")
+
+# ---------------------------------------------------------------- axbuild
+
+@test
+fn the_work_on_a_project()
+    let dir = TempDir.new().unwrap()
+    let project = dir.file("demo")
+    assert_eq(tool("axbuild", ["new", "demo"], dir: dir.path).status, 0)
+    assert_eq(tool("axbuild", ["check"], dir: project).status, 0)
+    let build = tool("axbuild", ["build"], dir: project)
+    assert(build.success(), build.stderr)
+    let binary = "target/debug/demo" + (if process.platform() == "windows" then ".exe" else "")
+    assert_eq(
+        process.Command.new(io.join(project, binary)).output().unwrap().stdout, "Hello, World\n",
+    )
+    assert_eq(tool("axbuild", ["run"], dir: io.join(project, "src")).stdout, "Hello, World\n")
+    expect(tool("axbuild", ["test"], dir: project).stdout).to_contain("2 passed")
+    assert_eq(tool("axbuild", ["fmt", "--check"], dir: project).status, 0)
+    assert_eq(tool("axbuild", ["lint"], dir: project).status, 0)
+    let doc = tool("axbuild", ["doc"], dir: project)
+    assert(doc.success(), doc.stderr)
+    assert(io.is_file(io.join(project, "target/doc/index.html")))
+    tool("axbuild", ["clean"], dir: project)
+    assert(not io.exists(io.join(project, "target")))
+    assert_ne(tool("axbuild", ["check"], dir: dir.path).status, 0) # there is no project
+    dir.close()
+
+@test
+fn every_tool_introduces_itself()
+    for name in ["axc", "axfmt", "axlint", "axbuild", "axpkg", "axls", "axrepl", "axup"] do
+        let help = tool(name, ["--help"])
+        assert_eq(help.status, 0, name)
+        expect(help.stdout).to_contain("usage:")
+        assert_eq(tool(name, ["--nonsense"]).status, 2, name)

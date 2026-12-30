@@ -1,0 +1,376 @@
+## The methods of strings, numbers, lists, maps, and ranges.
+use support.{ panic_of }
+
+# ---------------------------------------------------------------- strings
+
+@test
+fn parts_of_strings()
+    let s = "  Hello, AXON!  "
+    assert_eq(
+        (s.trim(), s.trim_start(), s.trim_end()),
+        ("Hello, AXON!", "Hello, AXON!  ", "  Hello, AXON!"),
+    )
+    assert_eq(("--a-b--".trim("-"), "0012".trim_start("0")), ("a-b", "12"))
+    assert_eq(
+        ("a,b,,c".split(","), " one two  three ".split()),
+        (["a", "b", "", "c"], ["one", "two", "three"]),
+    )
+    assert_eq(("a=b=c".split_once("="), "a=b=c".rsplit_once("="), "a".split_once("=")), (
+        Some(("a", "b=c")),
+        Some(("a=b", "c")),
+        none,
+    ))
+    assert_eq("l1\nl2\r\n\nl4".lines(), ["l1", "l2", "", "l4"])
+    assert_eq(("v1.2".strip_prefix("v"), "x.ax".strip_suffix(".rs")), (Some("1.2"), none))
+    assert_eq(
+        ("abcdef".slice(1..4), "abcdef".sub(4, 6), "abc".char_at(1), "abc".char_at(3)),
+        ("bcd", "ef", Some("b"), none),
+    )
+
+@test
+fn searching_in_strings()
+    let s = "banana"
+    assert_eq(
+        (s.find("an"), s.find("an", 2), s.rfind("an"), s.find("x")),
+        (Some(1), Some(3), Some(3), none),
+    )
+    assert_eq(
+        (s.count("an"), s.contains("nan"), s.starts_with("ba"), s.ends_with("na")),
+        (2, true, true, true),
+    )
+    assert_eq((s.replace("an", "o"), s.replace("an", "o", 1)), ("booa", "boana"))
+    assert_eq("".split(",").len(), 1)
+
+@test
+fn letters()
+    assert_eq(("Straße É".to_upper(), "ÀÉ Ω".to_lower()), ("STRAßE É", "àé ω"))
+    assert_eq("héy".chars(), ["h", "é", "y"])
+    assert_eq(
+        ("é".code(), str.from_code(233), "é".bytes().len(), "aé".codes()), (233, "é", 2, [97, 233]),
+    )
+    assert_eq(("hello world".capitalize(), "abc".reverse()), ("Hello world", "cba"))
+    assert(("12".is_digit() and not "1a".is_digit() and not "".is_digit()))
+    assert("aé".is_alpha() and "a1".is_alnum() and " \t".is_space() and "ff".is_hex() and not "é".is_ascii())
+    assert("AB".is_upper() and "ab".is_lower())
+
+@test
+fn cases_of_names()
+    assert_eq(
+        ("customerName HTTPServer".to_snake_case(), "a_bc-de".to_pascal_case()),
+        ("customer_name_http_server", "ABcDe"),
+    )
+    assert_eq(("Foo bar".to_camel_case(), "FooBar".to_kebab_case()), ("fooBar", "foo-bar"))
+
+@test
+fn layout_of_text()
+    assert_eq(
+        ("7".pad_start(3, "0"), "ab".pad_end(4, "."), "ab".center(6, "*")),
+        ("007", "ab..", "**ab**"),
+    )
+    assert_eq("the quick brown fox jumps".wrap(10), ["the quick", "brown fox", "jumps"])
+    assert_eq(("    a\n      b\n    c".dedent(), "a\nb".indent("> ")), ("a\n  b\nc", "> a\n> b"))
+    assert_eq(("ab".repeat(3), "ab".repeat(0)), ("ababab", ""))
+
+@test
+fn numbers_in_text()
+    assert_eq(
+        ("42".parse(int), "-7".parse(int), "1x".parse(int).is_err(), "1.5".parse(int).is_err()),
+        (Ok(42), Ok(-7), true, true),
+    )
+    assert_eq(("2.5e3".parse(float), "x".parse(float)), (Ok(2500.0), Err("parse error")))
+    assert_eq(("true".parse(bool), "300".parse(uint8).is_err()), (Ok(true), true))
+    assert_eq(
+        ("ff".parse_radix(16), "102".parse_radix(2).is_err(), 255.to_radix(2), 255.to_hex()),
+        (Ok(255), true, "11111111", "ff"),
+    )
+    assert_eq("9223372036854775808".parse(int).is_err(), true)
+
+@test
+fn bytes_and_text()
+    assert_eq(str.from_utf8("ü€".bytes()), Ok("ü€"))
+    assert(str.from_utf8([0xff_u8, 0x41_u8]).is_err())
+    assert_eq(str.from_utf8_lossy([0x41_u8, 0xff_u8]), "A\u{FFFD}")
+
+@test
+fn distances()
+    assert_eq(("kitten".distance("sitting"), "abc".compare("abd"), "a".compare("a")), (3, -1, 0))
+
+# ---------------------------------------------------------------- numbers
+
+@test
+fn methods_of_integers()
+    let x = -7
+    assert_eq(
+        (x.abs(), x.clamp(0, 10), 2.pow(10), x.max(3), x.min(3), x.signum()),
+        (7, 0, 1024, 3, -7, -1),
+    )
+    assert_eq((12.gcd(18), 7.is_odd(), 0.is_even(), 5.count_ones()), (6, true, true, 2))
+    assert_eq((8.trailing_zeros(), 1.leading_zeros()), (3, 63))
+    assert_eq(
+        (int.MAX.checked_add(1), int.MAX.wrapping_add(1), 6.checked_div(0)), (none, int.MIN, none),
+    )
+    assert_eq((min(2, 9), max(2, 9), abs(-4)), (2, 9, 4))
+    assert_eq((300.wrap(uint8), type_of(300.wrap(uint8))), (44, uint8))
+
+@test
+fn methods_of_floats()
+    assert_eq((2.25.sqrt(), 2.0.pow(0.5) == 2.0.sqrt(), -1.5.abs()), (1.5, true, -1.5))
+    assert_eq((2.7.trunc(), -2.7.trunc(), 2.75.fract(), 3.14159.to_fixed(2)), (2, -2, 0.75, "3.14"))
+    assert_eq((1.0.to_bits(), float.from_bits(0x3ff0000000000000_u64)), (4607182418800017408, 1.0))
+    assert((0.0 / 0.0).is_nan() and (1.0 / 0.0).is_infinite() and 1.0.is_finite())
+    assert_eq((float.MAX > 1e308, float.EPSILON < 1e-15), (true, true))
+
+# ---------------------------------------------------------------- lists
+
+@test
+fn changing_lists()
+    let mut v = [3, 1, 2]
+    v.push(10)
+    v[0] = 4
+    v.insert(1, 9)
+    v.extend([7, 7])
+    assert_eq(v, [4, 9, 1, 2, 10, 7, 7])
+    assert_eq((v.remove(1), v.swap_remove(0), v.pop(), v), (9, 4, Some(7), [7, 1, 2, 10]))
+    v.swap(0, 3)
+    v.truncate(3)
+    assert_eq(v, [10, 1, 2])
+    v[1] += 5
+    v.fill(0)
+    assert_eq(v, [0, 0, 0])
+    v.clear()
+    assert_eq((v.is_empty(), v.pop()), (true, none))
+    if let Some(_slot) = v.get_mut(0) then panic("the list is empty")
+
+@test
+fn reading_lists()
+    let v = [4, 1, 2, 10]
+    assert_eq(
+        (v.first(), v.last(), v.get(99), v[-1], v[1..3], v[2..], v[..2]),
+        (Some(4), Some(10), none, 10, [1, 2], [2, 10], [4, 1]),
+    )
+    assert_eq((v.contains(10), v.index_of(2), v.take(2), v.skip(3)), (true, Some(2), [4, 1], [10]))
+    assert_eq((v.take_while(x => x != 2), v.skip_while(x => x != 2)), ([4, 1], [2, 10]))
+    assert_eq((v.sum(), v.product(), v.min(), v.max(), [].sum()), (17, 80, Some(1), Some(10), 0))
+    assert_eq((["b", "a"].join(), [1, 2].join("-")), ("ba", "1-2"))
+    assert_eq((v[1..99], v[5..9], v[-2..]), ([1, 2, 10], [], [2, 10])) # ranges are cut off
+
+@test
+fn functions_over_lists()
+    let v = [5, 3, 8, 1]
+    assert_eq((v.map(n => n * 10), v.filter(n => n % 2 == 1)), ([50, 30, 80, 10], [5, 3, 1]))
+    assert_eq(
+        (v.fold(0, (acc, n) => acc + n), v.any(n => n > 7), v.all(n => n > 1)), (17, true, false),
+    )
+    assert_eq(
+        (v.count(n => n > 2), v.find(n => n > 5), v.position(n => n == 8)), (3, Some(8), Some(2)),
+    )
+    assert_eq(v.partition(n => n > 4), ([5, 8], [3, 1]))
+    assert_eq(["1", "x", "2"].filter_map(s => s.parse(int).ok()), [1, 2])
+    assert_eq(([1, 2].flat_map(n => [n, n]), [[1], [2, 3]].flatten()), ([1, 1, 2, 2], [1, 2, 3]))
+    assert_eq((v.enumerate()[1], [1, 2, 3].zip(["a", "b"])), ((1, 3), [(1, "a"), (2, "b")]))
+    assert_eq(["apple", "bob", "avocado"].group_by(s => s[0]), { "a": ["apple", "avocado"], "b": ["bob"] })
+    assert_eq([("a", 1), ("b", 2)].to_map(), { "a": 1, "b": 2 })
+
+@test
+fn order_of_lists()
+    let v = [5, 3, 8, 1]
+    assert_eq(
+        (v.sort(), v.reverse(), v.sort_by((a, b) => b - a), v),
+        ([1, 3, 5, 8], [1, 8, 3, 5], [8, 5, 3, 1], [5, 3, 8, 1]),
+    )
+    let words = ["bb", "a", "ccc", "dd"]
+    assert_eq(
+        (words.sort_by_key(w => w.len()), words.max_by_key(w => w.len())),
+        (["a", "bb", "dd", "ccc"], Some("ccc")),
+    )
+    # equal elements keep their order
+    let pairs = (0..100).map(i => (i % 3, i)).sort_by_key(p => p.0)
+    assert(pairs.windows(2).all(w => w[0].0 < w[1].0 or w[0].1 < w[1].1))
+    let long = (0..5000).map(i => i * 7919 % 5003)
+    assert_eq(long.sort(), long.sort_by((a, b) => a - b))
+    # what is not a number comes first
+    assert_eq([2.5, -1.0, 0.0 / 0.0, 1.0].sort().skip(1), [-1.0, 1.0, 2.5])
+
+@test
+fn groups_of_lists()
+    assert_eq(([1, 1, 2, 2, 1].dedup(), [1, 1, 2, 2, 1].unique()), ([1, 2, 1], [1, 2]))
+    assert_eq(([1, 2, 3].windows(2), [1, 2, 3].chunks(2)), ([[1, 2], [2, 3]], [[1, 2], [3]]))
+    assert_eq(panic_of(() => [1].windows(0)), "window size must be positive")
+    assert_eq(panic_of(() => [1].chunks(0)), "chunk size must be positive")
+
+@test
+fn lists_are_shared_until_they_are_cloned()
+    let mut a = [1]
+    let b = a
+    let c = a.clone()
+    a.push(2)
+    assert_eq((b, c), ([1, 2], [1]))
+    let mut grid = [[0; 2]; 2]
+    grid[0][0] = 1
+    assert_eq(grid, [[1, 0], [0, 0]])
+
+@test
+fn lists_of_bytes()
+    let mut b = "abc".bytes()
+    b.push(100)
+    assert_eq((str.from_utf8(b), b.is_bytes(), b[1..3]), (Ok("abcd"), true, [98, 99]))
+    b.extend([1, 2])
+    b.copy_from([9, 9], 4)
+    assert_eq((b.len(), b[4], b.map(x => x as int).sum()), (6, 9, 412))
+    assert_eq(Vec.zeros(3), [0, 0, 0])
+
+@test
+fn lists_change_while_they_are_read()
+    let mut v = [1, 2, 3]
+    let mut seen: Vec(int) = []
+    for x in v do
+        seen.push(x)
+        if x == 1 then v.push(4)
+    assert_eq(seen, [1, 2, 3, 4])
+
+# ---------------------------------------------------------------- maps
+
+@test
+fn changing_maps()
+    let mut ages: Map(str, int) = Map.new()
+    ages.insert("ada", 36)
+    ages["grace"] = 85
+    ages["ada"] = 37
+    assert_eq(
+        (ages.get("ada"), ages.get("bob"), ages.contains_key("grace"), ages.len()),
+        (Some(37), none, true, 2),
+    )
+    assert_eq((ages.remove("ada"), ages.remove("ada"), ages.keys()), (Some(37), none, ["grace"]))
+    ages.update("grace", 0, n => n + 1)
+    ages.update("bob", 0, n => n + 1)
+    assert_eq(ages, { "bob": 1, "grace": 86 }) # the order makes no difference
+    ages["bob"] += 5
+    assert_eq(ages.entries(), [("grace", 86), ("bob", 6)]) # but it is remembered
+    let mut lists: Map(str, Vec(int)) = {}
+    lists.get_or_insert("a", []).push(1)
+    lists.get_or_insert("a", []).push(2)
+    assert_eq(lists, { "a": [1, 2] })
+
+@test
+fn functions_over_maps()
+    let m = { "a": 1, "b": 2, "c": 3 }
+    assert_eq(
+        (m.filter((_, v) => v > 1), m.map_values(v => v * 2).values()),
+        ({ "b": 2, "c": 3 }, [2, 4, 6]),
+    )
+    assert_eq(
+        (m.merge({ "a": 9, "d": 4 }), m.get_or("x", 0), m.len()),
+        ({ "a": 9, "b": 2, "c": 3, "d": 4 }, 0, 3),
+    )
+
+@test
+fn keys_of_maps()
+    let mut m: Map(any, int) = {}
+    let keys: Vec(any) = [1, "1", 1.5, true, (1, "a"), [1, 2], none, Some(1)]
+    for (i, key) in keys.enumerate() do m[key] = i
+    assert_eq(keys.map(k => m[k]), (0..8).to_vec())
+    assert_eq(m.get((1, "a")), Some(4))
+    # many keys, half of them removed again
+    let mut large: Map(int, int) = {}
+    for i in 0..10000 do large[i * 31] = i
+    for i in 0..5000 do large.remove(i * 62)
+    assert_eq((large.len(), large.get(31), large.get(62)), (5000, Some(1), none))
+    assert_eq(panic_of(() =>
+        for (k, _) in large do large.insert(-k - 1, 0)).contains("changed"), true)
+
+# ---------------------------------------------------------------- ranges
+
+@test
+fn ranges()
+    let r = 2..6
+    assert_eq(
+        (r.len(), r.contains(5), r.contains(6), (2..=6).contains(6), r.to_vec()),
+        (4, true, false, true, [2, 3, 4, 5]),
+    )
+    assert_eq(
+        (r.rev().to_vec(), (0..10).step_by(3).to_vec(), (5..2).to_vec()),
+        ([5, 4, 3, 2], [0, 3, 6, 9], []),
+    )
+    assert_eq(
+        (r.sum(), r.map(x => x * x), r.filter(x => x > 3), r.start, r.end),
+        (14, [4, 9, 16, 25], [4, 5], 2, 6),
+    )
+    assert_eq(f"{r} {2..=6}", "2..6 2..=6")
+
+# ---------------------------------------------------------------- types and functions
+
+struct Point
+    x: int
+    y: float64
+
+enum Shape
+    Circle(radius: float64)
+    Empty
+
+@test
+fn types_describe_themselves()
+    assert_eq(
+        (Point.name(), Point.kind(), Point.fields()),
+        ("Point", "struct", [("x", int), ("y", float64)]),
+    )
+    assert_eq(Shape.variants(), [("Circle", [("radius", float64)]), ("Empty", [])])
+    let f = (a: int, b: str) => a
+    assert_eq((f.param_count(), f.params()), (2, [("a", int), ("b", str)]))
+
+# ---------------------------------------------------------------- tasks
+
+@test
+fn channels_and_tasks()
+    let numbers: Channel(int) = Channel.new(buffer: 2)
+    let sender = task do
+        for i in 0..5 do numbers.send(i)
+        numbers.close()
+        "done"
+    let mut sum = 0
+    for n in numbers do sum += n
+    assert_eq((sum, sender.join(), numbers.next(), numbers.is_closed()), (10, "done", none, true))
+    assert_eq(panic_of(() => numbers.recv()).contains("closed"), true)
+
+@test
+fn selection()
+    let a: Channel(str) = Channel.new()
+    let slow: Channel(str) = Channel.new()
+    task do
+        sleep(1)
+        a.send("a")
+    let mut got = ""
+    select
+        case x = a.recv() then got = x
+        case x = slow.recv() then got = x
+    assert_eq(got, "a")
+    select
+        case x = slow.recv() then got = x
+        case timeout(1) then got = "too late"
+    assert_eq(got, "too late")
+
+@test
+fn groups_of_tasks()
+    let mut done = 0
+    task_group do
+        for i in 0..10 do
+            task do
+                sleep(10 - i)
+                done += 1
+    assert_eq(done, 10)
+    let failed = catch_panic(() => _failing_group())
+    assert_eq(failed, Err("a task of the group failed: one of them"))
+
+fn _failing_group()
+    task_group do
+        task do panic("one of them")
+        task do sleep(5)
+
+@test
+fn cancelled_tasks()
+    let mut reached = false
+    let t = task do
+        sleep(10000)
+        reached = true
+    sleep(1)
+    t.cancel()
+    assert_eq((catch_panic(() => t.join()).is_err(), reached, t.is_done()), (true, false, true))

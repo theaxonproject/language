@@ -1,0 +1,304 @@
+## The versions of AXON that a user has installed, for `axup`.
+##
+## Everything is below `~/.axon` (or AXON_DIR):
+##
+##     bin/                       links to the tools of the default toolchain
+##     toolchains/VERSION/        what the archive of a release contains
+##     targets/VERSION/TARGET/    interpreters for other systems
+##     toolchains.toml            which toolchains there are
+##
+## Releases are files on a server: archives, and a list of their checksums.
+use axstd.axon.bundle
+use axstd.axon.project
+use axstd.crypto
+use axstd.gzip
+use axstd.http.{ HttpClient }
+use axstd.io
+use axstd.process
+use axstd.runtime
+use axstd.semver.{ Version }
+use axstd.tar
+use axstd.time.{ Duration }
+use axstd.toml
+
+const DEFAULT_SERVER = "https://github.com/theaxonproject/language/releases"
+
+const TOOLS = ["axc", "axfmt", "axlint", "axbuild", "axpkg", "axls", "axrepl", "axup"]
+
+## The list of checksums of a release: lines like those of `sha256sum`.
+const CHECKSUMS = "SHA256SUMS"
+
+const _MAX_UNPACKED = 512 * 1024 * 1024
+
+## An archive for a system on the server.
+struct Release
+    version: str
+    target: str
+    file: str
+    checksum: str
+    url: str
+
+@shared
+struct Toolchains
+    dir: str
+    server: str
+    ## The name of the toolchain whose tools are in `bin/`, or "".
+    default: str = ""
+    ## The version for each name. Names are versions, or the channels `stable`
+    ## and `nightly`, whose versions change with updates.
+    installed: Map(str, str) = {}
+    say: fn(str) -> any
+
+impl Toolchains
+    ## Reads what is installed. The function gets messages about the progress.
+    fn open(say: fn(str) -> any = _ => none) -> Toolchains!str
+        let t = Toolchains{
+            dir: project.axon_dir(),
+            server: process.env("AXUP_SERVER").unwrap_or(DEFAULT_SERVER).trim_end("/"),
+            say: say,
+        }
+        if let Ok(text) = io.read_file(io.join(t.dir, "toolchains.toml")) then
+            let settings = try toml.parse(text).map_err(e => f"{t.dir}/toolchains.toml: {e}")
+            t.default = settings.get("default").unwrap_or("")
+            for (name, version) in settings.get("toolchains").unwrap_or({}) do
+                t.installed[name] = version
+        return Ok(t)
+
+    fn _save(self) -> void!str
+        try io.create_dir_all(self.dir)
+        let settings = { "default": self.default, "toolchains": self.installed }
+        try io.write_file_atomic(io.join(self.dir, "toolchains.toml"), toml.stringify(settings))
+        return Ok(())
+
+    ## The directory of a version.
+    fn home(self, version: str) -> str = io.join(self.dir, f"toolchains/{version}")
+
+    fn bin(self) -> str = io.join(self.dir, "bin")
+
+    ## The version that a name stands for, if it is installed.
+    fn version_of(self, name: str) -> str? = self.installed.get(name.trim_start("v"))
+
+    ## The interpreter of an installed toolchain.
+    fn executable(self, name: str) -> str!str
+        let version = try self
+            .version_of(name)
+            .ok_or(f"{name} is not installed; `axup install {name}` does that")
+        return Ok(io.join(self.home(version), f"bin/{_axon()}"))
+
+    fn _get(self, url: str) -> Vec(uint8)!str
+        let response = try HttpClient.new(
+            timeout: Some(Duration.from_secs(120)),
+        ).get(url) catch e then
+            return Err(f"cannot reach {self.server}: {e.message}")
+        if not response.is_success() then
+            return Err(f"{url}: {response.status} {response.status.reason()}")
+        return Ok(response.bytes)
+
+    ## Looks up the release that a name stands for: `stable`, `nightly`, or a
+    ## version.
+    fn release(self, name: str, target: str = "") -> Release!str
+        let target = if target == "" then runtime.target() else target
+        let place = match name do
+            case "stable" then "latest/download"
+            case "nightly" then "download/nightly"
+            case _ then
+                let version = try Version.parse(name.trim_start("v")).map_err(_ =>
+                    f"`{name}` is not a toolchain; there are `stable`, `nightly`, and versions such as `{runtime.version()}`")
+                f"download/v{version}"
+        let url = f"{self.server}/{place}"
+        let list = try self
+            ._get(f"{url}/{CHECKSUMS}")
+            .map_err(e => f"cannot find the release {name}\n  {e}")
+        let ending = f"-{target}.tar.gz"
+        for line in str.from_utf8_lossy(list).lines() do
+            let (checksum, file) = line.split_once(" ").unwrap_or(("", ""))
+            let file = file.trim_start(" *")
+            if not file.starts_with("axon-") or not file.ends_with(ending) then continue
+            let version = file[5..file.len() - ending.len()]
+            if Version.parse(version).is_err() then continue
+            return Ok(Release{
+                version: version,
+                target: target,
+                file: file,
+                checksum: checksum,
+                url: f"{url}/{file}",
+            })
+        return Err(f"the release {name} has nothing for {target}")
+
+    ## Downloads the archive of a release and checks it.
+    fn download(self, r: Release) -> Vec(uint8)!str
+        self.say(f"downloading {r.file}")
+        let data = try self._get(r.url)
+        if crypto.sha256_hex(data) != r.checksum then
+            return Err(f"{r.file} is damaged: its checksum is not the one in {CHECKSUMS}")
+        return Ok(data)
+
+    ## Installs the toolchain with a name, and returns its version. With `file`,
+    ## it comes from an archive that is there already.
+    fn install(self, name: str, file: str = "") -> str!str
+        let name = name.trim_start("v")
+        let mut version = ""
+        if file == "" then
+            let r = try self.release(name)
+            version = r.version
+            if not io.is_file(io.join(self.home(version), f"bin/{_axon()}")) then
+                try self._unpack(try self.download(r), version)
+        else
+            version = try self._unpack(try io.read_bytes(file), "")
+            if name != version and Version.parse(name).is_ok() then
+                return Err(f"{file} contains AXON {version}, not {name}")
+        self.installed[name] = version
+        try self._save()
+        if self.default == "" or self.default == name then try self.set_default(name)
+        try self._clean()
+        return Ok(version)
+
+    ## Unpacks a toolchain and tries it out before it gets its place.
+    fn _unpack(self, archive: Vec(uint8), version: str) -> str!str
+        let data = try gzip
+            .decompress(archive, _MAX_UNPACKED)
+            .map_err(e => f"the archive is damaged: {e}")
+        let place = io.join(self.dir, f"toolchains/.new-{process.pid()}")
+        try io.create_dir_all(place)
+        defer io.remove_all(place)
+        try tar.extract(data, place, strip: 1)
+        let axon = io.join(place, f"bin/{_axon()}")
+        if not io.is_file(axon) then return Err("the archive does not contain AXON")
+        let out = try process.Command.new(axon).arg("--version").output().map_err(e =>
+            f"this toolchain does not run on this computer: {e.message}")
+        let found = out.stdout.trim().split(" ").last().unwrap_or("")
+        if not out.success() or Version.parse(found).is_err() then
+            return Err(f"this toolchain does not run on this computer: {out.stderr.trim()}")
+        if version != "" and found != version then
+            return Err(f"the archive contains AXON {found}, not {version}")
+        for tool in TOOLS do try _link(io.join(place, f"bin/{tool}"), _axon(), axon)
+        let home = self.home(found)
+        if io.exists(home) then try _replace(home)
+        try io.rename(place, home)
+        return Ok(found)
+
+    ## Makes the tools of a toolchain those in `bin/`.
+    fn set_default(self, name: str) -> void!str
+        let name = name.trim_start("v")
+        let axon = try self.executable(name)
+        try io.create_dir_all(self.bin())
+        let from = f"../toolchains/{self.installed[name]}/bin/{_axon()}"
+        for tool in ["axon"].concat(TOOLS) do try _link(io.join(self.bin(), tool), from, axon)
+        self.default = name
+        return self._save()
+
+    fn uninstall(self, name: str) -> void!str
+        let name = name.trim_start("v")
+        if self.version_of(name) is none then return Err(f"{name} is not installed")
+        if name == self.default then
+            if self.installed.len() > 1 then
+                return Err(f"{name} is the default; choose another one first, with `axup default`")
+            for tool in ["axon"].concat(TOOLS) do
+                try _remove(io.join(self.bin(), _executable(tool)))
+            self.default = ""
+        self.installed.remove(name)
+        try self._save()
+        return self._clean()
+
+    ## Removes the versions that no name stands for any more, and the targets
+    ## that belong to them.
+    fn _clean(self) -> void!str
+        let used = self.installed.values()
+        for dir in ["toolchains", "targets"] do
+            let path = io.join(self.dir, dir)
+            for version in io.list_dir(path).unwrap_or([]) do
+                # the running AXON may have been installed in another way
+                let is_used = used.contains(version)
+                    or (dir == "targets" and version == runtime.version())
+                if not is_used and Version.parse(version).is_ok() then
+                    self.say(f"removing {dir}/{version}")
+                    try _replace(io.join(path, version))
+        return Ok(())
+
+    ## Installs the newest versions of the channels. Returns the names, the
+    ## versions before, and the versions now.
+    fn update(self) -> Vec((str, str, str))!str
+        let mut out: Vec((str, str, str)) = []
+        for name in self.installed.keys() do
+            if Version.parse(name).is_ok() then continue
+            let before = self.installed[name]
+            out.push((name, before, try self.install(name)))
+        return Ok(out)
+
+    # ------------------------------------------------------------ targets
+
+    ## The systems for which a version can compile, apart from its own.
+    fn targets(self, version: str) -> Vec(str)
+        let dir = io.join(self.dir, f"targets/{version}")
+        return io.list_dir(dir).unwrap_or([]).filter(t => project.TARGETS.contains(t))
+
+    ## Installs the interpreter for another system, which becomes a part of the
+    ## programs that are compiled for it.
+    fn add_target(self, target: str, version: str = "") -> void!str
+        let version = if version == "" then runtime.version() else version
+        if not project.TARGETS.contains(target) then
+            return Err(
+                f"there is no target `{target}`; the targets are {project.TARGETS.join(", ")}",
+            )
+        let r = try self.release(version, target)
+        let data = try gzip.decompress(try self.download(r), _MAX_UNPACKED)
+        let name = bundle.executable_name("axon", target)
+        for e in try tar.unpack(data) do
+            if e.kind == tar.EntryKind.File and e.name.ends_with(f"/bin/{name}") then
+                let path = io.join(self.dir, f"targets/{version}/{target}/{name}")
+                try io.create_dir_all(io.Path.new(path).parent().text)
+                try io.write_file(path, e.data)
+                try io.set_mode(path, 0o755)
+                return Ok(())
+        return Err(f"{r.file} does not contain AXON")
+
+    fn remove_target(self, target: str, version: str = "") -> void!str
+        let version = if version == "" then runtime.version() else version
+        let dir = io.join(self.dir, f"targets/{version}/{target}")
+        if not io.is_dir(dir) then return Err(f"the target {target} is not installed")
+        try io.remove_all(dir)
+        return Ok(())
+
+    ## Is `bin/` one of the directories in which the system looks for programs?
+    fn is_in_path(self) -> bool
+        let separator = if process.platform() == "windows" then ";" else ":"
+        let wanted = io.real_path(self.bin()).unwrap_or(self.bin())
+        return process
+            .env("PATH")
+            .unwrap_or("")
+            .split(separator)
+            .any(p => p != "" and io.real_path(p).unwrap_or(p) == wanted)
+
+## The file name of a program on this system.
+fn _executable(name: str) -> str = bundle.executable_name(name, runtime.target())
+
+fn _axon() -> str = _executable("axon")
+
+## Makes a tool out of the interpreter: a link to it, or a copy on Windows.
+fn _link(path: str, target: str, executable: str) -> void!str
+    let path = _executable(path)
+    try _remove(path)
+    if process.platform() == "windows" then
+        try io.copy(executable, path)
+    else
+        try io.symlink(target, path)
+    return Ok(())
+
+fn _remove(path: str) -> void!str
+    if not io.exists(path) and not io.is_symlink(path) then return Ok(())
+    if process.platform() != "windows" then
+        try io.remove_file(path)
+        return Ok(())
+    # Windows does not remove running programs, but they can get other names
+    let old = path + ".old"
+    let _ = io.remove_file(old)
+    try io.rename(path, old)
+    let _ = io.remove_file(old)
+    return Ok(())
+
+## Removes a directory, or moves it out of the way if a program in it is running.
+fn _replace(dir: str) -> void!str
+    if io.remove_all(dir).is_ok() then return Ok(())
+    let parent = io.Path.new(dir).parent().text
+    try io.rename(dir, io.join(parent, f".old-{process.pid()}-{io.Path.new(dir).file_name()}"))
+    return Ok(())

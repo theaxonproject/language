@@ -1,0 +1,166 @@
+## Explanations of all errors: what `axc explain E110` prints, and what
+## docs/errors.md is made from.
+use axstd.axon.ast
+use axstd.cli
+
+struct Explanation
+    code: str
+    ## What the message means, and what to do.
+    about: str
+    ## A program with the mistake, and the same program without it.
+    bad: str
+    good: str
+
+impl Explanation
+    fn title(self) -> str = ast.title(self.code)
+
+const ALL = [
+    Explanation{
+        code: "E001",
+        about: "The text of the program has something that is not a part of the language: a string without an end, an unknown escape sequence, a number with invalid digits, or bytes that are not UTF-8. Strings end on the line on which they begin; longer texts are written between three quotes.",
+        bad: "fn main()\n    println(\"Hello)\n",
+        good: "fn main()\n    println(\"Hello\")\n",
+    },
+    Explanation{
+        code: "E002",
+        about: "Blocks are indented by four spaces for every level. Tabs are not allowed, because they look different in every editor. `axfmt` can repair many files.",
+        bad: "fn main()\n  println(1)\n",
+        good: "fn main()\n    println(1)\n",
+    },
+    Explanation{
+        code: "E050",
+        about: "The text does not follow the grammar. The message says what was expected at the marked place; often, the mistake is a little before it. Every statement has a line of its own.",
+        bad: "fn main()\n    let = 5\n",
+        good: "fn main()\n    let x = 5\n    println(x)\n",
+    },
+    Explanation{
+        code: "E051",
+        about: "A keyword stands where a value is needed. Keywords such as `where` or `type` cannot be used as names, and a `try` needs parentheses when it is a part of a larger expression.",
+        bad: "fn main()\n    println(10 + try \"5\".parse(int) or 0)\n",
+        good: "fn main()\n    println(10 + (try \"5\".parse(int) or 0))\n",
+    },
+    Explanation{
+        code: "E052",
+        about: "After a line such as `if x then` or `fn f()`, a block with a deeper indentation has to follow. To do nothing, write `()`.",
+        bad: "fn main()\n    if 1 < 2 then\n    println(1)\n",
+        good: "fn main()\n    if 1 < 2 then\n        println(1)\n",
+    },
+    Explanation{
+        code: "E100",
+        about: "Nothing with this name is known here. It may be spelled differently, be defined in a block that has ended, or be in a module that has to be imported with `use`.",
+        bad: "fn main()\n    let count = 1\n    println(cuont)\n",
+        good: "fn main()\n    let count = 1\n    println(count)\n",
+    },
+    Explanation{
+        code: "E101",
+        about: "Two things of the same kind have the same name: functions of a module, methods of a type, fields, variants, or parameters. A variable may be defined again with `let`, though.",
+        bad: "fn area(r: float) -> float = 3.14 * r * r\nfn area(w: float, h: float) -> float = w * h\n\nfn main() = println(area(1.0))\n",
+        good: "fn circle_area(r: float) -> float = 3.14 * r * r\nfn area(w: float, h: float) -> float = w * h\n\nfn main() = println(circle_area(1.0), area(1.0, 2.0))\n",
+    },
+    Explanation{
+        code: "E102",
+        about: "There is no type or trait with this name, or something else has this name. Type parameters have to be declared: `fn first[T](items: Vec(T)) -> T?`.",
+        bad: "fn twice(x: integer) -> integer = 2 * x\n\nfn main() = println(twice(2))\n",
+        good: "fn twice(x: int) -> int = 2 * x\n\nfn main() = println(twice(2))\n",
+    },
+    Explanation{
+        code: "E103",
+        about: "The struct has no field with this name, or the enum has no such variant. If the value is an `Option` or a `Result`, get the value out of it first, for example with `if let Some(user) = found then`.",
+        bad: "struct User\n    name: str\n\nfn main()\n    let u = User{ name: \"ada\" }\n    println(u.nme)\n",
+        good: "struct User\n    name: str\n\nfn main()\n    let u = User{ name: \"ada\" }\n    println(u.name)\n",
+    },
+    Explanation{
+        code: "E104",
+        about: "The type of the value has no method with this name. `axc -e 'println(...)'` and the documentation of the standard library show what there is; editors list the methods after a dot.",
+        bad: "fn main() = println(\"hello\".length())\n",
+        good: "fn main() = println(\"hello\".len())\n",
+    },
+    Explanation{
+        code: "E110",
+        about: "A value has another type than the one needed at this place. Types are never converted silently, except that whole numbers in the text of a program can be used as `float`. Convert values with `x as float`, `x.to_string()`, or `text.parse(int)`.",
+        bad: "fn main()\n    let age: int = \"36\"\n    println(age)\n",
+        good: "fn main()\n    let age: int = \"36\".parse(int).unwrap()\n    println(age)\n",
+    },
+    Explanation{
+        code: "E111",
+        about: "A function, a struct, a variant, or a generic type got too many or too few arguments, or an argument with a name it does not know. Optional parameters are those with a default value.",
+        bad: "fn greet(name: str, greeting: str = \"Hello\") = println(greeting, name)\n\nfn main() = greet()\n",
+        good: "fn greet(name: str, greeting: str = \"Hello\") = println(greeting, name)\n\nfn main() = greet(\"Ada\")\n",
+    },
+    Explanation{
+        code: "E112",
+        about: "A `match` has to say what happens for every possible value. The message lists what is missing; `case _ then` stands for everything else.",
+        bad: "fn name(ok: bool?) -> str = match ok do\n    case Some(true) then \"yes\"\n    case Some(false) then \"no\"\n\nfn main() = println(name(none))\n",
+        good: "fn name(ok: bool?) -> str = match ok do\n    case Some(true) then \"yes\"\n    case Some(false) then \"no\"\n    case None then \"unknown\"\n\nfn main() = println(name(none))\n",
+    },
+    Explanation{
+        code: "E120",
+        about: "The program has neither a `main` function nor statements outside of functions, so there is nothing to run.",
+        bad: "fn start()\n    println(\"Hello\")\n",
+        good: "fn main()\n    println(\"Hello\")\n",
+    },
+    Explanation{
+        code: "E121",
+        about: "A function without a return type cannot return a value. Declare the type after `->`.",
+        bad: "fn twice(x: int)\n    return 2 * x\n\nfn main() = twice(2)\n",
+        good: "fn twice(x: int) -> int\n    return 2 * x\n\nfn main() = println(twice(2))\n",
+    },
+    Explanation{
+        code: "E122",
+        about: "Variables, parameters, and `self` only change if they are declared with `mut`. That holds for a new value as well as for changes inside, such as `items.push(1)`.",
+        bad: "fn main()\n    let total = 0\n    total += 5\n    println(total)\n",
+        good: "fn main()\n    let mut total = 0\n    total += 5\n    println(total)\n",
+    },
+    Explanation{
+        code: "E123",
+        about: "The function declares a result, but it can come to its end without one. Often, only one branch of an `if` returns something.",
+        bad: "fn sign(x: int) -> int\n    if x < 0 then\n        return -1\n\nfn main() = println(sign(2))\n",
+        good: "fn sign(x: int) -> int\n    if x < 0 then\n        return -1\n    return 1\n\nfn main() = println(sign(2))\n",
+    },
+    Explanation{
+        code: "E124",
+        about: "The block after `catch` of a `try` has no value to go on with, so it has to leave the function or the loop: with `return`, `break`, `continue`, or `panic`. To go on with another value, use `try x or value`.",
+        bad: "fn main()\n    let n = try \"x\".parse(int) catch e then\n        println(e)\n    println(n)\n",
+        good: "fn main()\n    let n = try \"x\".parse(int) catch e then\n        println(e)\n        return\n    println(n)\n",
+    },
+    Explanation{
+        code: "E125",
+        about: "`break` and `continue` belong to a loop in the same function. A closure and a task are functions of their own.",
+        bad: "fn main()\n    if 1 < 2 then break\n",
+        good: "fn main()\n    loop do\n        if 1 < 2 then break\n",
+    },
+    Explanation{
+        code: "E126",
+        about: "`impl Type as Trait` has to have every method of the trait that comes without a body, with the same parameters and the same result.",
+        bad: "trait Shape\n    fn area(self) -> float\n\nstruct Square\n    side: float\n\nimpl Square as Shape\n    fn size(self) -> float = self.side\n\nfn main() = println(Square{ side: 2.0 }.size())\n",
+        good: "trait Shape\n    fn area(self) -> float\n\nstruct Square\n    side: float\n\nimpl Square as Shape\n    fn area(self) -> float = self.side * self.side\n\nfn main() = println(Square{ side: 2.0 }.area())\n",
+    },
+    Explanation{
+        code: "E200",
+        about: "The module or the thing in it that `use` names does not exist. `use shapes.circle` looks for shapes/circle.ax next to the program, then in the packages of axon.toml; the modules of the standard library begin with `axstd.`.",
+        bad: "use axstd.jason\n\nfn main() = println(jason.stringify([1]))\n",
+        good: "use axstd.json\n\nfn main() = println(json.stringify([1]))\n",
+    },
+    Explanation{
+        code: "E800",
+        about: "The program is correct, but goes beyond a limit of the interpreter: a function has more than 200 parameters or far too much code, or a function in C has a type that cannot be passed on.",
+        bad: "extern \"C\"\n    fn puts(names: Vec(str)) -> int32\n\nfn main() = println(puts([\"a\"]))\n",
+        good: "extern \"C\"\n    fn puts(name: str) -> int32\n\nfn main() = println(puts(\"a\"))\n",
+    },
+]
+
+## The explanation of an error, such as "E110".
+fn find(code: str) -> Explanation? = ALL.find(e => e.code == code.to_upper())
+
+## An explanation as it is shown on the command line.
+fn show(code: str, title: str, about: str, bad: str, good: str, color: bool) -> str
+    let head = if color then cli.style(code, "bold") else code
+    return f"{head}: {title}\n\n{about.wrap(80).join("\n")}\n\nNot like this:\n\n{bad.trim_end().indent("    ")}\n\nBut like this:\n\n{good.trim_end().indent("    ")}\n"
+
+## All explanations as a page in Markdown.
+fn page() -> str
+    let mut out = "# Errors\n\n`axc explain E110` shows the explanation of an error on the command line.\nThis page is made from `lib/axon/errors.ax` by `axc explain --markdown`.\n"
+    for e in ALL do
+        out += f"\n## {e.code}: {e.title()}\n\n{e.about.wrap(80).join("\n")}\n\n"
+        out += f"```axon\n{e.bad}```\n\nCorrect:\n\n```axon\n{e.good}```\n"
+    return out

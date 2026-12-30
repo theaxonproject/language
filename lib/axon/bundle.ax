@@ -1,0 +1,94 @@
+## Turning programs into executables, for `axc compile` and `axbuild build`.
+##
+## The executable is a copy of the interpreter with the program at its end, so
+## it runs on systems without AXON. The interpreter of another system makes an
+## executable for that system.
+use axstd.axon.check.{ Report }
+use axstd.axon.project
+use axstd.axon.types.{ Module }
+use axstd.io
+use axstd.runtime
+
+fn _number(out: mut ref Vec(uint8), n: int)
+    for shift in [0, 8, 16, 24] do out.push((n >> shift & 255) as uint8)
+
+fn _file(out: mut ref Vec(uint8), path: str, data: any)
+    let name = path.bytes()
+    _number(out, name.len())
+    out.extend(name)
+    let bytes = if type_of(data) == str then data.bytes() else data
+    _number(out, bytes.len())
+    out.extend(bytes)
+
+## The paths of the modules inside of the executable: relative to the closest
+## directory that contains all of them.
+fn _inner_paths(modules: Vec(Module)) -> Vec(str)
+    # links are kept as they are, because packages can be links to directories
+    let here = io.real_path(".").unwrap_or(".")
+    let paths = modules.map(m => io.Path.new(io.join(here, m.path)).normalize().components())
+    let mut common = 0
+    while paths.all(p => p.len() > common + 1 and p[common] == paths[0][common]) do common += 1
+    return paths.map(p => p.skip(common).join("/"))
+
+## Writes an executable for a program that has been checked. `interpreter` is
+## the path of the interpreter that becomes part of it.
+fn write(report: Report, output: str, release: bool = false, interpreter: str = "") -> int!str
+    let interpreter = if interpreter == "" then runtime.executable() else interpreter
+    if interpreter == runtime.executable() and runtime.embedded_count() == 0 then
+        return Err("this development build of the interpreter does not contain the standard library; use the one that `make` builds")
+    let mut data: Vec(uint8) = []
+    let inner = _inner_paths(report.modules)
+    _file(mut ref data, "main", inner[0])
+    if release then _file(mut ref data, "release", "")
+    for (m, path) in report.modules.zip(inner) do
+        _file(mut ref data, path, m.text)
+        let mut hints: Vec(uint8) = []
+        for (start, end, code) in m.hints.sort_by((a, b) =>
+            if a.0 != b.0 then a.0 - b.0 else a.1 - b.1) do
+            _number(mut ref hints, start)
+            _number(mut ref hints, end)
+            _number(mut ref hints, code)
+        if not hints.is_empty() then _file(mut ref data, path + "#hints", hints)
+    # modules are also looked for in the `src` directory of a project
+    for dir in inner
+            .filter(p => p.starts_with("src/") or p.contains("/src/"))
+            .map(p => p[0..p.find("src/").unwrap()])
+            .unique() do
+        _file(mut ref data, dir + "axon.toml", "")
+    let size = data.len()
+    _number(mut ref data, size)
+    data.extend("AXBUNDLE".bytes())
+    let mut program = try io.read_bytes(interpreter)
+    program.extend(data)
+    let parent = io.Path.new(output).parent().text
+    if parent != "." then try io.create_dir_all(parent)
+    # write to a new file, as the old executable may be running
+    let temporary = f"{output}.new"
+    try io.write_file(temporary, program)
+    try io.set_mode(temporary, 0o755)
+    try io.rename(temporary, output)
+    return Ok(program.len())
+
+## The name of the executable for a target: Windows wants it to end with ".exe".
+fn executable_name(path: str, target: str) -> str
+    return if target.contains("windows") and not path.to_lower().ends_with(".exe") then
+        path + ".exe"
+    else
+        path
+
+## The interpreter for a target. Those for other systems are installed with
+## `axup target add`.
+fn interpreter_for(target: str) -> str!str
+    if target == "" or target == runtime.target() then return Ok(runtime.executable())
+    if not project.TARGETS.contains(target) then
+        return Err(f"there is no target `{target}`; the targets are {project.TARGETS.join(", ")}")
+    let path = io.join(
+        project.axon_dir(), executable_name(f"targets/{runtime.version()}/{target}/axon", target),
+    )
+    if not io.is_file(path) then
+        return Err(f"the target `{target}` is not installed; `axup target add {target}` does that")
+    return Ok(path)
+
+## A number of bytes, for people.
+fn size_text(bytes: int) -> str
+    return if bytes < 1000000 then f"{max(bytes / 1000, 1)} kB" else f"{bytes / 1000000.0:.1f} MB"

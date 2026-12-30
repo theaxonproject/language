@@ -1,0 +1,78 @@
+use axstd.collections.{ Set }
+use axstd.json
+use axstd.json.{ Json }
+use axstd.serde.{ Deserialize, Serialize }
+
+enum Color
+    Red
+    Rgb(int, int, int)
+    Named(name: str, alpha: float)
+    One(str)
+
+@derive(Json)
+struct Server
+    host: str
+    port: uint16 = 80
+    tags: Vec(str) = []
+    color: Color?
+    weights: Map(str, float) = {}
+
+struct Temp
+    celsius: float
+
+impl Temp as Serialize
+    fn serialize(self) -> any = f"{self.celsius}C"
+
+impl Temp as Deserialize
+    fn deserialize(data: any) -> Temp!str
+        let n = try data.trim_end("C").parse(float)
+        return Ok(Temp{ celsius: n })
+
+fn main()
+    let text = "{\"host\": \"a\\u00e9\\ud83d\\ude00\\n\", \"port\": 8080, \"tags\": [\"x\", \"y\"], \"color\": {\"Rgb\": [1, 2, 3]}, \"weights\": {\"a\": 1, \"b\": 2.5}}"
+    println(json.parse(text))
+    let s = json.parse_as(Server)(text)
+    println(s)
+    println(json.stringify(s.unwrap()))
+    println(json.stringify(s.unwrap(), indent: 2))
+    println(json.parse_as(Server)("{\"host\": \"h\"}"))
+    println(json.parse_as(Server)("{\"port\": 5}"))
+    println(json.parse_as(Server)("{\"host\": \"h\", \"port\": 70000}"))
+    println(json.parse_as(Server)("{\"host\": \"h\", \"tags\": [\"a\", 5]}"))
+    println(json.parse_as(Server)("{\"host\": \"h\", \"color\": \"Blue\"}"))
+    println(
+        json.parse_as(Server)(
+            "{\"host\": \"h\", \"color\": {\"Named\": {\"name\": \"n\", \"alpha\": 1}}}",
+        ),
+    )
+    println(
+        json.parse_as(Vec(Color))(
+            "[\"Red\", {\"One\": \"x\"}, {\"Named\": {\"name\": \"n\", \"alpha\": 0.5}}]",
+        ),
+    )
+    println(json.stringify([Red, Rgb(1, 2, 3), Color.Named("n", 0.5), Color.One("x")]))
+    println(
+        json.stringify((1, "a", none, Some(3), 1.5, true, Temp{ celsius: 3.5 })),
+        json.parse_as(Temp)("\"4.25C\""),
+    )
+    println(
+        json.stringify(Set.new([1, 2])),
+        json.parse_as(Set(int))("[1, 2, 2]"),
+        json.parse_as((int, str))("[1, \"x\"]"),
+    )
+    println(json.stringify({ 1: "a", 2: "b" }), json.parse_as(Map(int, str))("{\"1\": \"a\"}"))
+    for bad in [
+        "", "{", "[1,]", "{\"a\" 1}", "01", "1.", "tru", "\"abc", "\"\\x\"", "[1] 2", "{'a': 1}",
+        "-", "\"a\nb\"", "nul", "1e", "[é]",
+    ] do
+        println(json.parse(bad))
+    println(json.parse("[1e3, -0, -0.5, 1E-2, 12345678901234567890, 123456789012345678901]"))
+    println(
+        json.stringify("tab\t \"q\" \\ \x01 é"),
+        json.stringify([]),
+        json.stringify({}, indent: 2),
+        json.stringify([[], {}], indent: 1),
+    )
+    println(
+        Server.from_json(json.parse(text).unwrap()).map(s => s.port), s.unwrap().to_json().len(),
+    )

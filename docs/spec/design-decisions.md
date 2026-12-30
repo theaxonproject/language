@@ -1,42 +1,69 @@
-# AXON Design Decisions
+# Design Decisions
 
-## Readable Blocks
+## An interpreter in C, and everything else in AXON
 
-AXON uses indentation and block-opening words because they make the nesting
-structure visible without punctuation density. Blocks require both a keyword and
-indentation so accidental indentation does not silently change meaning.
+The interpreter in `src/` reads programs, turns them into bytecode, and runs
+them. It depends on nothing but a C compiler and the C library. Everything that
+can be written in AXON is written in AXON: the standard library, the type
+checker, the formatter, the linter, the package manager, the language server, and
+the tests. This keeps the part small in which mistakes crash, and makes AXON its
+own largest user: what is missing or slow shows up at once.
 
-## Errors as Values
+CPython works in the same way. Like there, programs start at once and run
+everywhere, but computations take longer than in compiled languages.
 
-Exceptions hide control flow and allocation. AXON uses `T!E` result values so
-fallibility appears in function signatures and propagates explicitly through
-`try`.
+## Types are checked before a program runs
 
-## No Implicit Allocation
+Types find mistakes early, serve as documentation, and let editors help. The
+checker is a program of its own that the interpreter does not depend on:
+the interpreter knows the types of all values at run time and checks operations
+itself. A mistake in the checker can therefore let a wrong program start, but
+cannot make it read wrong memory. `any` marks the places where types are only
+known at run time.
 
-Operations that allocate are library calls or constructors. String interpolation
-allocates a new string and is documented as such. Slices, borrows, and iterators
-do not allocate.
+## Blocks with indentation and words
 
-## Hybrid Ownership
+Indentation shows the structure of a program anyway, so braces would repeat it.
+A block also needs a word in front of it, such as `do`, `then`, or `=`: wrong
+indentation is an error instead of changing the meaning. One level always is four
+spaces, so that programs look the same everywhere.
 
-Move semantics and compile-time borrows provide predictable memory safety.
-Reference counting is opt-in for data structures where single ownership is not
-natural. This keeps common code deterministic while allowing practical graph and
-callback patterns.
+## Errors are values
 
-## Monomorphized Generics
+Exceptions can come from every call, which nobody sees. With `T!E`, the type of a
+function says that it can fail, and `try` marks each place where a failure is
+passed on. Panics are for mistakes in programs, which no caller can handle in a
+sensible way.
 
-Generic functions compile to specialized machine code. This avoids hidden
-runtime dispatch and enables optimization across abstraction boundaries.
+## Automatic memory, visible changes
 
-## Explicit Traits
+A garbage collector releases memory. Ownership and borrowing, as earlier drafts
+of this language had planned, prevent more mistakes at compile time, but make
+ordinary programs harder to write, and pay off most in languages that compile to
+machine code.
 
-Types implement traits explicitly. This prevents accidental API conformance and
-makes public interfaces stable under refactoring.
+Two ideas of them stay, because they help readers: variables do not change
+without `mut`, and a call shows with `mut ref` that it can change a variable.
 
-## Toolchain as Language
+## Lists, maps, and structs are shared
 
-The formatter, linter, package manager, build system, and language server share
-one parser and one semantic model. A program accepted by one tool must be
-understood identically by every other AXON tool.
+Assignments and calls do not copy them, so they are always fast, and no program
+is slow because of an invisible copy. `clone` copies where it is needed.
+
+## Traits are declared
+
+A type has a trait only if an `impl` block says so, not because it happens to have
+methods with the right names. Changing a method then causes an error where the
+promise was made.
+
+## Tasks take turns
+
+Tasks are cheap, and only wait themselves when they wait for the network, a file,
+or a time. They run on one thread of the system, so that values can be shared
+without crashes and without locks around every access. The price is that a program
+does not use several processors by itself; for that, there are processes.
+
+## Tools with one mind
+
+All tools are in one program and use the same parser and checker. There is one
+format for programs, and one way to build and test, without configuration.

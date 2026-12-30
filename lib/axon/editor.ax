@@ -1,0 +1,921 @@
+## What editors want to know about a program: where names are declared and used,
+## what could come next, and what something means. `axls` answers its questions
+## with this module; positions are byte offsets here.
+use axstd.axon.ast
+use axstd.axon.ast.{ Diagnostic, Kind, Node }
+use axstd.axon.check
+use axstd.axon.check.{ Report }
+use axstd.axon.complete
+use axstd.axon.complete.{ Candidate, place_of }
+use axstd.axon.docs
+use axstd.axon.lint
+use axstd.axon.modules
+use axstd.axon.types
+use axstd.axon.types.{ Decl, Member, Module, Tk, Type }
+use axstd.io
+use axstd.runtime
+
+## Stands for the name that is being typed, which may be empty.
+const PLACEHOLDER = "axls_cursor__"
+
+## A name in a text, together with its declaration.
+struct Mark
+    start: int
+    end: int
+    ## The declaration, and the module that it is in. For named arguments the
+    ## module is not known.
+    node: Node
+    module: any = none
+    ## The type of a variable, or none.
+    of: any = none
+    is_declaration: bool = false
+
+struct Symbol
+    name: str
+    node: Node
+    start: int
+    end: int
+    members: Vec(Symbol)
+
+## A change of a text.
+struct Edit
+    path: str
+    start: int
+    end: int
+    text: str
+
+struct SignatureHelp
+    signature: str
+    doc: str
+    parameters: Vec(str)
+    ## The parameter that is being typed; -1 if there are too many.
+    current: int
+
+## Everything about a program at one moment.
+struct Analysis
+    report: Report
+    marks: Map(str, Vec(Mark)) = {}
+
+## Looks at files and at everything that they import. `texts` has the texts of
+## files that are not saved.
+fn analyze(paths: Vec(str), texts: Map(str, str) = {}) -> Analysis
+    return Analysis{ report: check.check_files(paths, texts, true) }
+
+impl Analysis
+    fn module(self, path: str) -> Module? = self.report.modules.find(m => m.path == path)
+
+    # ------------------------------------------------------------ names
+
+    ## All names in a module that have a declaration, in the order of the text.
+    fn marks_of(mut self, m: Module) -> Vec(Mark)
+        if let Some(found) = self.marks.get(m.path) then return found
+        let mut finder = _MarkFinder{ module: m }
+        finder.declarations(m.tree, true)
+        for note in self.report.notes.get(m.path).unwrap_or([]) do
+            if note.node is none then continue
+            if finder.globals.any(g => same(g, note.node)) then
+                finder.found[(note.start, note.end, false)].of = note.of
+                continue
+            finder.add(Mark{
+                start: note.start, end: note.end, node: note.node, module: note.module, of: note.of,
+            })
+        finder.types(m.tree, [])
+        let found = finder.found.values().sort_by((a, b) => a.start - b.start)
+        self.marks[m.path] = found
+        return found
+
+    ## The name at a position.
+    fn mark_at(mut self, path: str, at: int) -> Mark?
+        let m = try self.module(path)
+        return self.marks_of(m)
+            .filter(x => x.start <= at and at <= x.end)
+            .min_by_key(x => x.end - x.start)
+
+    fn _home(self, x: Mark) -> Module?
+        if x.module is not none then return Some(x.module)
+        for m in self.report.modules.concat(modules.loaded()) do
+            if _contains(m.tree, x.node) then return Some(m)
+        return none
+
+    ## The module and the position of the declaration of the name at a position.
+    fn definition(mut self, path: str, at: int) -> (Module, int, int)?
+        let m = try self.module(path)
+        let x = try self.mark_at(path, at)
+        let home = try self._home(x)
+        if x.node.kind == Kind.Module then return Some((home, 0, 0))
+        let (start, end) = ast.name_range(home.text, x.node, _name_of(x, m)).unwrap_or(
+            (x.node.pos, x.node.pos),
+        )
+        return Some((home, start, end))
+
+    ## All places where the same thing is named as at a position.
+    fn uses(mut self, path: str, at: int) -> Vec((Module, Mark))
+        let x = match self.mark_at(path, at) do
+            case Some(x) then x
+            case None then return []
+        let name = _name_of(x, self.module(path).unwrap())
+        let nodes = self._relatives(x.node)
+        let mut out: Vec((Module, Mark)) = []
+        for m in self.report.modules do
+            for other in self.marks_of(m) do
+                if not nodes.any(n => same(n, other.node)) then continue
+                # `let (a, b) = ...` declares several names
+                if x.node.kind == Kind.Let and m.text[other.start..other.end] != name then continue
+                out.push((m, other))
+        return out
+
+    ## A method that belongs to a trait has the same name in all types with
+    ## this trait.
+    fn _relatives(self, node: Node) -> Vec(Node)
+        let mut out = [node]
+        if node.kind != Kind.Fn then return out
+        let mut seen = 0
+        while seen < out.len() do
+            seen = out.len()
+            for m in self.report.modules do
+                for o in m.owners do
+                    for i in o.decl.traits do
+                        match (
+                            o.decl.members.get(node.name), i.trait_type.members.get(node.name),
+                        ) do
+                            case (Some(Member.Method(a)), Some(Member.Method(b))) then
+                                let first = out.any(n => same(n, a.node))
+                                let second = out.any(n => same(n, b.node))
+                                if first and not second then out.push(b.node)
+                                if second and not first then out.push(a.node)
+                            case _ then ()
+        return out
+
+    ## The changes that give a new name to what is at a position.
+    fn rename(mut self, path: str, at: int, new_name: str) -> Vec(Edit)!str
+        let x = try self.mark_at(path, at).ok_or("there is no name here")
+        if x.node.kind == Kind.Module then return Err("modules are renamed by renaming their files")
+        let home = try self._home(x).ok_or("this name cannot be changed")
+        if home.is_std
+                or home.path.contains("/.axon/packages/")
+                or home.path.contains("/vendor/") then
+            return Err("this name does not belong to the project")
+        let (tokens, _) = ast.tokenize(new_name)
+        if tokens.is_empty() or tokens[0] != ("name", 0, new_name.len()) then
+            return Err(f"`{new_name}` is not a name")
+        let old = _name_of(x, self.module(path).unwrap())
+        if old == new_name then return Ok([])
+        let mut edits: Vec(Edit) = []
+        for (m, other) in self.uses(path, at) do
+            let text = m.text[other.start..other.end]
+            if text != old then continue # an alias
+            # `Point{ x }` is short for `Point{ x: x }`
+            let new = match _short_field(m.tree, other.start) do
+                case Some(field) if field.end == other.end then
+                    if x.node.kind == Kind.FieldDef then
+                        f"{new_name}: {old}"
+                    else
+                        f"{old}: {new_name}"
+                case _ then new_name
+            if not edits.any(e => e.path == m.path and e.start == other.start) then
+                edits.push(Edit{ path: m.path, start: other.start, end: other.end, text: new })
+        # would the name be mixed up with another one?
+        let before = self.report.found().count(f => f.1.is_error())
+        let after = analyze(self.report.modules.map(m => m.path), self._changed(edits))
+        if after.report.found().count(f => f.1.is_error()) > before then
+            return Err(f"`{new_name}` is used for something else already")
+        return Ok(edits)
+
+    fn _changed(self, edits: Vec(Edit)) -> Map(str, str)
+        let mut texts: Map(str, str) = {}
+        for m in self.report.modules do
+            let mine = edits.filter(e => e.path == m.path)
+            texts[m.path] = apply(m.text, mine)
+        return texts
+
+    # ------------------------------------------------------------ explanations
+
+    ## A description of what is at a position, in Markdown, and the range of the
+    ## text that it is about.
+    fn hover(mut self, path: str, at: int) -> (str, int, int)?
+        let m = try self.module(path)
+        if let Some(x) = self.mark_at(path, at) then
+            let home = self._home(x)
+            let doc = if home is none then "" else _doc_of(home.unwrap(), x.node)
+            return Some((
+                _code(self.describe(x, m)) + (if doc == "" then "" else "\n\n" + doc),
+                x.start,
+                x.end,
+            ))
+        # the type of the expression
+        let note = try self.report.notes
+            .get(path)
+            .unwrap_or([])
+            .filter(n => n.start <= at and at < n.end)
+            .min_by_key(n => n.end - n.start)
+        if types.prune(note.of).is_unknown() then return none
+        return Some((_code(types.show(note.of)), note.start, note.end))
+
+    ## A name with its type, or the signature of a function.
+    fn describe(self, x: Mark, m: Module) -> str
+        let name = _name_of(x, m)
+        let of = if x.of is none then "" else f": {types.show(x.of)}"
+        let home = self._home(x)
+        return match x.node.kind do
+            case Kind.Module if home is not none then f"module {home.unwrap().name}"
+            case Kind.Fn | Kind.Struct | Kind.Enum | Kind.Trait | Kind.Alias | Kind.Variant if home is not none then
+                docs.signature(home.unwrap().text, x.node)
+            case Kind.FieldDef then f"{name}{of}"
+            case Kind.Const then f"const {name}{of}"
+            case Kind.TParam then f"{name} (type parameter)"
+            case Kind.Param then f"{name}{of}"
+            case _ then f"let {name}{of}"
+
+    # ------------------------------------------------------------ overviews
+
+    fn symbols(self, path: str) -> Vec(Symbol) = match self.module(path) do
+        case Some(m) then _symbols(m, m.tree.list)
+        case None then []
+
+    ## Types that are not written in the text, and where to show them.
+    fn hints(mut self, path: str) -> Vec((int, str))
+        let m = match self.module(path) do
+            case Some(m) then m
+            case None then return []
+        let marks = self.marks_of(m)
+        let mut out: Vec((int, str)) = []
+        for n in all_nodes(m.tree) do
+            let names = match n.kind do
+                case Kind.Let if not n.b.exists() and not _is_obvious(n.c) then _bindings(n.a)
+                case Kind.For then _bindings(n.a)
+                case Kind.Fn if n.has(ast.LAMBDA) then n.list.filter(p => not p.a.exists())
+                case _ then []
+            for name in names do
+                if name.name.starts_with("_") then continue
+                let x = marks.find(x =>
+                    x.start >= name.pos and x.end <= name.end and x.of is not none)
+                if x is none or not _is_known(x.unwrap().of) then continue
+                let shown = types.show(x.unwrap().of)
+                if shown.len() <= 40 then out.push((x.unwrap().end, f": {shown}"))
+        return out
+
+    ## The functions that a function is called from, with the places of the
+    ## calls, or the ones that it calls.
+    fn calls(mut self, node: Node, incoming: bool) -> Vec((Module, Node, Vec((int, int))))
+        let mut out: Vec((Module, Node, Vec((int, int)))) = []
+        for m in self.report.modules do
+            for x in self.marks_of(m) do
+                if x.is_declaration or x.node.kind != Kind.Fn then continue
+                let outer = match _function_at(m.tree, x.start) do
+                    case Some(f) then f
+                    case None then continue
+                let (module, other) = if incoming then (Some(m), outer) else (self._home(x), x.node)
+                if not same(if incoming then x.node else outer, node) or module is none then
+                    continue
+                match out.find(e => same(e.1, other)) do
+                    case Some(e) then e.2.push((x.start, x.end))
+                    case None then out.push((module.unwrap(), other, [(x.start, x.end)]))
+        return out
+
+# ---------------------------------------------------------------- collecting names
+
+struct _MarkFinder
+    module: Module
+    ## By position. In `Point{ x }`, there are a field and a variable at the same
+    ## place.
+    found: Map((int, int, bool), Mark) = {}
+    ## The patterns of variables of the module, which count as one declaration.
+    globals: Vec(Node) = []
+
+impl _MarkFinder
+    fn add(mut self, x: Mark)
+        let key = (x.start, x.end, x.node.kind == Kind.FieldDef)
+        match self.found.get(key) do
+            # the type may only be known for one of them
+            case Some(mut old) then if old.of is none then old.of = x.of
+            case None then self.found[key] = x
+
+    fn declare(mut self, node: Node, name: str)
+        if let Some((start, end)) = ast.name_range(self.module.text, node, name) then
+            self.add(Mark{
+                start: start,
+                end: end,
+                node: node,
+                module: self.module,
+                is_declaration: true,
+            })
+
+    fn declarations(mut self, n: Node, is_global: bool)
+        for item in n.children() do
+            match item.kind do
+                case Kind.Struct | Kind.Enum | Kind.Trait | Kind.Alias | Kind.Const | Kind.Variant | Kind.FieldDef | Kind.TParam | Kind.Param then
+                    self.declare(item, item.name)
+                case Kind.Fn if not item.has(ast.LAMBDA) then self.declare(item, item.name)
+                case Kind.Let if is_global then
+                    for b in _bindings(item.a) do
+                        self.globals.push(b)
+                        self.add(Mark{
+                            start: b.pos,
+                            end: b.pos + b.name.len(),
+                            node: item,
+                            module: self.module,
+                            is_declaration: true,
+                        })
+                case Kind.PBind | Kind.PRest if not self.globals.any(g => same(g, item)) then
+                    self.declare(item, item.name)
+                case Kind.With | Kind.Try then self.declare(item, item.name)
+                case Kind.Use then self.import(item)
+                case _ then ()
+            self.declarations(item, false)
+
+    fn import(mut self, n: Node)
+        let last = n.list.last().unwrap()
+        let known = self.module.names
+        if n.a.exists() then
+            for item in n.a.list do
+                let name = if item.a.exists() then item.a.name else item.name
+                self.link(item.pos, item.pos + item.name.len(), known.get(name))
+                if item.a.exists() then self.link(item.a.pos, item.a.end, known.get(name))
+            for i in self.module.imports do
+                if i.name == n.list.map(p => p.name).join(".").strip_prefix("axstd.").unwrap_or(last.name) then
+                    self.link(last.pos, last.end, Some(Decl.Namespace(i)))
+            return
+        self.link(last.pos, last.end, known.get(if n.name != "" then n.name else last.name))
+
+    fn link(mut self, start: int, end: int, d: Decl?)
+        if let Some((module, node)) = d.and_then(place_of) then
+            self.add(Mark{ start: start, end: end, node: node, module: module })
+
+    ## The names in types; the type checker does not note them down. `hidden`
+    ## are the type parameters of what is around the node.
+    fn types(mut self, n: Node, hidden: Vec(Node))
+        let mut hidden = hidden
+        for g in [n.a, n.c] do
+            if g.kind == Kind.Generics then hidden = hidden.concat(g.list)
+        if n.kind == Kind.TName then
+            let start = if n.a.exists() then n.a.end + 1 else n.pos
+            let found = if n.a.exists() then
+                self.qualified(n)
+            else
+                self.module.lookup(n.name)
+            match hidden.find(p => p.name == n.name) do
+                case Some(p) if not n.a.exists() then
+                    self.add(Mark{
+                        start: start,
+                        end: start + n.name.len(),
+                        node: p,
+                        module: self.module,
+                    })
+                case _ then self.link(start, start + n.name.len(), found)
+        for item in n.children() do self.types(item, hidden)
+
+    fn qualified(mut self, n: Node) -> Decl?
+        let mut at = n.a.pos
+        let mut d: Decl? = none
+        for part in self.module.text[n.a.pos..n.a.end].split(".") do
+            d = match d do
+                case None then self.module.lookup(part)
+                case Some(Decl.Namespace(m)) then m.names.get(part)
+                case _ then none
+            self.link(at, at + part.len(), d)
+            at += part.len() + 1
+        return match d do
+            case Some(Decl.Namespace(m)) then m.names.get(n.name)
+            case _ then none
+
+fn _name_of(x: Mark, m: Module) -> str =
+    if x.node.name != "" and x.node.kind != Kind.Let then x.node.name else m.text[x.start..x.end]
+
+## A node and everything below it.
+fn all_nodes(n: Node) -> Vec(Node)
+    let mut out = [n]
+    let mut at = 0
+    while at < out.len() do
+        out.extend(out[at].children())
+        at += 1
+    return out
+
+fn _contains(tree: Node, node: Node) -> bool
+    if same(tree, node) then return true
+    return tree.children().any(c => c.pos <= node.pos and node.end <= c.end and _contains(c, node))
+
+## The variables in a pattern.
+fn _bindings(pattern: Node) -> Vec(Node) =
+    all_nodes(pattern).filter(n => (n.kind == Kind.PBind or n.kind == Kind.PRest) and n.name != "")
+
+fn _short_field(tree: Node, at: int) -> Node? =
+    _path_to(tree, at).find(n => n.kind == Kind.Named and n.has(ast.SHORT) and n.pos == at)
+
+## The nodes that contain a position, from the outside to the inside.
+fn _path_to(tree: Node, at: int) -> Vec(Node)
+    let mut out: Vec(Node) = []
+    let mut n = tree
+    loop do
+        out.push(n)
+        match n.children().filter(c => c.pos <= at and at <= c.end).last() do
+            case Some(inner) then n = inner
+            case None then return out
+
+fn _function_at(tree: Node, at: int) -> Node? =
+    _path_to(tree, at).reverse().find(n => n.kind == Kind.Fn and not n.has(ast.LAMBDA))
+
+fn _is_known(t: Type) -> bool
+    let t = types.prune(t)
+    return not t.is_unknown() and not types.show(t).contains("_") and t.kind != Tk.Never
+
+## Is the type of a value obvious to a reader?
+fn _is_obvious(n: Node) -> bool
+    return match n.kind do
+        case Kind.Int | Kind.Float | Kind.Str | Kind.Fstr | Kind.Bool | Kind.Record | Kind.Cast | Kind.Fn then
+            true
+        case Kind.Call if n.a.kind == Kind.Field and n.a.name == "new" then true
+        case _ then false
+
+fn _symbols(m: Module, nodes: Vec(Node)) -> Vec(Symbol)
+    let mut out: Vec(Symbol) = []
+    for n in nodes do
+        let (name, members) = match n.kind do
+            case Kind.Fn | Kind.Const | Kind.Alias | Kind.FieldDef | Kind.Variant then (n.name, [])
+            case Kind.Struct | Kind.Enum | Kind.Trait then (n.name, _symbols(m, n.list))
+            case Kind.Impl then
+                let end = if n.b.exists() then n.b.end else n.a.end
+                (m.text[n.a.pos..end], _symbols(m, n.list))
+            case Kind.Let then (_bindings(n.a).map(b => b.name).join(", "), [])
+            case Kind.Extern then
+                out.extend(_symbols(m, n.list))
+                continue
+            case _ then continue
+        if name == "" then continue
+        let (start, end) = ast.name_range(m.text, n, n.name).unwrap_or(
+            if n.kind == Kind.Impl then (n.a.pos, n.a.end) else (n.a.pos, n.a.pos + 1),
+        )
+        out.push(Symbol{ name: name, node: n, start: start, end: end, members: members })
+    return out
+
+fn _doc_of(m: Module, n: Node) -> str =
+    if n.kind == Kind.Module then
+        docs.module_doc(m.text)
+    else if n.kind == Kind.Param or n.kind == Kind.PBind then
+        ""
+    else
+        docs.doc_of(m.text, n)
+
+fn _code(text: str) -> str = f"```axon\n{text}\n```"
+
+## Applies changes that do not overlap to a text.
+fn apply(text: str, edits: Vec(Edit)) -> str
+    let mut out = ""
+    let mut at = 0
+    for e in edits.sort_by((a, b) => a.start - b.start) do
+        if e.start < at then continue
+        out += text[at..e.start] + e.text
+        at = e.end
+    return out + text[at..]
+
+# ---------------------------------------------------------------- unfinished text
+
+## The brackets that are open at the end of a text.
+fn _open_brackets(text: str) -> Vec(str)
+    let mut open: Vec(str) = []
+    for (kind, _, _) in ast.tokenize(text).0 do
+        match kind do
+            case "(" then open.push(")")
+            case "[" then open.push("]")
+            case "{" then open.push("}")
+            case ")" | "]" | "}" then open.pop()
+            case _ then ()
+    return open
+
+## The text with a name at the position of the cursor, and with the brackets
+## closed that are still open in this line.
+fn _with_placeholder(text: str, at: int) -> str
+    let start = at - complete.word_before(text[0..at]).len()
+    let end = text.scan("\n", at)
+    let rest = text[at..end]
+    let mut closing = _open_brackets(text[0..start])
+    # what follows may close some of them already, in this line or a later one
+    let mut depth = 0
+    for (kind, _, _) in ast.tokenize(rest).0 do
+        if ["(", "[", "{"].contains(kind) then depth += 1
+        if [")", "]", "}"].contains(kind) then
+            if depth > 0 then depth -= 1 else closing.pop()
+    let after = text[end..].lines().find(l => l.trim() != "").unwrap_or("")
+    let is_open_later = [")", "]", "}"].any(b => after.trim().starts_with(b))
+        or rest.trim() == ","
+        or text[0..start].trim_end().ends_with(",\n")
+    let missing = if is_open_later then "" else closing.reverse().join("")
+    return text[0..start] + PLACEHOLDER + rest + missing + text[end..]
+
+## Only the expression in front of the cursor, for lines that cannot be
+## understood yet, such as `for x in list.`
+fn _only_expression(text: str, at: int) -> str
+    let word = at - complete.word_before(text[0..at]).len()
+    let line = text[0..at].rfind("\n").map(n => n + 1).unwrap_or(0)
+    let end = text.scan("\n", at)
+    let tokens = ast.tokenize(text[line..word]).0.filter(t => t.2 > t.1)
+    # go back over names, dots, and pairs of brackets
+    let mut i = tokens.len() - 1
+    let mut start = word
+    let mut depth = 0
+    while i >= 0 do
+        let (kind, from, _) = tokens[i]
+        if depth == 0 and i + 1 < tokens.len() then
+            let is_joined = [".", "?."].contains(kind)
+                or [".", "?.", "(", "["].contains(tokens[i + 1].0)
+            if not is_joined then break
+        if [")", "]", "}"].contains(kind) then depth += 1
+        else if ["(", "[", "{"].contains(kind) then
+            if depth == 0 then break
+            depth -= 1
+        else if depth == 0
+                and not [".", "?.", "name", "str", "fstr", "self", "int"].contains(kind) then
+            break
+        start = line + from
+        i -= 1
+    let indent = " ".repeat(text[line..end].len() - text[line..end].trim_start().len())
+    # the block of this statement needs something that it belongs to
+    let next = text[end..].lines().find(l => l.trim() != "").unwrap_or("")
+    let is_block = next.len() - next.trim_start().len() > indent.len()
+    let holder = if is_block then f"\n{indent}while true do" else ""
+    return f"{text[0..line]}{indent}let _ = {text[start..word]}{PLACEHOLDER}{holder}{text[end..]}"
+
+## The node with the placeholder, and those around it from the inside.
+fn _find_placeholder(tree: Node) -> Vec(Node)
+    if tree.name == PLACEHOLDER then return [tree]
+    for c in tree.children() do
+        let found = _find_placeholder(c)
+        if not found.is_empty() then return found.concat([tree])
+    return []
+
+struct _Cursor
+    analysis: Analysis
+    module: Module
+    ## The node with the name that is being typed, and those around it.
+    path: Vec(Node)
+
+## Understands a text that is being typed at a position.
+fn _at_cursor(path: str, texts: Map(str, str), at: int) -> _Cursor?
+    let text = match texts.get(path) do
+        case Some(text) then text
+        case None then try io.read_file(path).ok()
+    for attempt in [_with_placeholder(text, at), _only_expression(text, at)] do
+        let a = analyze([path], texts.merge({ path: attempt }))
+        let m = try a.module(path)
+        let found = _find_placeholder(m.tree)
+        if not found.is_empty() then return Some(_Cursor{ analysis: a, module: m, path: found })
+    return none
+
+# ---------------------------------------------------------------- completion
+
+struct Proposal
+    candidate: Candidate
+    ## What to insert, if it is not only the name.
+    insert: str = ""
+    ## A module that has to be imported for this.
+    import: str = ""
+
+const _ATTRIBUTES = [
+    "bench", "derive", "only", "property_test", "shared", "should_panic", "skip", "test", "timeout",
+    "transparent",
+]
+
+## What could be meant by the word that ends at a position.
+fn proposals(path: str, texts: Map(str, str), at: int) -> Vec(Proposal)
+    let text = match texts.get(path) do
+        case Some(text) then text
+        case None then io.read_file(path).unwrap_or("")
+    let line = text[text[0..at].rfind("\n").map(n => n + 1).unwrap_or(0)..at]
+    if _is_in_text(text, at) then return []
+    if line.trim_start().starts_with("use ") then
+        return _imports(path, texts, line.trim_start()[4..])
+    if line.trim_start().starts_with("@") and not line.contains("(") then
+        return _ATTRIBUTES.map(name =>
+            Proposal{ candidate: Candidate{ name: name, kind: "keyword" } })
+    let mut cursor = match _at_cursor(path, texts, at) do
+        case Some(cursor) then cursor
+        case None then
+            return KEYWORDS.map(k => Proposal{ candidate: Candidate{ name: k, kind: "keyword" } })
+    return cursor.proposals()
+
+const KEYWORDS = complete.KEYWORDS
+
+## Is there a text or a comment at a position? The parts of f-strings with code
+## do not count.
+fn _is_in_text(text: str, at: int) -> bool
+    for (kind, start, end) in ast.tokenize(text, comments: true).0 do
+        if start >= at then break
+        if kind == "comment" and at <= end then return true
+        if (kind == "str" or kind == "rawstr" or kind == "char") and at < end then return true
+        if kind == "fstr" and at < end then
+            let mut depth = 0
+            for b in text[start..at].bytes() do
+                if b == 123_u8 then depth += 1
+                if b == 125_u8 then depth -= 1
+            return depth <= 0
+    return false
+
+fn _imports(path: str, texts: Map(str, str), typed: str) -> Vec(Proposal)
+    if let Some((name, _)) = typed.split_once(".{") then
+        let found = ast.find_module(name.trim(), path)
+        if found is none then return []
+        let mut program = modules.Program{ texts: texts }
+        let m = if found.unwrap().starts_with("axstd/") then
+            Some(modules.library(found.unwrap()))
+        else
+            program.open(found.unwrap())
+        return m.map(complete.members_of_module).unwrap_or([]).map(c => Proposal{ candidate: c })
+    let start = typed.trim_start()
+    let mut out = complete.module_names(start)
+    if not start.contains(".") then
+        for dir in _source_dirs(path) do
+            for name in io.list_dir(dir).unwrap_or([]) do
+                let file = io.join(dir, name)
+                if file == path or name.starts_with(".") or name.ends_with("_test.ax") then continue
+                if name.ends_with(".ax") then
+                    out.push(Candidate{ name: name.strip_suffix(".ax").unwrap(), kind: "module" })
+                else if io.is_file(io.join(file, "src/lib.ax")) then
+                    out.push(Candidate{ name: name, kind: "module" })
+    return out.map(c => Proposal{ candidate: c })
+
+## The directories with modules for a file, including installed packages.
+fn _source_dirs(path: str) -> Vec(str)
+    let mut out = [io.Path.new(path).parent().text]
+    let mut dir = out[0]
+    for _ in 0..32 do
+        if io.is_file(io.join(dir, "axon.toml")) then
+            out.extend([
+                io.join(dir, "src"), io.join(dir, ".axon/packages"), io.join(dir, "vendor"),
+            ])
+            break
+        let above = io.Path.new(dir).parent().text
+        if above == dir then break
+        dir = above
+    return out.unique().filter(d => io.is_dir(d))
+
+impl _Cursor
+    fn type_at(self, n: Node) -> Type?
+        let notes = self.analysis.report.notes.get(self.module.path).unwrap_or([])
+        return notes.find(x => x.start == n.pos and x.end == n.end).map(x => x.of)
+
+    fn proposals(mut self) -> Vec(Proposal)
+        let name = self.path[0]
+        let mut out: Vec(Proposal) = []
+        if (name.kind == Kind.Field or name.kind == Kind.OptField)
+                or name.kind == Kind.TName
+                and name.a.exists() then
+            return self.members(name).map(c => Proposal{ candidate: c })
+        let around = self.path.get(1)
+        if around.is_some_and(n => n.kind == Kind.Named)
+                or around.is_some_and(n => n.kind == Kind.Call or n.kind == Kind.Record) then
+            out.extend(
+                self.labels(
+                    if around.unwrap().kind == Kind.Named then self.path.get(2) else around,
+                ),
+            )
+        for (label, node) in _locals(self.module.tree, name.pos).reverse() do
+            if out.any(p => p.candidate.name == label and p.insert == "") then continue
+            out.push(Proposal{ candidate: Candidate{
+                name: label,
+                kind: "variable",
+                detail: self.type_of(node),
+                module: self.module,
+                node: node,
+            } })
+        for c in complete.names_in(self.module) do
+            if c.name != PLACEHOLDER
+                    and not out.any(p => p.candidate.name == c.name and p.insert == "") then
+                out.push(Proposal{ candidate: c })
+        out.extend(KEYWORDS.map(k => Proposal{ candidate: Candidate{ name: k, kind: "keyword" } }))
+        # modules that have not been imported yet
+        for file in library_modules() do
+            let short = file.split(".").last().unwrap()
+            if not out.any(p => p.candidate.name == short) then
+                out.push(Proposal{
+                    candidate: Candidate{ name: short, kind: "module", detail: f"axstd.{file}" },
+                    import: f"axstd.{file}",
+                })
+        return out
+
+    fn type_of(mut self, node: Node) -> str
+        let x = self.analysis
+            .marks_of(self.module)
+            .find(x => same(x.node, node) and x.of is not none)
+        return x.map(x => types.show(x.of)).unwrap_or("")
+
+    ## The members of what is in front of the dot.
+    fn members(mut self, name: Node) -> Vec(Candidate)
+        if name.kind == Kind.TName then
+            let d = self.module.lookup(self.module.text[name.a.pos..name.a.end])
+            return match d do
+                case Some(Decl.Namespace(m)) then
+                    complete.members_of_module(m).filter(c => c.kind == "type")
+                case _ then []
+        if let Some(x) = self.analysis.mark_at(self.module.path, name.a.end) then
+            if x.node.kind == Kind.Module and x.module is not none then
+                return complete.members_of_module(x.module)
+        let t = match self.type_at(name.a) do
+            case Some(t) then types.prune(t)
+            case None then return []
+        if t.kind == Tk.Meta then return complete.members_of_type(types.prune(t.args[0]))
+        # inside of its own methods, everything is visible
+        let is_inside = name.a.kind == Kind.Name and name.a.name == "self"
+        if name.kind == Kind.OptField and t.is_option() then
+            return complete.members_of_value(types.prune(t.args[0]), is_inside)
+        return complete.members_of_value(t, is_inside)
+
+    ## The names of the parameters or fields that can be given.
+    fn labels(mut self, call: Node?) -> Vec(Proposal)
+        if call is none then return []
+        let call = call.unwrap()
+        if call.kind != Kind.Call and call.kind != Kind.Record then return []
+        let x = match self.analysis.mark_at(self.module.path, call.a.end) do
+            case Some(x) then x
+            case None then return []
+        if not [Kind.Fn, Kind.Struct, Kind.Variant].contains(x.node.kind) then return []
+        return x.node.list
+            .filter(p =>
+                (p.kind == Kind.Param or p.kind == Kind.FieldDef)
+                    and p.name != ""
+                    and not p.has(ast.SELF))
+            .filter(p => not call.list.any(a => a.kind == Kind.Named and a.name == p.name))
+            .map(p => Proposal{
+                candidate: Candidate{ name: p.name, kind: "field", module: x.module, node: p },
+                insert: f"{p.name}: ",
+            })
+
+## The modules of the standard library, except for those of the tools.
+fn library_modules() -> Vec(str)
+    return runtime
+        .sources()
+        .filter(p =>
+            p.starts_with("lib/") and not p.starts_with("lib/axon/") and p != "lib/core.ax")
+        .map(p => p[4..].strip_suffix(".ax").unwrap().replace("/", "."))
+
+## The local variables that can be used at a position, the innermost ones last.
+fn _locals(n: Node, at: int) -> Vec((str, Node))
+    let mut out: Vec((str, Node)) = []
+    if n.pos > at or n.end < at then return out
+    let names = (pattern: Node) => _bindings(pattern).map(b => (b.name, b))
+    let inside = (part: Node) => part.exists() and part.pos <= at and at <= part.end
+    match n.kind do
+        case Kind.Fn then
+            for p in n.list do out.push((if p.has(ast.SELF) then "self" else p.name, p))
+        case Kind.Block then
+            for s in n.list do
+                if s.end >= at then break
+                if s.kind == Kind.Let then out.extend(names(s.a))
+                if s.kind == Kind.Fn and s.name != "" then out.push((s.name, s))
+        case Kind.For | Kind.IfLet | Kind.WhileLet if inside(n.c) then out.extend(names(n.a))
+        case Kind.Arm if inside(n.b) or inside(n.c) then out.extend(names(n.a))
+        case Kind.With | Kind.Try if inside(n.b) and n.name != "" then out.push((n.name, n))
+        case _ then ()
+    for c in n.children() do out.extend(_locals(c, at))
+    return out
+
+## The function that is being called at a position.
+fn signature_help(path: str, texts: Map(str, str), at: int) -> SignatureHelp?
+    let mut cursor = try _at_cursor(path, texts, at)
+    # the placeholder is an argument, or part of one
+    let i = try cursor.path.enumerate().position(e =>
+        e.1.kind == Kind.Call and e.0 > 0 and not same(e.1.a, cursor.path[e.0 - 1]))
+    let call = cursor.path[i]
+    let argument = cursor.path[i - 1]
+    let x = try cursor.analysis.mark_at(path, call.a.end)
+    let home = try cursor.analysis._home(x)
+    if x.node.kind != Kind.Fn and x.node.kind != Kind.Variant then return none
+    let parameters = x.node.list.filter(p => not p.has(ast.SELF))
+    let index = try call.list.position(a => same(a, argument))
+    let last = parameters.len() - 1
+    let current = if argument.kind == Kind.Named then
+        parameters.position(p => p.name == argument.name).unwrap_or(-1)
+    else if index <= last then
+        index
+    else if last >= 0 and parameters[last].has(ast.VARIADIC) then
+        last
+    else
+        -1
+    return Some(SignatureHelp{
+        signature: docs.signature(home.text, x.node),
+        doc: docs.doc_of(home.text, x.node),
+        parameters: parameters.map(p => home.text[p.pos..p.end]),
+        current: current,
+    })
+
+# ---------------------------------------------------------------- imports
+
+## The change that adds `use name` to a file.
+fn import_edit(path: str, text: str, name: str) -> Edit
+    let mut at = 0
+    let mut before = ""
+    let (tree, _) = ast.parse(text, bodies: false)
+    for n in tree.list do
+        if n.kind != Kind.Use then break
+        # imports are sorted
+        if at > 0 and text[n.pos..n.end] > f"use {name}" then break
+        at = min(text.scan("\n", n.end) + 1, text.len())
+    if at == 0 and not tree.list.is_empty() then
+        # after the comment at the beginning of the file
+        at = docs.module_doc(text).lines().len()
+        let lines = text.lines()
+        let comment = lines.take_while(l => l.starts_with("#")).len()
+        at = lines.take(comment).map(l => l.len() + 1).fold(0, (a, b) => a + b)
+        if tree.list[0].kind != Kind.Use then before = "\n"
+    return Edit{ path: path, start: at, end: at, text: f"use {name}\n{before}" }
+
+# ---------------------------------------------------------------- problems
+
+## A message, and changes that would solve the problem.
+struct Problem
+    diagnostic: Diagnostic
+    fixes: Vec((str, Vec(Edit))) = []
+
+## Everything that is wrong in a file, or that `axlint` would complain about.
+fn problems(a: Analysis, m: Module, allow: Vec(str) = []) -> Vec(Problem)
+    let mut out: Vec(Problem) = []
+    for d in m.found do
+        out.push(Problem{ diagnostic: d, fixes: _fixes(m, d) })
+    if m.found.any(d => d.is_error()) then return out
+    for f in lint.lint(a.report, m, allow) do
+        let edits = f.edits.map(e => Edit{ path: m.path, start: e.start, end: e.end, text: e.text })
+        out.push(Problem{
+            diagnostic: f.diagnostic(),
+            fixes: if edits.is_empty() then [] else [(f.help, edits)],
+        })
+    return out
+
+fn _fixes(m: Module, d: Diagnostic) -> Vec((str, Vec(Edit)))
+    let mut out: Vec((str, Vec(Edit))) = []
+    if d.code == "E100" then
+        let name = d.message.split("`").get(1).unwrap_or("")
+        for file in library_modules() do
+            if file.split(".").last() == Some(name) then
+                let edit = import_edit(m.path, m.text, f"axstd.{file}")
+                out.push((f"import axstd.{file}", [edit]))
+    if let Some(rest) = d.help.strip_prefix("did you mean `") then
+        let name = rest.split("`")[0]
+        let old = d.message
+            .split("`")
+            .get(if d.message.contains(" has no ") then 3 else 1)
+            .unwrap_or("")
+        # the message may be about more than the name
+        if let Some(at) = m.text[d.start..d.end].rfind(old) then
+            if old != "" then
+                out.push((f"change it to `{name}`", [Edit{
+                    path: m.path,
+                    start: d.start + at,
+                    end: d.start + at + old.len(),
+                    text: name,
+                }]))
+    return out
+
+# ---------------------------------------------------------------- colors
+
+## The parts of a text with their meaning: "keyword", "string", "number",
+## "comment", "operator", "decorator", or for names "module", "type",
+## "type_parameter", "function", "method", "variant", "field", "parameter",
+## "constant", and "variable".
+fn colors(mut a: Analysis, m: Module) -> Vec((int, int, str))
+    let marks = a.marks_of(m)
+    let mut by_start: Map(int, Mark) = {}
+    for x in marks do by_start[x.start] = x
+    let mut out: Vec((int, int, str)) = []
+    let mut previous = ""
+    for (kind, start, end) in ast.tokenize(m.text, comments: true).0 do
+        if end <= start then continue
+        let text = m.text[start..end]
+        match kind do
+            case "comment" then out.push((start, end, "comment"))
+            case "str" | "rawstr" | "char" then out.push((start, end, "string"))
+            case "int" | "float" then out.push((start, end, "number"))
+            case "fstr" then
+                # names inside of it are not part of the text
+                let mut at = start
+                for x in marks do
+                    if x.start < at or x.end > end then continue
+                    if x.start > at then out.push((at, x.start, "string"))
+                    out.push((x.start, x.end, _role(x)))
+                    at = x.end
+                if at < end then out.push((at, end, "string"))
+            case "@" then out.push((start, end, "decorator"))
+            case "name" then
+                match by_start.get(start) do
+                    case _ if previous == "@" then out.push((start, end, "decorator"))
+                    case Some(x) if x.end == end then out.push((start, end, _role(x)))
+                    case _ if modules.core().names.get(text).is_some_and(d =>
+                        complete.kind_of(d) == "type") then
+                        out.push((start, end, "type"))
+                    case _ then ()
+            case "self" then out.push((start, end, "keyword"))
+            case _ if KEYWORDS.contains(text) or text[0..1].is_alpha() then
+                out.push((start, end, "keyword"))
+            case _ then ()
+        previous = kind
+    return out
+
+fn _role(x: Mark) -> str
+    return match x.node.kind do
+        case Kind.Module then "module"
+        case Kind.Struct | Kind.Enum | Kind.Trait | Kind.Alias then "type"
+        case Kind.TParam then "type_parameter"
+        case Kind.Fn if x.node.list.first().is_some_and(p => p.has(ast.SELF)) then "method"
+        case Kind.Fn then "function"
+        case Kind.Variant then "variant"
+        case Kind.FieldDef then "field"
+        case Kind.Param then "parameter"
+        case Kind.Const then "constant"
+        case _ then "variable"

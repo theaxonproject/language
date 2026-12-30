@@ -1,0 +1,47 @@
+## Lightweight tasks and channels.
+##
+##     let answer = task do compute()
+##     println(answer.join())
+##
+## `task do` starts a task and returns its handle, `task_group do` waits for
+## all tasks started inside of it, and channels pass values between tasks.
+## Tasks are cheap: programs can have hundreds of thousands of them.
+
+## The number of the running task. The main task has the number 1.
+extern fn current_id() -> int
+
+## Lets other tasks run.
+extern fn yield_now()
+
+## Starts a function as a task, like `task do f()`.
+extern fn spawn[T](f: fn() -> T) -> Task(T)
+
+## Waits for all tasks and returns their results.
+fn join_all[T](tasks: Vec(Task(T))) -> Vec(T) = tasks.map(t => t.join())
+
+## Calls a function for each element, all at the same time or with at most
+## `limit` tasks at once, and returns the results in the same order.
+fn parallel_map[T, U](items: Vec(T), f: fn(T) -> U, limit: int = 0) -> Vec(U)
+    let places: Channel(bool) = Channel.new(buffer: if limit > 0 then limit else items.len())
+    let tasks = items.map(item => spawn(() => _run_with_place(places, () => f(item))))
+    return join_all(tasks)
+
+fn _run_with_place[T](places: Channel(bool), f: fn() -> T) -> T
+    places.send(true)
+    defer places.try_recv()
+    return f()
+
+## Calls a function in a task of its own, but gives up after a number of
+## milliseconds: then the task is cancelled and the result is `none`.
+fn with_timeout[T](ms: int, f: fn() -> T) -> T?
+    let done: Channel(bool) = Channel.new(buffer: 1)
+    let work = spawn(() => _announce(done, f))
+    select
+        case _ = done.recv() then return Some(work.join())
+        case timeout(ms) then
+            work.cancel()
+            return none
+
+fn _announce[T](done: Channel(bool), f: fn() -> T) -> T
+    defer done.try_send(true)
+    return f()

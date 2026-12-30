@@ -1,0 +1,380 @@
+## More collections: sets, queues, and priority queues. `Vec` and `Map` are
+## always available.
+
+## Maps remember the order in which keys were added.
+type OrderedMap = Map
+
+## Sets remember the order in which elements were added.
+type OrderedSet = Set
+
+# ---------------------------------------------------------------- Set
+
+## A collection without duplicates.
+struct Set(T)
+    items: Map(T, bool)
+
+impl[T] Set(T)
+    ## A set with the elements of a list, or an empty one.
+    fn new(items: Vec(T) = []) -> Set(T)
+        let mut map: Map(T, bool) = {}
+        for x in items do
+            map.insert(x, true)
+        return Set{ items: map }
+
+    fn from(items: Vec(T)) -> Set(T) = Set.new(items)
+
+    fn len(self) -> int = self.items.len()
+
+    fn is_empty(self) -> bool = self.items.is_empty()
+
+    ## Adds an element; false when it was there already.
+    fn insert(mut self, item: T) -> bool
+        let n = self.items.len()
+        self.items.insert(item, true)
+        return self.items.len() > n
+
+    ## Removes an element; false when it was not there.
+    fn remove(mut self, item: T) -> bool = self.items.remove(item).is_some()
+
+    fn contains(self, item: T) -> bool = self.items.contains_key(item)
+
+    fn clear(mut self)
+        self.items.clear()
+
+    fn extend(mut self, items: Vec(T))
+        for x in items do
+            self.items.insert(x, true)
+
+    ## What is in one of the sets, or in both. Also written `a | b`.
+    fn union(self, other: Set(T)) -> Set(T)
+        let mut out = Set.new(self.to_vec())
+        out.extend(other.to_vec())
+        return out
+
+    ## What is in both sets. Also written `a & b`.
+    fn intersection(self, other: Set(T)) -> Set(T) =
+        Set.new(self.to_vec().filter(x => other.contains(x)))
+
+    ## What is only in this set. Also written `a - b`.
+    fn difference(self, other: Set(T)) -> Set(T) =
+        Set.new(self.to_vec().filter(x => not other.contains(x)))
+
+    ## What is in exactly one of the sets. Also written `a ^ b`.
+    fn symmetric_difference(self, other: Set(T)) -> Set(T) =
+        self.difference(other).union(other.difference(self))
+
+    fn is_subset(self, other: Set(T)) -> bool = self.to_vec().all(x => other.contains(x))
+
+    fn is_superset(self, other: Set(T)) -> bool = other.is_subset(self)
+
+    fn is_disjoint(self, other: Set(T)) -> bool = not self.to_vec().any(x => other.contains(x))
+
+    fn map[U](self, f: fn(T) -> U) -> Set(U) = Set.new(self.to_vec().map(f))
+
+    fn filter(self, f: fn(T) -> bool) -> Set(T) = Set.new(self.to_vec().filter(f))
+
+    fn bit_or(self, other: Set(T)) -> Set(T) = self.union(other)
+
+    fn bit_and(self, other: Set(T)) -> Set(T) = self.intersection(other)
+
+    fn bit_xor(self, other: Set(T)) -> Set(T) = self.symmetric_difference(other)
+
+    fn sub(self, other: Set(T)) -> Set(T) = self.difference(other)
+
+    ## Sets are equal when they have the same elements, in any order.
+    fn eq(self, other: Set(T)) -> bool = self.len() == other.len() and self.is_subset(other)
+
+    fn hash(self) -> int = self.to_vec().fold(0, (acc, x) => acc ^ hash(x))
+
+impl[T] Set(T) as Iterable(T)
+    fn iter(self) -> Vec(T) = self.items.keys()
+
+    fn to_vec(self) -> Vec(T) = self.items.keys()
+
+impl[T] Set(T) as Printable
+    fn print(self) -> str = f"Set{self.to_vec()}"
+
+# ---------------------------------------------------------------- Deque
+
+## A queue with two ends. Adding and removing is fast at both of them.
+struct Deque(T)
+    slots: Vec(T?)
+    head: int = 0
+    count: int = 0
+
+impl[T] Deque(T)
+    fn new(items: Vec(T) = []) -> Deque(T)
+        let mut out: Deque(T) = Deque{ slots: [none; 8] }
+        for x in items do
+            out.push_back(x)
+        return out
+
+    fn len(self) -> int = self.count
+
+    fn is_empty(self) -> bool = self.count == 0
+
+    fn _grow(mut self)
+        let size = self.slots.len()
+        if self.count < size then return
+        let mut slots: Vec(T?) = [none; size * 2]
+        for i in 0..self.count do
+            slots[i] = self.slots[(self.head + i) % size]
+        self.slots = slots
+        self.head = 0
+
+    fn push_back(mut self, item: T)
+        self._grow()
+        self.slots[(self.head + self.count) % self.slots.len()] = Some(item)
+        self.count += 1
+
+    fn push_front(mut self, item: T)
+        self._grow()
+        self.head = (self.head + self.slots.len() - 1) % self.slots.len()
+        self.slots[self.head] = Some(item)
+        self.count += 1
+
+    fn pop_front(mut self) -> T?
+        if self.count == 0 then return none
+        let item = self.slots[self.head]
+        self.slots[self.head] = none
+        self.head = (self.head + 1) % self.slots.len()
+        self.count -= 1
+        return item
+
+    fn pop_back(mut self) -> T?
+        if self.count == 0 then return none
+        self.count -= 1
+        let at = (self.head + self.count) % self.slots.len()
+        let item = self.slots[at]
+        self.slots[at] = none
+        return item
+
+    fn front(self) -> T? = self.get(0)
+
+    fn back(self) -> T? = self.get(self.count - 1)
+
+    ## The element at a position, counted from the front.
+    fn get(self, i: int) -> T?
+        if i < 0 or i >= self.count then return none
+        return self.slots[(self.head + i) % self.slots.len()]
+
+    fn index(self, i: int) -> T
+        if i < 0 or i >= self.count then panic("index out of range")
+        return self.slots[(self.head + i) % self.slots.len()].unwrap()
+
+    fn clear(mut self)
+        self.slots = [none; 8]
+        self.head = 0
+        self.count = 0
+
+    fn contains(self, item: T) -> bool = self.to_vec().contains(item)
+
+    fn eq(self, other: Deque(T)) -> bool = self.to_vec() == other.to_vec()
+
+impl[T] Deque(T) as Iterable(T)
+    fn iter(self) -> Vec(T) = self.to_vec()
+
+    fn to_vec(self) -> Vec(T) = (0..self.count).map(i => self.index(i))
+
+impl[T] Deque(T) as Printable
+    fn print(self) -> str = f"Deque{self.to_vec()}"
+
+# ---------------------------------------------------------------- Heap
+
+## A priority queue: `pop` returns the smallest element, or the one that comes
+## first according to a comparison function of your own.
+struct Heap(T)
+    items: Vec(T)
+    order: fn(T, T) -> int
+
+impl[T] Heap(T)
+    fn new(items: Vec(T) = [], order: fn(T, T) -> int = (a, b) => compare(a, b)) -> Heap(T)
+        let mut out = Heap{ items: items.to_vec(), order: order }
+        for i in (0..items.len() / 2).rev() do
+            out._down(i)
+        return out
+
+    ## A heap whose `pop` returns the largest element.
+    fn max_first(items: Vec(T) = []) -> Heap(T) = Heap.new(items, (a, b) => compare(b, a))
+
+    fn len(self) -> int = self.items.len()
+
+    fn is_empty(self) -> bool = self.items.is_empty()
+
+    fn push(mut self, item: T)
+        let mut i = self.items.len()
+        self.items.push(item)
+        while i > 0 do
+            let above = (i - 1) / 2
+            if (self.order)(self.items[i], self.items[above]) >= 0 then break
+            self.items.swap(i, above)
+            i = above
+
+    fn _down(mut self, start: int)
+        let n = self.items.len()
+        let mut i = start
+        loop do
+            let mut first = i
+            for below in 2 * i + 1..min(2 * i + 3, n) do
+                if (self.order)(self.items[below], self.items[first]) < 0 then first = below
+            if first == i then return
+            self.items.swap(i, first)
+            i = first
+
+    ## Removes and returns the first element.
+    fn pop(mut self) -> T?
+        if self.items.is_empty() then return none
+        let first = self.items.swap_remove(0)
+        self._down(0)
+        return Some(first)
+
+    ## The first element.
+    fn peek(self) -> T? = self.items.first()
+
+    fn clear(mut self)
+        self.items.clear()
+
+    ## All elements in order.
+    fn to_sorted_vec(self) -> Vec(T) = self.items.sort_by(self.order)
+
+impl[T] Heap(T) as Iterable(T)
+    ## The elements in order. They stay in the heap.
+    fn iter(self) -> Vec(T) = self.to_sorted_vec()
+
+    fn to_vec(self) -> Vec(T) = self.to_sorted_vec()
+
+impl[T] Heap(T) as Printable
+    fn print(self) -> str = f"Heap{self.to_sorted_vec()}"
+
+# ---------------------------------------------------------------- LinkedList
+
+struct _Link(T)
+    value: T
+    next: _Link(T)?
+    prev: _Link(T)?
+
+## A list whose elements know their neighbors. Removing an element in the middle
+## is fast when walking over it with a cursor; for most programs a `Vec` or
+## `Deque` is the better choice.
+struct LinkedList(T)
+    head: _Link(T)? = none
+    tail: _Link(T)? = none
+    count: int = 0
+
+impl[T] LinkedList(T)
+    fn new(items: Vec(T) = []) -> LinkedList(T)
+        let mut out: LinkedList(T) = LinkedList{}
+        for x in items do
+            out.push_back(x)
+        return out
+
+    fn len(self) -> int = self.count
+
+    fn is_empty(self) -> bool = self.count == 0
+
+    fn push_back(mut self, value: T)
+        let link = _Link{ value: value, next: none, prev: self.tail }
+        match self.tail do
+            case Some(last) then last.next = Some(link)
+            case None then self.head = Some(link)
+        self.tail = Some(link)
+        self.count += 1
+
+    fn push_front(mut self, value: T)
+        let link = _Link{ value: value, next: self.head, prev: none }
+        match self.head do
+            case Some(first) then first.prev = Some(link)
+            case None then self.tail = Some(link)
+        self.head = Some(link)
+        self.count += 1
+
+    fn _unlink(mut self, mut link: _Link(T))
+        match link.prev do
+            case Some(before) then before.next = link.next
+            case None then self.head = link.next
+        match link.next do
+            case Some(after) then after.prev = link.prev
+            case None then self.tail = link.prev
+        self.count -= 1
+
+    fn pop_front(mut self) -> T?
+        let first = try self.head
+        self._unlink(first)
+        return Some(first.value)
+
+    fn pop_back(mut self) -> T?
+        let last = try self.tail
+        self._unlink(last)
+        return Some(last.value)
+
+    fn front(self) -> T? = self.head.map(link => link.value)
+
+    fn back(self) -> T? = self.tail.map(link => link.value)
+
+    ## Removes all elements that fulfill a condition and returns their number.
+    fn remove_if(mut self, f: fn(T) -> bool) -> int
+        let before = self.count
+        let mut at = self.head
+        while let Some(link) = at do
+            at = link.next
+            if f(link.value) then self._unlink(link)
+        return before - self.count
+
+    fn clear(mut self)
+        self.head = none
+        self.tail = none
+        self.count = 0
+
+    fn contains(self, item: T) -> bool = self.to_vec().contains(item)
+
+    fn clone(self) -> LinkedList(T) = LinkedList.new(self.to_vec().clone())
+
+    fn eq(self, other: LinkedList(T)) -> bool = self.to_vec() == other.to_vec()
+
+impl[T] LinkedList(T) as Iterable(T)
+    fn iter(self) -> Vec(T) = self.to_vec()
+
+    fn to_vec(self) -> Vec(T)
+        let mut out: Vec(T) = []
+        let mut at = self.head
+        while let Some(link) = at do
+            out.push(link.value)
+            at = link.next
+        return out
+
+impl[T] LinkedList(T) as Printable
+    fn print(self) -> str = f"LinkedList{self.to_vec()}"
+
+# ---------------------------------------------------------------- Counter
+
+## Counts how often values occur.
+struct Counter(T)
+    counts: Map(T, int)
+
+impl[T] Counter(T)
+    fn new(items: Vec(T) = []) -> Counter(T)
+        let mut out: Counter(T) = Counter{ counts: {} }
+        for x in items do
+            out.add(x)
+        return out
+
+    fn add(mut self, item: T, n: int = 1)
+        self.counts.insert(item, self.counts.get_or(item, 0) + n)
+
+    ## How often the value occurred.
+    fn get(self, item: T) -> int = self.counts.get_or(item, 0)
+
+    fn total(self) -> int = self.counts.values().sum()
+
+    fn len(self) -> int = self.counts.len()
+
+    ## The `n` most frequent values with their counts, or all of them.
+    fn most_common(self, n: int = -1) -> Vec((T, int))
+        let sorted = self.counts.entries().sort_by((a, b) => b.1 - a.1)
+        return if n < 0 then sorted else sorted.take(n)
+
+impl[T] Counter(T) as Iterable((T, int))
+    fn iter(self) -> Vec((T, int)) = self.counts.entries()
+
+impl[T] Counter(T) as Printable
+    fn print(self) -> str = f"Counter{self.counts}"

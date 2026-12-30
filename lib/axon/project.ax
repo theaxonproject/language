@@ -1,0 +1,210 @@
+## Projects: finding source files, and reading `axon.toml`.
+use axstd.io
+use axstd.process
+use axstd.runtime
+use axstd.semver.{ Requirement, Version }
+use axstd.toml
+
+## The targets for which there are releases of AXON.
+const TARGETS = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-unknown-linux-musl",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-gnu",
+]
+
+## The directory for everything that the tools install for a user.
+fn axon_dir() -> str
+    if let Some(dir) = process.env("AXON_DIR") then return dir
+    let home = process.env("HOME").or(process.env("USERPROFILE")).unwrap_or(".")
+    return io.join(home, ".axon")
+
+# ---------------------------------------------------------------- source files
+
+## Directories that never contain source files of the project itself.
+fn _is_skipped(name: str) -> bool =
+    name.starts_with(".") or ["target", "vendor", "node_modules"].contains(name)
+
+## All AXON files among `paths`, where a directory stands for everything below
+## it. Without any paths, it is the current directory.
+fn source_files(paths: Vec(str) = []) -> Vec(str)!str
+    let mut out: Vec(str) = []
+    for path in if paths.is_empty() then ["."] else paths do
+        if io.is_dir(path) then try _collect(path, mut ref out)
+        else if io.exists(path) then out.push(path)
+        else return Err(f"there is no file `{path}`")
+    return Ok(out.unique())
+
+fn _collect(dir: str, out: mut ref Vec(str)) -> void!str
+    for name in try io.list_dir(dir) do
+        let path = if dir == "." then name else io.join(dir, name)
+        if io.is_dir(path) and not io.is_symlink(path) then
+            if not _is_skipped(name) then try _collect(path, out)
+        else if name.ends_with(".ax") then
+            out.push(path)
+
+## Files with tests: those called `*_test.ax`, and all others that contain
+## functions with an attribute for tests.
+fn test_files(paths: Vec(str) = []) -> Vec(str)!str
+    return Ok(
+        (try source_files(paths)).filter(path => path.ends_with("_test.ax") or _has_tests(path)),
+    )
+
+fn _has_tests(path: str) -> bool
+    for line in io.read_file(path).unwrap_or("").lines() do
+        let line = line.trim()
+        if line.starts_with("@")
+                and ["@test", "@property_test", "@bench"].any(a =>
+                    line == a or line.starts_with(a + "(") or line.starts_with(a + " ")) then
+            return true
+    return false
+
+# ---------------------------------------------------------------- axon.toml
+
+const _PACKAGE_KEYS = [
+    "name", "version", "description", "authors", "license", "homepage", "repository", "keywords",
+    "categories", "main", "include", "axon",
+]
+
+## A project, as described by its `axon.toml`.
+struct Project
+    ## The directory of the project.
+    root: str
+    ## Everything in `axon.toml`.
+    manifest: Map(str, any)
+
+impl Project
+    ## Reads the project in a directory, or in the closest one above it that
+    ## has an `axon.toml`.
+    fn find(from: str = ".") -> Project!str
+        let mut dir = io.Path.new(from).normalize()
+        loop do
+            if dir.join("axon.toml").is_file() then return Project.read(dir.text)
+            let above = dir.join("..").normalize()
+            if io.real_path(above.text).ok() == io.real_path(dir.text).ok() then
+                return Err("there is no axon.toml in this directory or above it")
+            dir = above
+
+    ## Reads the `axon.toml` of a directory.
+    fn read(root: str) -> Project!str
+        let path = io.join(root, "axon.toml")
+        let text = try io.read_file(path)
+        let manifest = match toml.parse(text) do
+            case Ok(value) then value
+            case Err(e) then return Err(f"{path}: {e}")
+        let project = Project{ root: root, manifest: manifest }
+        let problems = project.problems()
+        if not problems.is_empty() then return Err(f"{path}: {problems.join(f"\n{path}: ")}")
+        return Ok(project)
+
+    ## The path of a file of the project.
+    fn file(self, name: str) -> str = if self.root == "." then name else io.join(self.root, name)
+
+    ## A value such as `project.get("package.name")`.
+    fn get(self, key: str) -> any?
+        let mut value: any = self.manifest
+        for part in key.split(".") do
+            if type_of(value).kind() != "Map" then return none
+            match value.get(part) do
+                case Some(inner) then value = inner
+                case None then return none
+        return Some(value)
+
+    fn _text(self, key: str, default: str = "") -> str = match self.get(key) do
+        case Some(text) if type_of(text) == str then text
+        case _ then default
+
+    ## The complete name, such as "zoe/colors".
+    fn full_name(self) -> str = self._text("package.name", "app")
+
+    ## The name without the author.
+    fn name(self) -> str = self.full_name().split("/").last().unwrap()
+
+    fn version(self) -> str = self._text("package.version", "0.0.0")
+
+    fn description(self) -> str = self._text("package.description")
+
+    ## The packages that the project needs, each with a requirement for its
+    ## version or a table. `dev` adds those that are only needed for tests.
+    fn dependencies(self, dev: bool = true) -> Map(str, any)
+        let mut out: Map(str, any) = {}
+        for table in if dev then ["dependencies", "dev_dependencies"] else ["dependencies"] do
+            for (name, value) in self.get(table).unwrap_or({}) do
+                out.get_or_insert(name, value)
+        return out
+
+    ## The main program, unless the project is only a library.
+    fn main(self) -> str?
+        for name in [self._text("package.main"), "src/main.ax", "main.ax"] do
+            if name != "" and io.is_file(self.file(name)) then return Some(self.file(name))
+        return none
+
+    ## The module that other projects get with `use`, if there is one.
+    fn library(self) -> str? = [self.file("src/lib.ax")].find(p => io.is_file(p))
+
+    ## Mistakes in `axon.toml`.
+    fn problems(self) -> Vec(str)
+        let mut out: Vec(str) = []
+        let package = self.get("package")
+        if package is none or type_of(package.unwrap()).kind() != "Map" then
+            return ["the table [package] is missing"]
+        match self.get("package.name") do
+            case None then out.push("the name of the package is missing")
+            case Some(name) if type_of(name) == str and is_package_name(name) then ()
+            case Some(name) then
+                out.push(
+                    f"`{name}` is not a name for a package; it should look like \"author/name\"",
+                )
+        if let Some(version) = self.get("package.version") then
+            if let Err(message) = Version.parse(f"{version}") then out.push(message)
+        if let Some(wanted) = self.get("package.axon") then
+            match Requirement.parse(f"{wanted}") do
+                case Ok(r) if not r.matches(Version.parse(runtime.version()).unwrap()) then
+                    out.push(f"the project needs AXON {wanted}, but this is {runtime.version()}")
+                case Ok(_) then ()
+                case Err(message) then out.push(message)
+        for table in ["dependencies", "dev_dependencies"] do
+            match self.get(table) do
+                case None then ()
+                case Some(entries) if type_of(entries).kind() != "Map" then
+                    out.push(f"[{table}] is not a table")
+                case Some(entries) then
+                    for name in entries.keys() do
+                        if not is_package_name(name) then
+                            out.push(f"`{name}` in [{table}] is not a name for a package; it should look like \"author/name\"")
+        return out
+
+    ## Settings in `axon.toml` that mean nothing.
+    fn unknown(self) -> Vec(str)
+        let mut out: Vec(str) = []
+        for (table, content) in self.manifest do
+            if type_of(content).kind() != "Map" then
+                out.push(f"`{table}`")
+                continue
+            for key in content.keys() do
+                let known = match table do
+                    case "package" then _PACKAGE_KEYS.contains(key)
+                    case "dependencies" | "dev_dependencies" then true
+                    case "lint" then ["allow", "deny"].contains(key)
+                    case "profile" then ["debug", "release"].contains(key)
+                    case _ then false
+                if table == "profile" and known then
+                    for inner in content[key].keys() do
+                        if inner != "overflow_checks" then out.push(f"`{inner}` in [profile.{key}]")
+                else if not known then
+                    out.push(f"`{key}` in [{table}]")
+        return out
+
+    ## The part `[profile.debug]` or `[profile.release]`.
+    fn profile(self, name: str, key: str, default: any) -> any =
+        self.get(f"profile.{name}.{key}").unwrap_or(default)
+
+fn is_package_name(name: str) -> bool
+    let parts = name.split("/")
+    return parts.len() <= 2
+        and parts.all(p =>
+            not p.is_empty()
+                and p.chars().all(c => c.is_alpha() or c.is_digit() or c == "_" or c == "-"))

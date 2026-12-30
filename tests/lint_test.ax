@@ -1,0 +1,67 @@
+## Tests for the rules of the linter.
+use axstd.axon.check
+use axstd.axon.lint
+use axstd.axon.lint.{ Finding }
+
+fn findings(text: str) -> Vec(Finding)
+    let report = check.check_text(text, "program.ax", record: true)
+    assert(report.is_ok(), report.render())
+    return lint.lint(report, report.modules.last().unwrap())
+
+fn ids(text: str) -> Vec(str) = findings(text).map(f => f.rule.id)
+
+@test
+fn examples()
+    for rule in lint.RULES do
+        assert(ids(rule.bad).contains(rule.id), f"{rule.id} does not find its own bad example")
+        assert_eq(ids(rule.good), [], f"the good example of {rule.id}")
+
+@test
+fn fixes_remove_the_problem()
+    for rule in lint.RULES do
+        let found = findings(rule.bad).filter(f => f.rule.id == rule.id and not f.edits.is_empty())
+        if found.is_empty() then continue
+        let fixed = lint.fix(rule.bad, found)
+        assert(not ids(fixed).contains(rule.id), f"{rule.id} after the fix:\n{fixed}")
+
+@test
+fn comments_turn_rules_off()
+    assert_eq(ids("fn fooBar() = ()\n"), ["W010"])
+    assert_eq(ids("# axlint: allow W010\nfn fooBar() = ()\n"), [])
+    assert_eq(ids("fn fooBar() = () # axlint: allow W010\n"), [])
+    assert_eq(ids("# axlint: allow W020, W010\nfn fooBar()\n    let x = 1\n"), [])
+    # only for the statement below the comment
+    assert_eq(ids("# axlint: allow W010\nfn fooBar() = ()\nfn barFoo() = ()\n"), ["W010"])
+    assert_eq(ids("# axlint: allow-file W010\n\nfn fooBar() = ()\nfn barFoo() = ()\n"), [])
+    assert_eq(ids("# axlint: allow W011\nfn fooBar() = ()\n"), ["W010"])
+
+@test
+fn unreachable_code()
+    let text = "fn f(n: int) -> int = match n do\n    case x then x\n    case 1 then 2\n"
+    assert_eq(ids(text), ["W021"])
+    assert_eq(ids("fn f()\n    loop do\n        println(1)\n    println(2)\n"), ["W021"])
+    assert_eq(ids("fn f()\n    loop do\n        break\n    println(2)\n"), [])
+    assert_eq(ids("fn f()\n    panic(\"no\")\n    println(2)\n"), ["W021"])
+
+@test
+fn good_reasons()
+    # underscores tell that a value is not needed
+    assert_eq(ids("fn f()\n    let _x = 1\n    for _ in 0..3 do println(1)\n"), [])
+    # the element is assigned to, so its position is needed
+    assert_eq(
+        ids("fn f(mut v: Vec(int))\n    for i in 0..v.len() do v[i] = v[i] + 1\n"), [],
+    )
+    # changed inside of a closure
+    assert_eq(
+        ids("fn f(v: Vec(int)) -> int\n    let mut n = 0\n    let add = (x: int) =>\n        n += x\n    for x in v do add(x)\n    return n\n"),
+        [],
+    )
+    # methods of other types may do something
+    assert_eq(
+        ids("struct Log\n    text: str\nimpl Log\n    fn show(self) -> int = self.text.len()\nfn main() = Log{ text: \"a\" }.show()\n"),
+        [],
+    )
+    # shorthand for fields: renaming the variable would ask for another field
+    let found = findings("struct P\n    x: int\nfn f(p: P)\n    let P{ x } = p\n")
+    assert_eq(found.map(f => f.rule.id), ["W020"])
+    assert(found[0].edits.is_empty())

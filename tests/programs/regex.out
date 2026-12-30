@@ -1,0 +1,27 @@
+ada@home 0 8 [Some(ada@home), Some(ada), Some(home), none] home ada {host: home}
+bob@work.com 9 21 [Some(bob@work.com), Some(bob), Some(work), Some(.com)] work bob {host: work}
+true false Some(aab)
+2:1$ 44:33$ hEllO wOrld
+[a, b, c, d] [a, b, c] [, a, b, ]
+[Strasse, äö, ÄÖ] [a, c]
+Some([Some(abcd), Some(a), Some(bcd), Some()]) Some([Some(), Some(), Some()])
+[aaa, aaa] [aa, aa, aa] true true
+true false [ab, c, d] Some(]a]) Some(-a)
+invalid pattern `(`: `)` is missing at position 2
+invalid pattern `)`: `)` without `(` at position 1
+invalid pattern `a**`: two repetitions in a row at position 3
+invalid pattern `[a`: `]` is missing at position 1
+invalid pattern `*a`: nothing to repeat before `*` at position 1
+invalid pattern `a{3,1}`: 3 is more than 1 at position 7
+invalid pattern `(?<1>a)`: this is not a name for a group at position 4
+invalid pattern `\`: a backslash at the end at position 2
+invalid pattern `\q`: `\q` has no meaning at position 3
+invalid pattern `[z-a]`: the range ends before it starts at position 5
+invalid pattern `(?<n>a)(?<n>b)`: two groups with the name `n` at position 13
+invalid pattern `(?=a)`: this kind of group is not supported at position 3
+invalid pattern `a{2000}`: more than 1000 repetitions at position 8
+invalid pattern `[[:nope:]]`: there is no class `[:nope:]` at position 10
+a\.b\*c true true
+true false
+20000 140000
+àéîõü straße αβγ привет łódź ÿ ÀÉÎÕÜ STRAßE ΑΒΓΣ ПРИВЕТ ŁÓDŹ Ÿ true true false true false true false

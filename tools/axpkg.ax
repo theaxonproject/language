@@ -1,0 +1,300 @@
+## axpkg - manages the packages that a project depends on, and publishes them.
+use axstd.axon.check
+use axstd.axon.packages
+use axstd.axon.packages.{ Release }
+use axstd.axon.project.{ Project }
+use axstd.axon.registry
+use axstd.axon.registry.{ Client, Server }
+use axstd.cli
+use axstd.crypto
+use axstd.http.{ HttpServer }
+use axstd.io
+use axstd.json
+use axstd.runtime
+use axstd.semver.{ Requirement, Version }
+
+fn _app() -> cli.App
+    return cli.App.new(
+        name: "axpkg",
+        version: runtime.version(),
+        about: "Manages the packages that a project depends on, and publishes them.\n\nPackages come from a registry, a git repository, or a directory. AXON_REGISTRY names the registry.",
+    )
+        .command(
+            cli.App.new("add", about: "Add dependencies")
+                .arg("packages", help: "Such as zoe/colors, or zoe/colors@1.2", many: true)
+                .flag("dev", help: "They are only needed for tests")
+                .option("git", help: "Take it from a git repository with this address", default: "")
+                .option("tag", help: "With --git: this tag", default: "")
+                .option("branch", help: "With --git: the newest commit of this branch", default: "")
+                .option("rev", help: "With --git: this commit", default: "")
+                .option("path", help: "Take it from this directory", default: ""),
+        )
+        .command(cli.App.new("remove", about: "Remove dependencies")
+            .arg("packages", help: "Their names", many: true))
+        .command(
+            cli.App.new("install", about: "Install everything the project depends on")
+                .flag("locked", help: "Fail if axon.lock is not up to date")
+                .flag("offline", help: "Do not use the network"),
+        )
+        .command(
+            cli.App.new("update", about: "Use the newest versions that axon.toml allows")
+                .arg("packages", help: "Only these", many: true, required: false),
+        )
+        .command(cli.App.new("list", about: "Show what the project depends on"))
+        .command(cli.App.new("vendor", about: "Copy the dependencies into the project, to vendor/"))
+        .command(cli.App.new("audit", about: "Look for known problems of the dependencies"))
+        .command(cli.App.new("search", about: "Search in the registry")
+            .arg("words", help: "What to look for", many: true))
+        .command(
+            cli.App.new("info", about: "Show what the registry knows about a package")
+                .arg("package", help: "Its name")
+                .flag("json", help: "Everything, as JSON"),
+        )
+        .command(
+            cli.App.new("login", about: "Store the token that the registry has given you")
+                .arg("token", help: "It is asked for if it is missing", required: false),
+        )
+        .command(cli.App.new("logout", about: "Forget the token"))
+        .command(
+            cli.App.new("publish", about: "Sign the project and send it to the registry")
+                .flag("dry-run", help: "Only make the archive, in target/package/"),
+        )
+        .command(
+            cli.App.new(
+                "yank", about: "Withdraw a version: only projects that use it already can get it",
+            )
+                .arg("package", help: "Such as zoe/colors@1.2.0")
+                .flag("undo", help: "Take that back"),
+        )
+        .command(
+            cli.App.new("serve", about: "Run a registry")
+                .arg("dir", help: "The directory with its data")
+                .option("address", help: "Where to listen", default: "127.0.0.1:8350")
+                .option(
+                    "add-user", help: "Do not run it, but make a token for this user", default: "",
+                )
+                .flag("new-key", help: "With --add-user: accept a new key for signing"),
+        )
+
+fn main() -> int
+    let (command, m) = _app().parse_or_exit().command.unwrap()
+    let result = match command do
+        case "search" then _search(m.values("words").join(" "))
+        case "info" then _info(m.value("package").unwrap(), m.flag("json"))
+        case "login" then _login(m.get("token"))
+        case "logout" then Client.new().set_token("").map(_ => 0)
+        case "yank" then _yank(m.value("package").unwrap(), m.flag("undo"))
+        case "serve" then _serve(m)
+        case _ then Project.find().and_then(p => _in_project(p, command, m))
+    match result do
+        case Ok(status) then return status
+        case Err(message) then
+            eprintln(f"axpkg: {message}")
+            return 1
+
+fn _in_project(p: Project, command: str, m: cli.Matches) -> int!str
+    match command do
+        case "add" then return _add(p, m)
+        case "remove" then return _remove(p, m.values("packages"))
+        case "install" then
+            _report(try packages.install(p, offline: m.flag("offline"), locked: m.flag("locked")))
+        case "update" then
+            let names = m.values("packages")
+            for name in names do
+                if not (try packages.read_lock(p)).any(r => r.name == name) then
+                    return Err(f"the project does not depend on {name}")
+            _report(try packages.install(p, update: names, all: names.is_empty()))
+        case "list" then return _list(p)
+        case "vendor" then
+            let releases = try packages.vendor(p)
+            println(f"{_count(releases.len(), "package")} in {p.file("vendor")}")
+        case "audit" then return _audit(p)
+        case _ then return _publish(p, m.flag("dry-run"))
+    return Ok(0)
+
+fn _count(n: int, what: str) -> str = f"{n} {what}{if n == 1 then "" else "s"}"
+
+fn _report(releases: Vec(Release))
+    for r in releases do println(f"installed {r}")
+    if releases.is_empty() then println("everything is up to date")
+
+# ---------------------------------------------------------------- dependencies
+
+fn _add(p: Project, m: cli.Matches) -> int!str
+    let table = if m.flag("dev") then "dev_dependencies" else "dependencies"
+    let names = m.values("packages")
+    let (git, path) = (m.value("git").unwrap(), m.value("path").unwrap())
+    if names.len() > 1 and (git != "" or path != "") then
+        return Err("name only one package with `--git` or `--path`")
+    let file = p.file("axon.toml")
+    let old = try io.read_file(file)
+    let mut text = old
+    let client = Client.new()
+    for name in names do
+        let (name, version) = name.split_once("@").unwrap_or((name, ""))
+        let value = if git != "" then
+            let references = ["tag", "branch", "rev"].filter(k => m.value(k).unwrap() != "")
+            f"{{ git = {json.stringify(git)}{references.map(k => f", {k} = {json.stringify(m.value(k).unwrap())}").join("")} }}"
+        else if path != "" then
+            f"{{ path = {json.stringify(path)} }}"
+        else if version != "" then
+            try Requirement.parse(version)
+            json.stringify(version)
+        else
+            let latest = try Version.parse((try client.package(name))["latest"])
+            json.stringify(f"{latest.major}.{latest.minor}")
+        text = packages.set_entry(
+            packages.remove_entry(
+                text, if m.flag("dev") then "dependencies" else "dev_dependencies", name,
+            ),
+            table,
+            name,
+            value,
+        )
+    return _change(p, file, old, text)
+
+fn _remove(p: Project, names: Vec(str)) -> int!str
+    let file = p.file("axon.toml")
+    let old = try io.read_file(file)
+    let mut text = old
+    for name in names do
+        if not p.dependencies().contains_key(name) then
+            return Err(f"axon.toml does not name {name}")
+        for table in ["dependencies", "dev_dependencies"] do
+            text = packages.remove_entry(text, table, name)
+    return _change(p, file, old, text)
+
+## Changes axon.toml, but not if there are no versions for it.
+fn _change(p: Project, file: str, old: str, text: str) -> int!str
+    try io.write_file_atomic(file, text)
+    match Project.read(p.root).and_then(changed => packages.install(changed)) do
+        case Ok(releases) then
+            _report(releases)
+            return Ok(0)
+        case Err(message) then
+            try io.write_file_atomic(file, old)
+            return Err(message)
+
+fn _list(p: Project) -> int!str
+    try packages.install(p)
+    let releases = try packages.read_lock(p)
+    let mut seen: Map(str, bool) = {}
+    println(f"{p.full_name()} {p.version()}")
+    _show_tree(releases, p.dependencies().keys(), "", mut ref seen)
+    return Ok(0)
+
+fn _show_tree(releases: Vec(Release), names: Vec(str), indent: str, seen: mut ref Map(str, bool))
+    for (i, name) in names.sort().enumerate() do
+        let r = releases.find(r => r.name == name).unwrap()
+        let is_last = i == names.len() - 1
+        let place = match r.kind() do
+            case "registry" then ""
+            case "git" then f" ({r.address().replace("?", " ").replace("#", " ").trim()})"
+            case _ then f" ({r.address()})"
+        let is_known = seen.contains_key(name)
+        println(f"{indent}{if is_last then "└── " else "├── "}{r}{place}{if is_known and not r.dependencies.is_empty() then " (see above)" else ""}")
+        seen[name] = true
+        if not is_known then
+            _show_tree(
+                releases,
+                r.dependencies.keys(),
+                indent + (if is_last then "    " else "│   "),
+                seen,
+            )
+
+fn _audit(p: Project) -> int!str
+    try packages.install(p)
+    let releases = try packages.read_lock(p)
+    let mut found = 0
+    for a in try Client.new().advisories() do
+        for r in releases do
+            if r.kind() != "registry" or r.name != a["package"] then continue
+            if not (try Requirement.parse(a["affected"])).matches(r.version) then continue
+            found += 1
+            println(f"{cli.style(f"{a["id"]}", "red")} ({a["severity"]}): {a["title"]}\n    affects {r}; versions with this problem: {a["affected"]}")
+    println(f"looked at {_count(releases.len(), "package")}, found {_count(found, "problem")}")
+    return Ok(if found == 0 then 0 else 1)
+
+# ---------------------------------------------------------------- the registry
+
+fn _search(query: str) -> int!str
+    let found = try Client.new().search(query)
+    let width = found.map(r => r["name"].len() + r["latest"].len() + 1).max().unwrap_or(0)
+    for r in found do
+        println(f"{f"{r["name"]} {r["latest"]}":<{width}}  {r["description"]}")
+    if found.is_empty() then println("nothing found")
+    return Ok(0)
+
+fn _info(name: str, as_json: bool) -> int!str
+    let p = try Client.new().package(name)
+    if as_json then
+        println(json.stringify(p, 2))
+        return Ok(0)
+    println(f"{cli.style(f"{p["name"]} {p["latest"]}", "bold")}\n{p["description"]}\n")
+    for key in ["license", "homepage", "repository"] do
+        if p.get(key).unwrap_or("") != "" then println(f"{key}: {p[key]}")
+    println(f"versions: {p["releases"].map(r => if r["yanked"] then f"{r["version"]} (withdrawn)" else r["version"]).join(", ")}")
+    let latest = p["releases"].find(r => r["version"] == p["latest"]).unwrap()
+    if not latest["dependencies"].is_empty() then
+        println(f"needs: {latest["dependencies"].entries().map(d => f"{d.0} {d.1}").join(", ")}")
+    println(f"\nadd it with: axpkg add {name}\nuse it with: use {packages.module_name(name)}")
+    return Ok(0)
+
+fn _login(token: str?) -> int!str
+    let client = Client.new()
+    let token = match token do
+        case Some(token) then token
+        case None then try cli.password(f"token for {client.url}: ").ok_or("there is no token")
+    let user = try client.user(token.trim())
+    try client.set_token(token.trim())
+    println(f"logged in to {client.url} as {user}")
+    return Ok(0)
+
+fn _yank(package: str, undo: bool) -> int!str
+    let (name, version) = try package
+        .split_once("@")
+        .ok_or("name the package and the version, such as zoe/colors@1.2.0")
+    try Client.new().yank(name, version, undo)
+    println(f"{name} {version} is {if undo then "available again" else "withdrawn"}")
+    return Ok(0)
+
+fn _publish(p: Project, is_dry_run: bool) -> int!str
+    let problems = packages.problems_of_package(p)
+    if not problems.is_empty() then return Err(problems.join("\naxpkg: "))
+    try packages.install(p)
+    let files = try packages.package_files(p)
+    let report = check.check_files(files.filter(f => f.ends_with(".ax")).map(f => p.file(f)))
+    if not report.is_ok() then
+        eprint(report.render(cli.has_colors(2)))
+        return Err("a package with mistakes cannot be published")
+    let archive = try packages.pack(p)
+    let sum = crypto.sha256_hex(archive)
+    for f in files do println(f"  {f}")
+    if is_dry_run then
+        let output = p.file(
+            f"target/package/{packages.module_name(p.full_name())}-{p.version()}.tar.gz",
+        )
+        try io.create_dir_all(p.file("target/package"))
+        try io.write_file(output, archive)
+        println(f"wrote {output} ({_count(archive.len(), "byte")}, sha256 {sum})")
+        return Ok(0)
+    let client = Client.new()
+    let key = try registry.signing_key()
+    let signature = key.sign(registry.signed_text(p.full_name(), p.version(), sum))
+    try client.publish(archive, crypto.hex_encode(signature), crypto.hex_encode(key.public))
+    println(f"published {p.full_name()} {p.version()} to {client.url}")
+    return Ok(0)
+
+fn _serve(m: cli.Matches) -> int!str
+    let mut server = try Server.new(m.value("dir").unwrap())
+    let user = m.value("add-user").unwrap()
+    if user != "" then
+        println(try server.add_user(user, new_key: m.flag("new-key")))
+        return Ok(0)
+    let mut http = HttpServer.new(server.router())
+        .bind(m.value("address").unwrap())
+        .max_body(registry.MAX_PACKED)
+    try http.listen()
+    println(f"the registry is running at http://{http.local_addr()}")
+    try http.serve()
+    return Ok(0)

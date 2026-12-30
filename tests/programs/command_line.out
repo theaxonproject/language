@@ -1,0 +1,54 @@
+greet 1.0.0
+Says hello
+
+usage: greet [options] <name> [<rest>...]
+
+Arguments:
+  <name>  Whom to greet
+  <rest>  More
+
+Options:
+  -n, --times <times>  How often (default: 1)
+      --mode <mode>    How [a, b]
+  -I, --inc <inc>
+  -l, --loud           In capital letters
+  -v, --verbose
+  -h, --help           Show this help
+  -V, --version        Show the version
+
+Ok(bob) Ok(5) [x, y, -z] true 2 [a, b] Some(a) Ok(5)
+the argument <name> is missing
+there is no option `--nope`
+there is no option `--lod`; did you mean `--loud`?
+`c` is not a value for `mode`; it must be one of a, b
+the option `--times` needs a value
+the option `-n` is given twice
+the option `--loud` takes no value
+git 2
+
+usage: git <command>
+
+Commands:
+  commit  Record
+  push    Send
+
+Options:
+  -h, --help     Show this help
+  -V, --version  Show the version
+
+commit Ok(hi)
+there is no command `comit`; did you mean `commit`?
+
+usage: git <command>
+Try `git --help` for more information.
+the option `--message` is missing
+
+usage: git commit [options]
+Try `git commit --help` for more information.
+x 3
+[ INFO  shop: yes,  WARN  shop: w user=5 t="a b"]
+[the quick, brown fox, jumps] customer_name_http_server_x2_y ABcDe fooBar foo-bar
+a
+  b
+c > a
+> b
