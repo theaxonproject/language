@@ -52,13 +52,16 @@ impl[T] Set(T)
         return out
 
     ## What is in both sets. Also written `a & b`.
-    fn intersection(self, other: Set(T)) -> Set(T) = Set.new(self.to_vec().filter(x => other.contains(x)))
+    fn intersection(self, other: Set(T)) -> Set(T) =
+        Set.new(self.to_vec().filter(x => other.contains(x)))
 
     ## What is only in this set. Also written `a - b`.
-    fn difference(self, other: Set(T)) -> Set(T) = Set.new(self.to_vec().filter(x => not other.contains(x)))
+    fn difference(self, other: Set(T)) -> Set(T) =
+        Set.new(self.to_vec().filter(x => not other.contains(x)))
 
     ## What is in exactly one of the sets. Also written `a ^ b`.
-    fn symmetric_difference(self, other: Set(T)) -> Set(T) = self.difference(other).union(other.difference(self))
+    fn symmetric_difference(self, other: Set(T)) -> Set(T) =
+        self.difference(other).union(other.difference(self))
 
     fn is_subset(self, other: Set(T)) -> bool = self.to_vec().all(x => other.contains(x))
 

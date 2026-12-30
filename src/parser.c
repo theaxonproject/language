@@ -774,7 +774,7 @@ static Node *parse_params(Parser *p, Node *fn, bool types_required) {
 
 static void lambda_body(Parser *p, Node *fn) {
     fn->c = parse_body(p, parse_inline_statement);
-    if (fn->c->kind != N_BLOCK) fn->flags |= NF_EXPR;
+    fn->flags |= NF_EXPR;
     finish(p, fn);
 }
 
@@ -1675,7 +1675,7 @@ static Node *parse_fn(Parser *p, Node *attrs) {
     n->end = prev_end(p);
     if (accept(p, TK_ASSIGN)) {
         n->c = parse_body(p, parse_expr);
-        if (n->c->kind != N_BLOCK) n->flags |= NF_EXPR;
+        n->flags |= NF_EXPR; /* the value of a block is that of its last statement */
         n->end = n->c->end;
     } else if (kind(p) == TK_NEWLINE && kind_at(p, 1) == TK_INDENT) {
         n->c = parse_block(p);

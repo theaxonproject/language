@@ -2,8 +2,8 @@
 ##
 ##     for row in try csv.parse("name,age\nAda,36\n") do
 ##         println(row)
-use serde
 use reflect
+use serde
 
 ## Reads CSV text into rows of fields. Fields may be quoted with `"` and then
 ## contain delimiters, line breaks, and doubled quotes.
@@ -22,7 +22,8 @@ fn parse(text: str, delimiter: str = ",") -> Vec(Vec(str))!str
             at += 1
             loop do
                 let end = text.scan("\"", at)
-                if end == text.len() then return Err(f"invalid csv: the quoted field in line {text[0..start].count("\n") + 1} does not end")
+                if end == text.len() then
+                    return Err(f"invalid csv: the quoted field in line {text[0..start].count("\n") + 1} does not end")
                 field += text[at..end]
                 at = end + 1
                 if text.byte_at(at) != 34 then break
@@ -49,7 +50,10 @@ fn parse_records(text: str, delimiter: str = ",") -> Vec(Map(str, str))!str
     let names = rows[0]
     let mut records: Vec(Map(str, str)) = []
     for i in 1..rows.len() do
-        if rows[i].len() != names.len() then return Err(f"invalid csv: row {i + 1} has {rows[i].len()} fields instead of {names.len()}")
+        if rows[i].len() != names.len() then
+            return Err(
+                f"invalid csv: row {i + 1} has {rows[i].len()} fields instead of {names.len()}",
+            )
         let mut record: Map(str, str) = {}
         for j in 0..names.len() do
             record.insert(names[j], rows[i][j])
@@ -68,15 +72,24 @@ fn parse_as(T: type) -> fn(str) -> any!str
             let mut data: Map(str, any) = {}
             for (name, field) in record do
                 if let Some(field_type) = types.get(name) then
-                    data.insert(name, try _convert(field, field_type).map_err(e => f"invalid csv: row {i + 2}, {name}: {e}"))
+                    data.insert(
+                        name,
+                        try _convert(field, field_type).map_err(e =>
+                            f"invalid csv: row {i + 2}, {name}: {e}"),
+                    )
             out.push(try serde.read(T, data).map_err(e => f"invalid csv: row {i + 2}: {e}"))
         return Ok(out)
+
     return read_text
 
 ## Fields are text; numbers and bools have to be converted.
 fn _convert(field: str, T: type) -> any!str
     let name = T.kind()
-    if name == "Option" then return if field.is_empty() then Ok(none) else _convert(field, T.args().get(0).unwrap_or(str))
+    if name == "Option" then
+        return if field.is_empty() then
+            Ok(none)
+        else
+            _convert(field, T.args().get(0).unwrap_or(str))
     if name == "bool" or name.contains("int") or name.contains("float") then
         return field.trim().parse(T).map_err(_ => f"`{field}` is not a value of type {T.name()}")
     return Ok(field)
@@ -97,11 +110,13 @@ fn stringify(rows: Vec(any), delimiter: str = ",") -> str
             out += _line(data, delimiter)
     return out
 
-fn _line(fields: Vec(any), delimiter: str) -> str = fields.map(f => _field(f, delimiter)).join(delimiter) + "\n"
+fn _line(fields: Vec(any), delimiter: str) -> str =
+    fields.map(f => _field(f, delimiter)).join(delimiter) + "\n"
 
 fn _field(value: any, delimiter: str) -> str
     let data = serde.simplify(value)
-    if type_of(data) == Map or type_of(data) == Vec then panic(f"a value of type {type_of(value).name()} does not fit into a field")
+    if type_of(data) == Map or type_of(data) == Vec then
+        panic(f"a value of type {type_of(value).name()} does not fit into a field")
     let text = if data is none then "" else data.to_string()
     let plain = text.scan("\"\r\n" + delimiter) == text.len() and text.trim() == text
     return if plain then text else "\"" + text.replace("\"", "\"\"") + "\""

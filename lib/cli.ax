@@ -40,19 +40,63 @@ impl App
 
     ## An argument without `--`. It is required unless it has a default value;
     ## the last one may take many values.
-    fn arg(mut self, name: str, help: str = "", default: str? = none, many: bool = false, required: bool = true, values: Vec(str) = []) -> App
-        self.args.push(_Arg{ name: name, kind: _Kind.Positional, short: "", help: help, default: default, many: many, required: required and default is none, values: values })
+    fn arg(
+        mut self,
+        name: str,
+        help: str = "",
+        default: str? = none,
+        many: bool = false,
+        required: bool = true,
+        values: Vec(str) = [],
+    ) -> App
+        self.args.push(_Arg{
+            name: name,
+            kind: _Kind.Positional,
+            short: "",
+            help: help,
+            default: default,
+            many: many,
+            required: required and default is none,
+            values: values,
+        })
         return self
 
     ## A switch: `--verbose` or `-v`.
     fn flag(mut self, name: str, short: str = "", help: str = "") -> App
-        self.args.push(_Arg{ name: name, kind: _Kind.Flag, short: short, help: help, default: none, many: false, required: false, values: [] })
+        self.args.push(_Arg{
+            name: name,
+            kind: _Kind.Flag,
+            short: short,
+            help: help,
+            default: none,
+            many: false,
+            required: false,
+            values: [],
+        })
         return self
 
     ## An option with a value: `--output file`, `--output=file`, or `-o file`.
     ## `values` limits what is allowed.
-    fn option(mut self, name: str, short: str = "", help: str = "", default: str? = none, many: bool = false, required: bool = false, values: Vec(str) = []) -> App
-        self.args.push(_Arg{ name: name, kind: _Kind.Option, short: short, help: help, default: default, many: many, required: required, values: values })
+    fn option(
+        mut self,
+        name: str,
+        short: str = "",
+        help: str = "",
+        default: str? = none,
+        many: bool = false,
+        required: bool = false,
+        values: Vec(str) = [],
+    ) -> App
+        self.args.push(_Arg{
+            name: name,
+            kind: _Kind.Option,
+            short: short,
+            help: help,
+            default: default,
+            many: many,
+            required: required,
+            values: values,
+        })
         return self
 
     ## A command with arguments of its own, such as `git commit`.
@@ -65,7 +109,8 @@ impl App
         self.parent = parent
         return self
 
-    fn full_name(self) -> str = if self.parent.is_empty() then self.name else f"{self.parent} {self.name}"
+    fn full_name(self) -> str =
+        if self.parent.is_empty() then self.name else f"{self.parent} {self.name}"
 
     ## Reads the arguments of the program. Answers `--help` and `--version` by
     ## itself and then ends the program.
@@ -98,10 +143,14 @@ impl App
                             m.command = Some((arg, try found.parse_from(args.skip(i))))
                             i = args.len()
                             continue
-                        case None then return self._wrong(f"there is no command `{arg}`{_similar(arg, commands.map(c => c.name))}")
+                        case None then
+                            return self._wrong(f"there is no command `{arg}`{_similar(arg, commands.map(c => c.name))}")
                 free.push(arg)
                 # everything after a program to be run belongs to that program
-                if free.len() == positional.len() and positional.last().unwrap().many and positional.last().unwrap().name == "args" then only_free = true
+                if free.len() == positional.len()
+                        and positional.last().unwrap().many
+                        and positional.last().unwrap().name == "args" then
+                    only_free = true
                 continue
             if arg == "--" then
                 only_free = true
@@ -110,7 +159,14 @@ impl App
                 let (name, value) = match arg[2..].split_once("=") do
                     case Some((name, value)) then (name, Some(value))
                     case None then (arg[2..], none)
-                i = try self._option(mut ref m, f"--{name}", self.args.find(a => a.kind != _Kind.Positional and a.name == name), value, args, i)
+                i = try self._option(
+                    mut ref m,
+                    f"--{name}",
+                    self.args.find(a => a.kind != _Kind.Positional and a.name == name),
+                    value,
+                    args,
+                    i,
+                )
             else # one or more short options: -v, -abc, -n5
                 let mut rest = arg[1..]
                 while not rest.is_empty() do
@@ -118,17 +174,31 @@ impl App
                     rest = rest[c.len()..]
                     let found = self.args.find(a => a.short == c and a.kind != _Kind.Positional)
                     let takes_value = found.is_some_and(a => a.kind == _Kind.Option)
-                    let value = if takes_value and not rest.is_empty() then Some(rest.trim_start("=")) else none
+                    let value = if takes_value and not rest.is_empty() then
+                        Some(rest.trim_start("="))
+                    else
+                        none
                     if takes_value then rest = ""
                     i = try self._option(mut ref m, f"-{c}", found, value, args, i)
         try self._assign(mut ref m, positional, free)
-        if m.command is none and not commands.is_empty() and positional.is_empty() and args.is_empty() then return self._wrong("a command is missing")
+        if m.command is none
+                and not commands.is_empty()
+                and positional.is_empty()
+                and args.is_empty() then
+            return self._wrong("a command is missing")
         for a in self.args do
             if a.required and not m.given.contains_key(a.name) then
-                return self._wrong(if a.kind == _Kind.Option then f"the option `--{a.name}` is missing" else f"the argument <{a.name}> is missing")
+                return self._wrong(
+                    if a.kind == _Kind.Option then
+                        f"the option `--{a.name}` is missing"
+                    else
+                        f"the argument <{a.name}> is missing",
+                )
         return Ok(m)
 
-    fn _option(self, m: mut ref Matches, shown: str, found: _Arg?, value: str?, args: Vec(str), at: int) -> int!str
+    fn _option(
+        self, m: mut ref Matches, shown: str, found: _Arg?, value: str?, args: Vec(str), at: int,
+    ) -> int!str
         if found is none then
             if shown == "--help" or shown == "-h" then
                 print(self.help())
@@ -143,9 +213,11 @@ impl App
             if value is not none then return self._wrong(f"the option `{shown}` takes no value")
             m.flags.insert(option.name, m.flags.get_or(option.name, 0) + 1)
             return Ok(at)
-        if value is none and at >= args.len() then return self._wrong(f"the option `{shown}` needs a value")
+        if value is none and at >= args.len() then
+            return self._wrong(f"the option `{shown}` needs a value")
         let text = value.unwrap_or_else(() => args[at])
-        if m.given.contains_key(option.name) and not option.many then return self._wrong(f"the option `{shown}` is given twice")
+        if m.given.contains_key(option.name) and not option.many then
+            return self._wrong(f"the option `{shown}` is given twice")
         try self._allowed(option, text)
         m.given.get_or_insert(option.name, []).push(text)
         return Ok(if value is none then at + 1 else at)
@@ -159,7 +231,10 @@ impl App
         for (i, arg) in positional.enumerate() do
             # leave enough values for the required arguments that follow
             let later = positional.skip(i + 1).count(a => a.required)
-            let count = if arg.many then max(free.len() - at - later, 0) else min(1, free.len() - at)
+            let count = if arg.many then
+                max(free.len() - at - later, 0)
+            else
+                min(1, free.len() - at)
             if count == 0 then continue
             for value in free[at..at + count] do
                 try self._allowed(arg, value)
@@ -169,7 +244,9 @@ impl App
         return Ok(())
 
     fn _wrong(self, message: str) -> any!str
-        return Err(f"{message}\n\n{self.usage()}\nTry `{self.full_name()} --help` for more information.")
+        return Err(
+            f"{message}\n\n{self.usage()}\nTry `{self.full_name()} --help` for more information.",
+        )
 
     ## One line that shows how the program is called.
     fn usage(self) -> str
@@ -187,13 +264,25 @@ impl App
         let title = f"{self.name} {self.version}".trim()
         out.push(if self.about.is_empty() then title else f"{title}\n{self.about}")
         out.push("\n" + self.usage())
-        let positional = self.args.filter(a => a.kind == _Kind.Positional).map(a => (f"<{a.name}>", _describe(a)))
-        if positional.any(p => not p.1.is_empty()) then out.push("\nArguments:\n" + _table(positional))
-        if not self.commands.is_empty() then out.push("\nCommands:\n" + _table(self.commands.map(c => (c.name, c.about))))
+        let positional = self.args
+            .filter(a => a.kind == _Kind.Positional)
+            .map(a => (f"<{a.name}>", _describe(a)))
+        if positional.any(p => not p.1.is_empty()) then
+            out.push("\nArguments:\n" + _table(positional))
+        if not self.commands.is_empty() then
+            out.push("\nCommands:\n" + _table(self.commands.map(c => (c.name, c.about))))
         let mut options = self.args.filter(a => a.kind != _Kind.Positional).map(a =>
-            (f"{if a.short.is_empty() then "    " else f"-{a.short}, "}--{a.name}{if a.kind == _Kind.Option then f" <{a.name}>" else ""}", _describe(a)))
-        if not self.args.any(a => a.name == "help") then options.push((if self.args.any(a => a.short == "h") then "    --help" else "-h, --help", "Show this help"))
-        if not self.version.is_empty() and not self.args.any(a => a.name == "version") then options.push(("-V, --version", "Show the version"))
+            (
+                f"{if a.short.is_empty() then "    " else f"-{a.short}, "}--{a.name}{if a.kind == _Kind.Option then f" <{a.name}>" else ""}",
+                _describe(a),
+            ))
+        if not self.args.any(a => a.name == "help") then
+            options.push((
+                if self.args.any(a => a.short == "h") then "    --help" else "-h, --help",
+                "Show this help",
+            ))
+        if not self.version.is_empty() and not self.args.any(a => a.name == "version") then
+            options.push(("-V, --version", "Show the version"))
         out.push("\nOptions:\n" + _table(options))
         return out.join("\n") + "\n"
 
@@ -212,7 +301,8 @@ fn _table(rows: Vec((str, str))) -> str
 fn _similar(name: str, known: Vec(str)) -> str
     let best = known.map(k => (name.distance(k), k)).sort().first()
     return match best do
-        case Some((d, k)) if d <= max(1, name.trim_start("-").len() / 3) then f"; did you mean `{k}`?"
+        case Some((d, k)) if d <= max(1, name.trim_start("-").len() / 3) then
+            f"; did you mean `{k}`?"
         case _ then ""
 
 ## The arguments that were given.
@@ -226,7 +316,9 @@ impl Matches
     ## The value of an argument or option, or its default value.
     fn value(self, name: str) -> str!str
         if let Some(values) = self.given.get(name) then return Ok(values[0])
-        let arg = try self.app.args.find(a => a.name == name).ok_or(f"the program has no argument `{name}`")
+        let arg = try self.app.args
+            .find(a => a.name == name)
+            .ok_or(f"the program has no argument `{name}`")
         return arg.default.ok_or(f"the argument `{name}` is missing")
 
     ## Like `value`, but `none` if there is no value.
@@ -245,13 +337,16 @@ impl Matches
     fn count(self, name: str) -> int = self.flags.get_or(name, 0)
 
     ## Was an argument or option given on the command line?
-    fn contains(self, name: str) -> bool = self.given.contains_key(name) or self.flags.contains_key(name)
+    fn contains(self, name: str) -> bool =
+        self.given.contains_key(name) or self.flags.contains_key(name)
 
     ## The value of an argument, converted to a number or another type:
     ## `matches.value_as("port", int)`.
     fn value_as(self, name: str, T: type) -> any!str
         let text = try self.value(name)
-        return text.parse(T).map_err(_ => f"`{text}` is not a value of type {T.name()} for `{name}`")
+        return text
+            .parse(T)
+            .map_err(_ => f"`{text}` is not a value of type {T.name()} for `{name}`")
 
 # ---------------------------------------------------------------- terminals
 
@@ -297,5 +392,8 @@ fn prompt(question: str) -> str?
 
 ## Asks a question that is answered with yes or no.
 fn confirm(question: str, default: bool = false) -> bool
-    let answer = prompt(f"{question} [{if default then "Y/n" else "y/N"}] ").unwrap_or("").trim().to_lower()
+    let answer = prompt(f"{question} [{if default then "Y/n" else "y/N"}] ")
+        .unwrap_or("")
+        .trim()
+        .to_lower()
     return if answer.is_empty() then default else answer == "y" or answer == "yes"

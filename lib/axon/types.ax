@@ -4,7 +4,7 @@
 ## `unify` fills in as soon as something is known about them.
 
 use axon.ast
-use axon.ast.{ Node, Diagnostic }
+use axon.ast.{ Diagnostic, Node }
 
 enum Tk
     ## Not known, or deliberately not checked.
@@ -201,7 +201,13 @@ impl Module
     fn report(mut self, code: str, at: Node, message: str, help: str = "")
         for d in self.found do
             if d.start == at.pos and d.end == at.end and d.code == code then return
-        self.found.push(Diagnostic{ code: code, message: message, help: help, start: at.pos, end: at.end })
+        self.found.push(Diagnostic{
+            code: code,
+            message: message,
+            help: help,
+            start: at.pos,
+            end: at.end,
+        })
 
 impl Fun
     ## The name for messages, such as `Stack.push`.
@@ -214,14 +220,38 @@ let _builtins: Map(str, TypeDecl) = _make_builtins()
 
 fn _make_builtins() -> Map(str, TypeDecl)
     let mut out: Map(str, TypeDecl) = {}
+
     fn add(name: str)
-        out.insert(name, TypeDecl{ name: name, sort: Sort.Builtin, module: none, node: ast.nothing() })
-    for name in ["any", "never", "void", "bool", "int", "int8", "int16", "int32", "uint8", "uint16", "uint32", "uint64"] do add(name)
-    for name in ["float64", "float32", "str", "Vec", "Map", "Tuple", "Range", "Function", "type", "Module", "Handle"] do add(name)
+        out.insert(name, TypeDecl{
+            name: name,
+            sort: Sort.Builtin,
+            module: none,
+            node: ast.nothing(),
+        })
+
+    for name in [
+        "any", "never", "void", "bool", "int", "int8", "int16", "int32", "uint8", "uint16",
+        "uint32", "uint64",
+    ] do
+        add(name)
+    for name in [
+        "float64", "float32", "str", "Vec", "Map", "Tuple", "Range", "Function", "type", "Module",
+        "Handle",
+    ] do
+        add(name)
     for name in ["Task", "Channel", "Option", "Result"] do add(name)
-    for name in ["int8", "int16", "int32", "uint8", "uint16", "uint32", "uint64"] do out[name].fallback = out["int"]
+    for name in ["int8", "int16", "int32", "uint8", "uint16", "uint32", "uint64"] do
+        out[name].fallback = out["int"]
     out["float32"].fallback = out["float64"]
-    for (name, parameters) in [("Vec", "T"), ("Map", "KV"), ("Range", "T"), ("Task", "T"), ("Channel", "T"), ("Option", "T"), ("Result", "TE")] do
+    for (name, parameters) in [
+        ("Vec", "T"),
+        ("Map", "KV"),
+        ("Range", "T"),
+        ("Task", "T"),
+        ("Channel", "T"),
+        ("Option", "T"),
+        ("Result", "TE"),
+    ] do
         out[name].generics = parameters.chars().map(p => new_param(p, []))
     return out
 
@@ -234,7 +264,8 @@ fn builtins() -> Map(str, TypeDecl) = _builtins
 ## A list that has the same type `n` times. (`[t; n]` would make copies.)
 fn times(t: Type, n: int) -> Vec(Type) = (0..n).to_vec().map(_ => t)
 
-fn _simple(kind: Tk, name: str) -> Type = Type{ kind: kind, decl: builtin(name), args: [], open: false }
+fn _simple(kind: Tk, name: str) -> Type =
+    Type{ kind: kind, decl: builtin(name), args: [], open: false }
 
 let ANY = _simple(Tk.Any, "any")
 ## Like `ANY`, for expressions from which nothing in particular is expected.
@@ -258,7 +289,18 @@ let FUNCTION = builtin("Function")
 let TUPLE = builtin("Tuple")
 let TYPE = builtin("type")
 
-let _codes: Map(str, int) = { "int": 1, "int8": 2, "int16": 3, "int32": 4, "uint8": 5, "uint16": 6, "uint32": 7, "uint64": 8, "float64": 9, "float32": 10 }
+let _codes: Map(str, int) = {
+    "int": 1,
+    "int8": 2,
+    "int16": 3,
+    "int32": 4,
+    "uint8": 5,
+    "uint16": 6,
+    "uint32": 7,
+    "uint64": 8,
+    "float64": 9,
+    "float32": 10,
+}
 
 const _TO_OPTION = 11
 const _TO_RESULT = 12
@@ -282,21 +324,26 @@ fn named(decl: TypeDecl, args: Vec(Type) = []) -> Type
             case "Module" then return MODULE
             case "type" then return Type{ kind: Tk.Meta, decl: TYPE, args: [ANY], open: false }
             case "float32" then return Type{ kind: Tk.Float, decl: decl, args: [], open: false }
-            case "Function" | "Tuple" | "Handle" then return Type{ kind: Tk.Named, decl: decl, args: [], open: false }
+            case "Function" | "Tuple" | "Handle" then
+                return Type{ kind: Tk.Named, decl: decl, args: [], open: false }
             case _ then return Type{ kind: Tk.Int, decl: decl, args: [], open: false }
     let mut all = args
     if args.len() < decl.generics.len() then
         # `Range` alone means a range of integers; other arguments are not checked
-        all = args.concat(times(if same(decl, RANGE) then INT else ANY, decl.generics.len() - args.len()))
+        all = args.concat(times(
+            if same(decl, RANGE) then INT else ANY, decl.generics.len() - args.len(),
+        ))
     return Type{ kind: Tk.Named, decl: decl, args: all, open: _open(all) }
 
 fn option_of(t: Type) -> Type = Type{ kind: Tk.Named, decl: OPTION, args: [t], open: t.open }
 
-fn result_of(ok: Type, err: Type) -> Type = Type{ kind: Tk.Named, decl: RESULT, args: [ok, err], open: ok.open or err.open }
+fn result_of(ok: Type, err: Type) -> Type =
+    Type{ kind: Tk.Named, decl: RESULT, args: [ok, err], open: ok.open or err.open }
 
 fn vec_of(t: Type) -> Type = Type{ kind: Tk.Named, decl: VEC, args: [t], open: t.open }
 
-fn map_of(key: Type, value: Type) -> Type = Type{ kind: Tk.Named, decl: MAP, args: [key, value], open: key.open or value.open }
+fn map_of(key: Type, value: Type) -> Type =
+    Type{ kind: Tk.Named, decl: MAP, args: [key, value], open: key.open or value.open }
 
 fn range_of(t: Type) -> Type = Type{ kind: Tk.Named, decl: RANGE, args: [t], open: t.open }
 
@@ -305,15 +352,31 @@ fn task_of(t: Type) -> Type = Type{ kind: Tk.Named, decl: TASK, args: [t], open:
 fn meta_of(t: Type) -> Type = Type{ kind: Tk.Meta, decl: TYPE, args: [t], open: t.open }
 
 fn tuple_of(args: Vec(Type)) -> Type
-    return if args.is_empty() then VOID else Type{ kind: Tk.Tuple, decl: TUPLE, args: args, open: _open(args) }
+    return if args.is_empty() then
+        VOID
+    else
+        Type{ kind: Tk.Tuple, decl: TUPLE, args: args, open: _open(args) }
 
 fn fn_of(params: Vec(Type), result: Type, required: int, variadic: bool = false) -> Type
     let args = params.concat([result])
-    return Type{ kind: Tk.Fn, decl: FUNCTION, args: args, open: _open(args), required: required, variadic: variadic }
+    return Type{
+        kind: Tk.Fn,
+        decl: FUNCTION,
+        args: args,
+        open: _open(args),
+        required: required,
+        variadic: variadic,
+    }
 
 ## A type parameter of a declaration.
 fn new_param(name: str, bounds: Vec(Type)) -> Type
-    let decl = TypeDecl{ name: name, sort: Sort.Param, module: none, node: ast.nothing(), bounds: bounds }
+    let decl = TypeDecl{
+        name: name,
+        sort: Sort.Param,
+        module: none,
+        node: ast.nothing(),
+        bounds: bounds,
+    }
     return Type{ kind: Tk.Param, decl: decl, args: [], open: true }
 
 ## A type that is not known yet.
@@ -349,12 +412,16 @@ fn show(t: Type) -> str
     match t.kind do
         case Tk.Any then return "any"
         case Tk.Var then return "_"
-        case Tk.Meta then return if t.args[0].is_unknown() then "type" else f"type {show(t.args[0])}"
+        case Tk.Meta then
+            return if t.args[0].is_unknown() then "type" else f"type {show(t.args[0])}"
         case Tk.Tuple then return "(" + t.args.map(show).join(", ") + ")"
         case Tk.Fn then
             let params = t.args.take(t.args.len() - 1).map(show).join(", ")
             let result = prune(t.result())
-            return if result.kind == Tk.Void then f"fn({params})" else f"fn({params}) -> {show(result)}"
+            return if result.kind == Tk.Void then
+                f"fn({params})"
+            else
+                f"fn({params}) -> {show(result)}"
         case Tk.Named then
             if t.is_option() then return _operand(t.args[0]) + "?"
             if t.is_result() then
@@ -377,7 +444,14 @@ fn subst(t: Type) -> Type
         case Tk.Var then return if t.bound then subst(t.link) else t
         case _ then
             let args = t.args.map(subst)
-            return Type{ kind: t.kind, decl: t.decl, args: args, open: _open(args), required: t.required, variadic: t.variadic }
+            return Type{
+                kind: t.kind,
+                decl: t.decl,
+                args: args,
+                open: _open(args),
+                required: t.required,
+                variadic: t.variadic,
+            }
 
 ## Lets type parameters stand for something while `f` runs.
 fn with_params[T](mut params: Vec(Type), values: Vec(Type), f: fn() -> T) -> T
@@ -449,7 +523,10 @@ fn _unify(want: Type, have: Type) -> bool
         if w.args.len() != h.args.len() then return false
     else if not same(w.decl, h.decl) then
         return false
-    if same(w.decl, RANGE) and prune(w.args[0]).kind == Tk.Int and prune(h.args[0]).kind == Tk.Int then return true
+    if same(w.decl, RANGE)
+            and prune(w.args[0]).kind == Tk.Int
+            and prune(h.args[0]).kind == Tk.Int then
+        return true
     for (i, a) in w.args.enumerate() do
         if not _unify(a, h.args[i]) then return false
     return true
@@ -486,17 +563,26 @@ fn _conversion(want: Type, have: Type) -> int
         if w.is_option() then
             # a plain value becomes `Some(value)`
             let inner = _conversion(w.args[0], if h.is_option() then h.args[0] else h)
-            return if inner < 0 or (inner == 0 and h.is_option()) then inner else _TO_OPTION + (inner << 4)
+            return if inner < 0 or (inner == 0 and h.is_option()) then
+                inner
+            else
+                _TO_OPTION + (inner << 4)
         if w.is_result() and h.is_result() then
             let ok = _conversion(w.args[0], h.args[0])
             let err = if ok < 0 then -1 else _conversion(w.args[1], h.args[1])
-            return if err < 0 then -1 else if ok == 0 and err == 0 then 0 else _TO_RESULT + (ok << 4) + (err << 20)
+            return if err < 0 then
+                -1
+            else if ok == 0 and err == 0 then
+                0
+            else
+                _TO_RESULT + (ok << 4) + (err << 20)
     return if _unify(w, h) then 0 else -1
 
 ## Every type can be compared, copied and so on; these traits are for bounds.
 let _natural = ["Eq", "Ord", "Hash", "Clone", "Copy", "Debug", "Send", "Sync"]
 
-fn _is_natural(decl: TypeDecl) -> bool = decl.module is not none and decl.module.name == "core" and _natural.contains(decl.name)
+fn _is_natural(decl: TypeDecl) -> bool =
+    decl.module is not none and decl.module.name == "core" and _natural.contains(decl.name)
 
 ## Does a type implement a trait?
 fn implements(t: Type, wanted: TypeDecl) -> bool
@@ -520,7 +606,8 @@ fn trait_args(t: Type, wanted: TypeDecl) -> Vec(Type)
             case none then []
     let mut decl: any = t.decl
     while decl is not none do
-        if let Some(found) = decl.traits.find(i => same(i.trait_type, wanted)) then return impl_args(found, t)
+        if let Some(found) = decl.traits.find(i => same(i.trait_type, wanted)) then
+            return impl_args(found, t)
         decl = decl.fallback
     return []
 
@@ -529,7 +616,8 @@ fn impl_args(found: TraitImpl, t: Type) -> Vec(Type)
     let owner = found.owner
     if owner.trait_args.is_empty() then return []
     let fill = owner.generics.map(_ => fresh())
-    let parts = with_params(owner.generics, fill, () => [owner.self_type].concat(owner.trait_args).map(subst))
+    let parts = with_params(owner.generics, fill, () =>
+        [owner.self_type].concat(owner.trait_args).map(subst))
     _unify(parts[0], t)
     return parts.skip(1)
 
@@ -540,7 +628,8 @@ fn similar(name: str, known: Vec(str)) -> str
     let mut best = ""
     let mut low = max(1, name.len() / 3) + 1
     for k in known do
-        if best == "" and k.len() > 2 and name.starts_with(k) and not k.starts_with("_") then best = k
+        if best == "" and k.len() > 2 and name.starts_with(k) and not k.starts_with("_") then
+            best = k
         if (k.len() - name.len()).abs() >= low then continue
         let d = if k.to_lower() == name.to_lower() then 0 else name.distance(k)
         if d < low and not k.starts_with("_") then

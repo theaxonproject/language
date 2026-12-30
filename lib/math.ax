@@ -135,13 +135,17 @@ fn median(values: Vec(float)) -> float
     if values.is_empty() then panic("the median of no values is undefined")
     let sorted = values.sort()
     let middle = sorted.len() / 2
-    return if sorted.len() % 2 == 1 then sorted[middle] else (sorted[middle - 1] + sorted[middle]) / 2.0
+    return if sorted.len() % 2 == 1 then
+        sorted[middle]
+    else
+        (sorted[middle - 1] + sorted[middle]) / 2.0
 
 ## The variance of a sample.
 fn variance(values: Vec(float)) -> float
     if values.len() < 2 then panic("the variance needs at least two values")
     let average = mean(values)
-    return values.fold(0.0, (sum, x) => sum + (x - average) * (x - average)) / (values.len() - 1) as float
+    return values.fold(0.0, (sum, x) =>
+        sum + (x - average) * (x - average)) / (values.len() - 1) as float
 
 ## The standard deviation of a sample.
 fn stdev(values: Vec(float)) -> float = sqrt(variance(values))

@@ -143,58 +143,70 @@ trait Iterator(T)
     ## The first `n` values.
     fn take(mut self, n: int) -> Generator(T)
         let mut left = n
+
         fn step() -> T?
             left -= 1
             return if left < 0 then none else self.next()
+
         return Generator{ step: step }
 
     ## All values but the first `n`.
     fn skip(mut self, n: int) -> Generator(T)
         let mut left = n
+
         fn step() -> T?
             while left > 0 do
                 left -= 1
                 try self.next()
             return self.next()
+
         return Generator{ step: step }
 
     ## The values before the first one that does not fulfill a condition.
     fn take_while(mut self, f: fn(T) -> bool) -> Generator(T)
         let mut done = false
+
         fn step() -> T?
             if done then return none
             let x = try self.next()
             done = not f(x)
             return if done then none else Some(x)
+
         return Generator{ step: step }
 
     ## The values from the first one on that does not fulfill a condition.
     fn skip_while(mut self, f: fn(T) -> bool) -> Generator(T)
         let mut skipping = true
+
         fn step() -> T?
             let mut x = try self.next()
             while skipping and f(x) do
                 x = try self.next()
             skipping = false
             return Some(x)
+
         return Generator{ step: step }
 
     ## Pairs of positions and values.
     fn enumerate(mut self) -> Generator((int, T))
         let mut i = -1
+
         fn step() -> (int, T)?
             let x = try self.next()
             i += 1
             return Some((i, x))
+
         return Generator{ step: step }
 
     ## Pairs of values from two sequences; ends with the shorter one.
     fn zip[U](mut self, other: any) -> Generator((T, U))
         let mut second = iterate(other)
+
         fn step() -> (T, U)?
             let x = try self.next()
             let y = try second.next()
             return Some((x, y))
+
         return Generator{ step: step }
 
     ## The values of this sequence, followed by those of another one.
@@ -265,9 +277,11 @@ fn iterate[T](items: any) -> Generator(T)
     let list = if type_of(items) == Vec or type_of(items) == Range then items else items.iter()
     if type_of(list).implements(Iterator) then return Generator{ step: () => list.next() }
     let mut i = -1
+
     fn step() -> T?
         i += 1
         return list.get(i)
+
     return Generator{ step: step }
 
 ## Collections that `for` can walk through: `iter` returns a list, an iterator,
@@ -315,9 +329,10 @@ impl[T] Option(T)
     fn and_then[U](self, f: fn(T) -> U?) -> U? = if self is none then none else f(self.unwrap())
 
     ## Keeps the value only when it fulfills a condition.
-    fn filter(self, f: fn(T) -> bool) -> T? = if self is not none and f(self.unwrap()) then self else none
+    fn filter(self, f: fn(T) -> bool) -> T? =
+        if self is not none and f(self.unwrap()) then self else none
 
-    fn or(self, other: T?) -> T? = if self is none then other else self
+    fn or (self, other: T?) -> T? = if self is none then other else self
 
     fn or_else(self, f: fn() -> T?) -> T? = if self is none then f() else self
 
@@ -344,7 +359,8 @@ impl[T, E] Result(T, E)
 
     extern fn unwrap_or(self, default: T) -> T
 
-    fn unwrap_or_else(self, f: fn(E) -> T) -> T = if self.is_ok() then self.unwrap() else f(self.unwrap_err())
+    fn unwrap_or_else(self, f: fn(E) -> T) -> T =
+        if self.is_ok() then self.unwrap() else f(self.unwrap_err())
 
     ## The value as an Option, without the error.
     extern fn ok(self) -> T?
@@ -352,11 +368,14 @@ impl[T, E] Result(T, E)
     ## The error as an Option.
     extern fn err(self) -> E?
 
-    fn map[U](self, f: fn(T) -> U) -> U!E = if self.is_ok() then Ok(f(self.unwrap())) else Err(self.unwrap_err())
+    fn map[U](self, f: fn(T) -> U) -> U!E =
+        if self.is_ok() then Ok(f(self.unwrap())) else Err(self.unwrap_err())
 
-    fn map_err[F](self, f: fn(E) -> F) -> T!F = if self.is_ok() then Ok(self.unwrap()) else Err(f(self.unwrap_err()))
+    fn map_err[F](self, f: fn(E) -> F) -> T!F =
+        if self.is_ok() then Ok(self.unwrap()) else Err(f(self.unwrap_err()))
 
-    fn and_then[U](self, f: fn(T) -> U!E) -> U!E = if self.is_ok() then f(self.unwrap()) else Err(self.unwrap_err())
+    fn and_then[U](self, f: fn(T) -> U!E) -> U!E =
+        if self.is_ok() then f(self.unwrap()) else Err(self.unwrap_err())
 
     fn or_else(self, f: fn(E) -> T!E) -> T!E = if self.is_ok() then self else f(self.unwrap_err())
 
@@ -471,7 +490,10 @@ impl str
 
     ## Puts something in front of every line that is not empty.
     fn indent(self, prefix: str) -> str
-        return self.split("\n").map(line => if line.trim().is_empty() then line else prefix + line).join("\n")
+        return self
+            .split("\n")
+            .map(line => if line.trim().is_empty() then line else prefix + line)
+            .join("\n")
 
     ## Removes the spaces that all lines begin with.
     fn dedent(self) -> str
@@ -491,7 +513,10 @@ impl str
 
     ## "customer_name" becomes "customerName".
     fn to_camel_case(self) -> str
-        return _words(self).enumerate().map(e => if e.0 == 0 then e.1.to_lower() else e.1.to_lower().capitalize()).join("")
+        return _words(self)
+            .enumerate()
+            .map(e => if e.0 == 0 then e.1.to_lower() else e.1.to_lower().capitalize())
+            .join("")
 
     ## The next position, from `from` on, whose byte is in `set` (or is not,
     ## when `inside` is true); the length if there is none. For scanners.
@@ -529,16 +554,19 @@ impl str
 
     ## Fills up with a character on the left until the string is `width`
     ## characters long.
-    fn pad_start(self, width: int, fill: str = " ") -> str = fill.repeat(width - self.char_count()) + self
+    fn pad_start(self, width: int, fill: str = " ") -> str =
+        fill.repeat(width - self.char_count()) + self
 
-    fn pad_end(self, width: int, fill: str = " ") -> str = self + fill.repeat(width - self.char_count())
+    fn pad_end(self, width: int, fill: str = " ") -> str =
+        self + fill.repeat(width - self.char_count())
 
     fn center(self, width: int, fill: str = " ") -> str
         let missing = max(0, width - self.char_count())
         return fill.repeat(missing / 2) + self + fill.repeat(missing - missing / 2)
 
     ## The first letter as a capital, the rest unchanged.
-    fn capitalize(self) -> str = if self.is_empty() then self else self.sub(0, 1).to_upper() + self.sub(1, self.len())
+    fn capitalize(self) -> str =
+        if self.is_empty() then self else self.sub(0, 1).to_upper() + self.sub(1, self.len())
 
     ## Negative, zero, or positive when the string sorts before, with, or after
     ## another one.
@@ -554,8 +582,11 @@ impl str
         for i in 0..x.len() do
             let mut next = [i + 1]
             for j in 0..y.len() do
-                let mut best = min(min(row[j + 1], next[j]) + 1, row[j] + (if x[i] == y[j] then 0 else 1))
-                if i > 0 and j > 0 and x[i] == y[j - 1] and x[i - 1] == y[j] then best = min(best, before[j - 1] + 1)
+                let mut best = min(
+                    min(row[j + 1], next[j]) + 1, row[j] + (if x[i] == y[j] then 0 else 1),
+                )
+                if i > 0 and j > 0 and x[i] == y[j - 1] and x[i - 1] == y[j] then
+                    best = min(best, before[j - 1] + 1)
                 next.push(best)
             before = row
             row = next
@@ -585,7 +616,10 @@ fn _words(text: str) -> Vec(str)
             word = ""
             continue
         let after_lower = i > 0 and (chars[i - 1].is_lower() or chars[i - 1].is_digit())
-        let before_lower = i > 0 and chars[i - 1].is_upper() and i + 1 < chars.len() and chars[i + 1].is_lower()
+        let before_lower = i > 0
+            and chars[i - 1].is_upper()
+            and i + 1 < chars.len()
+            and chars[i + 1].is_lower()
         if c.is_upper() and (after_lower or before_lower) and not word.is_empty() then
             words.push(word)
             word = ""
@@ -610,7 +644,8 @@ impl int
 
     fn max(self, other: Self) -> Self = if other > self then other else self
 
-    fn clamp(self, low: Self, high: Self) -> Self = if self < low then low else if self > high then high else self
+    fn clamp(self, low: Self, high: Self) -> Self =
+        if self < low then low else if self > high then high else self
 
     ## -1, 0, or 1.
     fn signum(self) -> int = if self > 0 then 1 else if self < 0 then -1 else 0
@@ -661,7 +696,8 @@ impl int
 
     extern fn trailing_zeros(self) -> int
 
-    fn compare(self, other: Self) -> int = if self < other then -1 else if self > other then 1 else 0
+    fn compare(self, other: Self) -> int =
+        if self < other then -1 else if self > other then 1 else 0
 
 impl int8
     const MAX: int8 = 127
@@ -723,7 +759,8 @@ impl float64
 
     fn max(self, other: Self) -> Self = if other > self or self != self then other else self
 
-    fn clamp(self, low: Self, high: Self) -> Self = if self < low then low else if self > high then high else self
+    fn clamp(self, low: Self, high: Self) -> Self =
+        if self < low then low else if self > high then high else self
 
     fn signum(self) -> int = if self > 0.0 then 1 else if self < 0.0 then -1 else 0
 
@@ -741,7 +778,8 @@ impl float64
 
     extern fn from_bits(bits: uint64) -> float
 
-    fn compare(self, other: Self) -> int = if self < other then -1 else if self > other then 1 else 0
+    fn compare(self, other: Self) -> int =
+        if self < other then -1 else if self > other then 1 else 0
 
 impl float32
     ## The bits of the number, for hashing and serialization.
@@ -1143,7 +1181,8 @@ impl[T] Range(T)
     fn iter(self) -> Range(T) = self
 
     ## The number at a position.
-    fn get(self, index: int) -> T? = if index < 0 or index >= self.len() then none else Some(self.start + index)
+    fn get(self, index: int) -> T? =
+        if index < 0 or index >= self.len() then none else Some(self.start + index)
 
     ## Every n-th number: `(0..10).step_by(5)` goes through 0 and 5.
     fn step_by(self, step: int) -> StepRange

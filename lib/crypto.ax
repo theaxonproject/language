@@ -87,14 +87,17 @@ extern fn _from_hex(text: str) -> Vec(uint8)?
 
 fn base64_encode(data: any) -> str = _to_base64(data, _BASE64, true)
 
-fn base64_decode(text: str) -> Vec(uint8)!str = _from_base64(text, _BASE64).ok_or("the text is not valid base64")
+fn base64_decode(text: str) -> Vec(uint8)!str =
+    _from_base64(text, _BASE64).ok_or("the text is not valid base64")
 
 ## Base64 with `-` and `_` and without `=`, for addresses and file names.
 fn base64url_encode(data: any) -> str = _to_base64(data, _BASE64[0..62] + "-_", false)
 
-fn base64url_decode(text: str) -> Vec(uint8)!str = _from_base64(text, _BASE64[0..62] + "-_").ok_or("the text is not valid base64")
+fn base64url_decode(text: str) -> Vec(uint8)!str =
+    _from_base64(text, _BASE64[0..62] + "-_").ok_or("the text is not valid base64")
 
 ## Two hexadecimal digits for each byte.
 fn hex_encode(data: any) -> str = _to_hex(data)
 
-fn hex_decode(text: str) -> Vec(uint8)!str = _from_hex(text).ok_or("the text is not valid hexadecimal")
+fn hex_decode(text: str) -> Vec(uint8)!str =
+    _from_hex(text).ok_or("the text is not valid hexadecimal")

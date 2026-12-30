@@ -101,7 +101,10 @@ impl _Parser
             if text is none then
                 self.pos = start
                 return Ok(node)
-            let (first, second) = text.unwrap().split_once(",").unwrap_or((text.unwrap(), text.unwrap()))
+            let (first, second) = text
+                .unwrap()
+                .split_once(",")
+                .unwrap_or((text.unwrap(), text.unwrap()))
             if not first.is_digit() or not (second.is_digit() or second.is_empty()) then # an ordinary brace
                 self.pos = start
                 return Ok(node)
@@ -152,7 +155,8 @@ impl _Parser
             if name.is_empty() or not name.replace("_", "").is_alnum() or name[0..1].is_digit() then
                 self.pos = start
                 return self.fail("this is not a name for a group")
-            if self.names.contains_key(name) then return self.fail(f"two groups with the name `{name}`")
+            if self.names.contains_key(name) then
+                return self.fail(f"two groups with the name `{name}`")
             self.groups += 1
             index = self.groups
             self.names.insert(name, index)
@@ -201,9 +205,13 @@ impl _Parser
             case "e" then 27
             case "0" then 0
             case "x" | "u" then
-                let digits = if self.accept("{") then self.until("}").unwrap_or("") else self.digits(if c == "x" then 2 else 4)
+                let digits = if self.accept("{") then
+                    self.until("}").unwrap_or("")
+                else
+                    self.digits(if c == "x" then 2 else 4)
                 let n = digits.parse_radix(16).unwrap_or(-1)
-                if n < 0 or n > _LAST then return self.fail(f"`\\{c}` needs the number of a character")
+                if n < 0 or n > _LAST then
+                    return self.fail(f"`\\{c}` needs the number of a character")
                 n
             case "" then return self.fail("a backslash at the end")
             case _ then
@@ -250,11 +258,21 @@ impl _Parser
                 if high < low then return self.fail("the range ends before it starts")
             ranges.push((low, high))
         self.pos += 1
-        return Ok(_Node.Class(_merge(if self.ignore_case then _both_cases(ranges) else ranges), negated))
+        return Ok(_Node.Class(
+            _merge(if self.ignore_case then _both_cases(ranges) else ranges), negated,
+        ))
 
 const _DIGITS = [(48, 57)]
 const _WORD = [(48, 57), (65, 90), (95, 95), (97, 122)]
-const _SPACES = [(9, 13), (32, 32), (0x85, 0x85), (0xa0, 0xa0), (0x2000, 0x200a), (0x2028, 0x2029), (0x3000, 0x3000)]
+const _SPACES = [
+    (9, 13),
+    (32, 32),
+    (0x85, 0x85),
+    (0xa0, 0xa0),
+    (0x2000, 0x200a),
+    (0x2028, 0x2029),
+    (0x3000, 0x3000),
+]
 
 fn _named_class(name: str) -> Vec((int, int))? = match name do
     case "d" then Some(_DIGITS)
@@ -433,8 +451,19 @@ impl Regex
         let slots = try _execute(self.program, text, from, 2 * self.groups + 2, false)
         let mut groups: Vec(str?) = []
         for i in 0..=self.groups do
-            groups.push(if slots[2 * i] < 0 or slots[2 * i + 1] < 0 then none else Some(text[slots[2 * i]..slots[2 * i + 1]]))
-        return Some(Match{ text: text[slots[0]..slots[1]], start: slots[0], end: slots[1], groups: groups, names: self.names })
+            groups.push(
+                if slots[2 * i] < 0 or slots[2 * i + 1] < 0 then
+                    none
+                else
+                    Some(text[slots[2 * i]..slots[2 * i + 1]]),
+            )
+        return Some(Match{
+            text: text[slots[0]..slots[1]],
+            start: slots[0],
+            end: slots[1],
+            groups: groups,
+            names: self.names,
+        })
 
     ## All matches that do not overlap.
     fn find_all(self, text: str) -> Vec(Match)
@@ -533,7 +562,8 @@ fn find(pattern: str, text: str) -> Match? = compile(pattern).find(text)
 fn find_all(pattern: str, text: str) -> Vec(Match) = compile(pattern).find_all(text)
 
 ## Replaces all matches of a pattern; see `Regex.replace`.
-fn replace(pattern: str, text: str, replacement: any) -> str = compile(pattern).replace_all(text, replacement)
+fn replace(pattern: str, text: str, replacement: any) -> str =
+    compile(pattern).replace_all(text, replacement)
 
 ## The parts of a text between the matches of a pattern.
 fn split(pattern: str, text: str) -> Vec(str) = compile(pattern).split(text)

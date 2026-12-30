@@ -65,7 +65,8 @@ impl Editor
     fn remember(mut self, line: str)
         if line.trim() == "" or self.history.last() == Some(line) or line.contains("\n") then return
         self.history.push(line)
-        if self.history.len() > self.limit then self.history = self.history.skip(self.history.len() - self.limit)
+        if self.history.len() > self.limit then
+            self.history = self.history.skip(self.history.len() - self.limit)
         if self._file == "" then return
         # it does not matter much if the history cannot be saved
         try io.create_dir_all(io.Path.new(self._file).parent().text) catch _ then return
@@ -120,7 +121,8 @@ impl Editor
             let key = self._key()
             match key do
                 case "enter" then return Input.Line(self._text)
-                case "end-of-input" then return if self._text == "" then Input.End else Input.Line(self._text)
+                case "end-of-input" then
+                    return if self._text == "" then Input.End else Input.Line(self._text)
                 case "ctrl-c" then return Input.Interrupted
                 case "ctrl-d" if self._text == "" then return Input.End
                 case "ctrl-d" | "delete" then self._delete(self._cursor, self._next())
@@ -149,7 +151,10 @@ impl Editor
                 case "ctrl-r" then
                     if self._search() then return Input.Line(self._text)
                 case "tab" then self._complete()
-                case _ if key.starts_with("ctrl-") or key.starts_with("alt-") or key == "unknown" then ()
+                case _ if key.starts_with("ctrl-") or key.starts_with(
+                    "alt-",
+                ) or key == "unknown" then
+                    ()
                 case _ then self._insert(key)
             self._draw(prompt)
 
@@ -166,14 +171,19 @@ impl Editor
         self._delete(from, to)
 
     ## The start of the character before the cursor.
-    fn _previous(self) -> int = self._cursor - (self._text[0..self._cursor].chars().last().unwrap_or("").len())
+    fn _previous(self) -> int =
+        self._cursor - (self._text[0..self._cursor].chars().last().unwrap_or("").len())
 
-    fn _next(self) -> int = self._cursor + (self._text[self._cursor..].char_at(0).unwrap_or("").len())
+    fn _next(self) -> int =
+        self._cursor + (self._text[self._cursor..].char_at(0).unwrap_or("").len())
 
     fn _word_start(self) -> int
         let before = self._text[0..self._cursor].trim_end()
         let word = before.chars().reverse().take_while(_in_word)
-        return if word.is_empty() then before.len() - before.chars().last().unwrap_or("").len() else before.len() - word.join("").len()
+        return if word.is_empty() then
+            before.len() - before.chars().last().unwrap_or("").len()
+        else
+            before.len() - word.join("").len()
 
     fn _word_end(self) -> int
         let after = self._text[self._cursor..]
@@ -188,7 +198,8 @@ impl Editor
         if found.is_empty() then return
         let mut common = found[0]
         for text in found do
-            while not text.starts_with(common) do common = common[0..common.len() - common.chars().last().unwrap().len()]
+            while not text.starts_with(common) do
+                common = common[0..common.len() - common.chars().last().unwrap().len()]
         if common.len() > length then
             self._delete(self._cursor - length, self._cursor)
             self._insert(common)
@@ -204,7 +215,9 @@ impl Editor
         let before = (self._text, self._cursor)
         let mut at = self.history.len()
         loop do
-            let found = (0..min(at + 1, self.history.len())).rev().find(i => self.history[i].contains(wanted))
+            let found = (0..min(at + 1, self.history.len()))
+                .rev()
+                .find(i => self.history[i].contains(wanted))
             if let Some(i) = found then
                 at = i
                 self._text = self.history[i]
@@ -276,9 +289,31 @@ fn _width(text: str) -> int
         else width += char_width(c)
     return width
 
-const _COMBINING = [(0x300, 0x36F), (0x483, 0x489), (0x591, 0x5BD), (0x610, 0x61A), (0x64B, 0x65F), (0x200B, 0x200F), (0x20D0, 0x20F0), (0xFE00, 0xFE0F), (0xFE20, 0xFE2F)]
+const _COMBINING = [
+    (0x300, 0x36F),
+    (0x483, 0x489),
+    (0x591, 0x5BD),
+    (0x610, 0x61A),
+    (0x64B, 0x65F),
+    (0x200B, 0x200F),
+    (0x20D0, 0x20F0),
+    (0xFE00, 0xFE0F),
+    (0xFE20, 0xFE2F),
+]
 
-const _WIDE = [(0x1100, 0x115F), (0x2E80, 0xA4CF), (0xAC00, 0xD7A3), (0xF900, 0xFAFF), (0xFE30, 0xFE6F), (0xFF00, 0xFF60), (0xFFE0, 0xFFE6), (0x1F300, 0x1F64F), (0x1F680, 0x1F6FF), (0x1F900, 0x1FAFF), (0x20000, 0x3FFFD)]
+const _WIDE = [
+    (0x1100, 0x115F),
+    (0x2E80, 0xA4CF),
+    (0xAC00, 0xD7A3),
+    (0xF900, 0xFAFF),
+    (0xFE30, 0xFE6F),
+    (0xFF00, 0xFF60),
+    (0xFFE0, 0xFFE6),
+    (0x1F300, 0x1F64F),
+    (0x1F680, 0x1F6FF),
+    (0x1F900, 0x1FAFF),
+    (0x20000, 0x3FFFD),
+]
 
 ## How many columns a character takes in a terminal: 0 for marks that combine
 ## with others, 2 for wide ones such as "漢" and "🐱".
@@ -296,6 +331,13 @@ fn _in_columns(items: Vec(str), width: int) -> str
     let rows = (shown.len() + count - 1) / count
     let mut out: Vec(str) = []
     for row in 0..rows do
-        out.push((0..count).to_vec().filter_map(c => shown.get(c * rows + row)).map(i => i + " ".repeat(cell - i.char_count())).join("").trim_end())
+        out.push(
+            (0..count)
+                .to_vec()
+                .filter_map(c => shown.get(c * rows + row))
+                .map(i => i + " ".repeat(cell - i.char_count()))
+                .join("")
+                .trim_end(),
+        )
     if shown.len() < items.len() then out.push(f"... and {items.len() - shown.len()} more")
     return out.join("\n")

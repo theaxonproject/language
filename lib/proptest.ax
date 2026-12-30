@@ -59,7 +59,11 @@ impl Gen
                     m.insert(key, self.make(args.get(1).unwrap_or(int)))
                 m
             case "Option" then if self.chance(0.25) then none else Some(self.make(args[0]))
-            case "Result" then if self.chance(0.25) then Err(self.make(args.get(1).unwrap_or(str))) else Ok(self.make(args[0]))
+            case "Result" then
+                if self.chance(0.25) then
+                    Err(self.make(args.get(1).unwrap_or(str)))
+                else
+                    Ok(self.make(args[0]))
             case "tuple" then reflect.make_tuple(args.map(t => self.make(t)))
             case "Range" then
                 let a = self._int(int)
@@ -74,9 +78,14 @@ impl Gen
                 let variants = T.variants()
                 # with a small size only variants that do not contain others
                 let plain = variants.filter(v => v.1.is_empty())
-                let (name, payload) = self.pick(if self.size <= 1 and not plain.is_empty() then plain else variants)
+                let (name, payload) = self.pick(
+                    if self.size <= 1 and not plain.is_empty() then plain else variants,
+                )
                 reflect.make_variant(T, name, payload.map(p => self.smaller().make(p.1))).unwrap()
-            case _ then panic(f"cannot make random values of the type {T.name()}; implement Generate for it")
+            case _ then
+                panic(
+                    f"cannot make random values of the type {T.name()}; implement Generate for it",
+                )
 
     fn smaller(self) -> Gen = Gen{ rng: self.rng, size: self.size * 2 / 3 }
 
@@ -89,7 +98,10 @@ impl Gen
     fn _float(self) -> float
         if self.chance(0.1) then return self.pick([0.0, 1.0, -1.0, 0.1, 1e10, -1e-10, 1e300])
         let whole = self.int_in(-self.size, self.size) as float
-        return if self.chance(0.3) then whole else whole + (self.rng.float() * 1000.0).round() as float / 1000.0
+        return if self.chance(0.3) then
+            whole
+        else
+            whole + (self.rng.float() * 1000.0).round() as float / 1000.0
 
     ## A random text with some unusual characters.
     fn text(self) -> str
@@ -100,7 +112,10 @@ impl Gen
             out += if plain or self.chance(0.7) then
                 str.from_code(self.int_in(97, 122))
             else
-                self.pick([" ", "\n", "\t", "\"", "\\", "'", "{", "0", "9", "-", ".", ",", "A", "Z", "_", "é", "ß", "ж", "中", "🦀", "\0"])
+                self.pick([
+                    " ", "\n", "\t", "\"", "\\", "'", "{", "0", "9", "-", ".", ",", "A", "Z", "_",
+                    "é", "ß", "ж", "中", "🦀", "\0",
+                ])
         return out
 
     fn list(self, T: type) -> Vec(any)
@@ -113,7 +128,12 @@ impl Gen
 ## The kind of a type, with a common name for all integers and all floats.
 fn _kind(T: type) -> str
     let kind = T.kind()
-    return if kind.contains("int") then "int" else if kind.starts_with("float") then "float" else kind
+    return if kind.contains("int") then
+        "int"
+    else if kind.starts_with("float") then
+        "float"
+    else
+        kind
 
 fn _limits(T: type) -> (int, int) = match T do
     case int8 then (-128, 127)
@@ -146,7 +166,8 @@ fn shrink(value: any) -> Vec(any)
             let chars = value.chars()
             let mut out = _shorter(chars).map(c => c.join(""))
             for (i, c) in chars.enumerate() do
-                if c != "a" and i < 100 then out.push(chars[0..i].join("") + "a" + chars[i + 1..].join(""))
+                if c != "a" and i < 100 then
+                    out.push(chars[0..i].join("") + "a" + chars[i + 1..].join(""))
             out
         case "Vec" then _shorter(value).concat(_shrink_each(value))
         case "Map" then
@@ -154,13 +175,17 @@ fn shrink(value: any) -> Vec(any)
                 let mut m: Map(any, any) = {}
                 for (k, v) in entries do m.insert(k, v)
                 m)
-        case "tuple" then _shrink_each(reflect.values(value)).map(parts => reflect.make_tuple(parts))
+        case "tuple" then
+            _shrink_each(reflect.values(value)).map(parts => reflect.make_tuple(parts))
         case "Option" then
             let mut out: Vec(any) = [none]
             out.extend(shrink(value.unwrap()).map(x => Some(x)))
             out
         case "Result" then
-            if value.is_ok() then shrink(value.unwrap()).map(x => Ok(x)) else shrink(value.unwrap_err()).map(x => Err(x))
+            if value.is_ok() then
+                shrink(value.unwrap()).map(x => Ok(x))
+            else
+                shrink(value.unwrap_err()).map(x => Err(x))
         case "struct" then
             let fields = reflect.to_map(value)
             let names = fields.keys()
@@ -170,8 +195,15 @@ fn shrink(value: any) -> Vec(any)
                 reflect.make_struct(T, m).ok())
         case "enum" then
             let name = reflect.variant_name(value)
-            let mut out: Vec(any) = T.variants().filter(v => v.1.is_empty() and v.0 != name).take(1).filter(_ => not reflect.values(value).is_empty()).map(v => reflect.make_variant(T, v.0, []).unwrap())
-            out.extend(_shrink_each(reflect.values(value)).filter_map(parts => reflect.make_variant(T, name, parts).ok()))
+            let mut out: Vec(any) = T.variants()
+                .filter(v => v.1.is_empty() and v.0 != name)
+                .take(1)
+                .filter(_ => not reflect.values(value).is_empty())
+                .map(v => reflect.make_variant(T, v.0, []).unwrap())
+            out.extend(
+                _shrink_each(reflect.values(value)).filter_map(parts =>
+                    reflect.make_variant(T, name, parts).ok()),
+            )
             out
         case _ then []
 
@@ -217,7 +249,11 @@ fn _failure(f: any, args: Vec(any)) -> str?
 fn check(f: any, cases: int = 100, seed: int? = none) -> int!str
     let params = f.params()
     let count = process.env("PROPTEST_CASES").and_then(n => n.parse(int).ok()).unwrap_or(cases)
-    let start = process.env("PROPTEST_SEED").and_then(n => n.parse(int).ok()).or(seed).unwrap_or_else(() => Rng.new().int(0, 999999999))
+    let start = process
+        .env("PROPTEST_SEED")
+        .and_then(n => n.parse(int).ok())
+        .or(seed)
+        .unwrap_or_else(() => Rng.new().int(0, 999999999))
     for i in 0..count do
         let g = Gen.new(start + i, 1 + i * 40 / count)
         let args = params.map(p => g.make(p.1))
@@ -229,7 +265,9 @@ fn check(f: any, cases: int = 100, seed: int? = none) -> int!str
 
 fn _show(value: any) -> str
     if value is none or type_of(value) != str then return value.to_string()
-    return "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\t", "\\t").replace("\0", "\\0") + "\""
+    return "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace(
+        "\t", "\\t",
+    ).replace("\0", "\\0") + "\""
 
 fn _simplify(f: any, args: Vec(any), message: str) -> (Vec(any), str, int)
     let mut best = args
@@ -262,7 +300,9 @@ fn for_all(T: type, property: fn(any) -> any, cases: int = 100, seed: int? = non
 ## Tests something with state: applies random commands of the type C to a new
 ## state, again and again. `step` gets the state and a command, and panics or
 ## returns `false` when something is wrong.
-fn check_commands[S](new: fn() -> S, C: type, step: fn(S, any) -> any, cases: int = 100, seed: int? = none)
+fn check_commands[S](
+    new: fn() -> S, C: type, step: fn(S, any) -> any, cases: int = 100, seed: int? = none,
+)
     for_all(Vec(C), commands =>
         let state = new()
         commands.all(command => match step(state, command) do

@@ -1,8 +1,10 @@
 ## The running program, its environment, and other programs.
-use io.{ IoError, Reader, Writer, Closer, BufReader }
 use io
+use io.{ BufReader, Closer, IoError, Reader, Writer }
 
-extern fn _start_process(argv: Vec(str), dir: str?, env: Map(str, str)?, stdin: int, stdout: int, stderr: int) -> (Handle, Handle?, Handle?, Handle?)!(str, str)
+extern fn _start_process(
+    argv: Vec(str), dir: str?, env: Map(str, str)?, stdin: int, stdout: int, stderr: int,
+) -> (Handle, Handle?, Handle?, Handle?)!(str, str)
 
 extern fn _wait_process(process: Handle, block: bool) -> int
 
@@ -78,7 +80,9 @@ impl Command
 
     ## A command line for the shell of the system.
     fn shell(line: str) -> Command
-        return Command{ argv: if platform() == "windows" then ["cmd", "/c", line] else ["sh", "-c", line] }
+        return Command{
+            argv: if platform() == "windows" then ["cmd", "/c", line] else ["sh", "-c", line],
+        }
 
     fn arg(mut self, value: str) -> Command
         self.argv.push(value)
@@ -108,8 +112,14 @@ impl Command
     fn _start(self, out: int, err: int) -> Child!IoError
         let input = if self.input is none then _INHERIT else _PIPE
         let started = _start_process(self.argv, self.dir, self.vars, input, out, err)
-        let (process, stdin, stdout, stderr) = try started.map_err(e => io._failure(f"start {self.argv[0]}", e))
-        let child = Child{ process: process, stdin: stdin.map(h => Pipe{ handle: h }), stdout: stdout.map(h => Pipe{ handle: h }), stderr: stderr.map(h => Pipe{ handle: h }) }
+        let (process, stdin, stdout, stderr) = try started.map_err(e =>
+            io._failure(f"start {self.argv[0]}", e))
+        let child = Child{
+            process: process,
+            stdin: stdin.map(h => Pipe{ handle: h }),
+            stdout: stdout.map(h => Pipe{ handle: h }),
+            stderr: stderr.map(h => Pipe{ handle: h }),
+        }
         if let Some(text) = self.input then
             let pipe = child.stdin.unwrap()
             task do
@@ -129,7 +139,12 @@ impl Command
         let errors = task do child.stderr.unwrap().read_all().unwrap_or(Vec.zeros(0))
         let text = child.stdout.unwrap().read_all().unwrap_or(Vec.zeros(0))
         let status = child.wait()
-        return Ok(Output{ status: status, stdout: str.from_utf8_lossy(text), stderr: str.from_utf8_lossy(errors.join()), bytes: text })
+        return Ok(Output{
+            status: status,
+            stdout: str.from_utf8_lossy(text),
+            stderr: str.from_utf8_lossy(errors.join()),
+            bytes: text,
+        })
 
     ## Starts the program with pipes for its output, without waiting for it.
     fn spawn(self) -> Child!IoError = self._start(_PIPE, _PIPE)
@@ -182,7 +197,9 @@ struct Pipe
 
 impl Pipe as Reader
     fn read(self, buf: mut ref [uint8]) -> int!IoError
-        let bytes = try io._read(self.handle, buf.len()).map_err(e => io._failure("read from a program", e))
+        let bytes = try io
+            ._read(self.handle, buf.len())
+            .map_err(e => io._failure("read from a program", e))
         buf.copy_from(bytes)
         return Ok(bytes.len())
 

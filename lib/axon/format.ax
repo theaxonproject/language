@@ -1,0 +1,868 @@
+## The formatter behind `axfmt`.
+##
+## It works on the tokens of a program, not on its syntax tree, so that comments
+## and line breaks survive where they make sense:
+##
+## - Every level is indented by four spaces, and the space between two tokens
+##   follows from what they are.
+## - A list in brackets stays on one line if it fits into 100 columns, unless
+##   there is a line break after the opening bracket. Otherwise its elements get
+##   lines of their own, with a comma after the last one.
+## - Lines that go on with `.name`, `and`, `or`, or `|>` keep their breaks, and
+##   long ones get such breaks.
+## - Imports are sorted, those from the standard library first.
+##
+## In the end the syntax trees before and after are compared, so formatting can
+## never change what a program does.
+use axstd.axon.ast
+use axstd.axon.ast.{ Diagnostic, Kind, Node }
+
+const WIDTH = 100
+
+enum _Sort
+    Token
+    Group
+    Block
+    Comment
+
+## Part of a line of code.
+struct _Item
+    sort: _Sort
+    ## The kind of a token, or the opening bracket of a group.
+    kind: str
+    ## The text of a token or comment. For a block, the comment on the line above.
+    text: str
+    ## Is there a space before it?
+    space: bool
+    ## Did it start a new line?
+    breaks: bool = false
+    group: any = none
+    lines: Vec(_Line) = []
+
+## Brackets with what is inside.
+struct _Group
+    open: str
+    close: str
+    parts: Vec(_Part)
+    ## There was a line break after the opening bracket.
+    broken: bool
+    ## Everything has to get its own line because of comments.
+    forced: bool
+    ## May a comma follow the last part?
+    comma: bool
+    ## `a[i]`
+    index: bool
+    ## Many short elements, which are not worth a line each.
+    fills: bool = false
+    ## Comments before the closing bracket.
+    below: Vec(str) = []
+    ## The text on one line, if it can be written like that.
+    flat: str? = none
+
+struct _Part
+    items: Vec(_Item)
+    above: Vec(str)
+    beside: str = ""
+    breaks: bool
+
+struct _Line
+    ## Empty for a line that is only a comment.
+    items: Vec(_Item)
+    comment: str = ""
+    ## The column of the comment, to find out if comments are aligned.
+    column: int = 0
+    gap: int = 0
+    ## Is there an empty line above?
+    blank: bool
+
+# ---------------------------------------------------------------- reading
+
+struct _Reader
+    text: str
+    tokens: Vec((str, int, int))
+    at: int = 0
+    ## The kind of the last token, whether it was a prefix, and its end.
+    previous: str = ""
+    prefix: bool = false
+    end: int = 0
+
+const _OPERATORS = [
+    "=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", "=>", "->", "|>", "+", "-",
+    "*", "/", "%", "&", "|", "^", "~", "<<", ">>", "==", "!=", "<", "<=", ">", ">=", "..", "..=",
+    ",", ":", ";", "(", "[", "{", "!",
+]
+
+## Keywords that stand for values, so that `-` after them is a subtraction.
+const _VALUES = [
+    "name", "int", "float", "str", "rawstr", "fstr", "char", "self", "none", "true", "false", ")",
+    "]", "}", "?",
+]
+
+## Moves comments to the block they belong to: the lexer reports the comments
+## between two lines before the tokens for the indentation of the second one.
+fn _settle_comments(text: str, tokens: Vec((str, int, int))) -> Vec((str, int, int))
+    let mut out: Vec((str, int, int)) = []
+    let mut waiting: Vec((str, int, int)) = []
+    let mut columns = [0]
+    let mut end = 0
+    for token in tokens do
+        let (kind, start, stop) = token
+        match kind do
+            case "comment" then
+                if text[end..start].contains("\n") or out.is_empty() then
+                    waiting.push(token)
+                else
+                    out.push(token)
+                end = stop
+                continue
+            case "newline" then out.push(token)
+            case "indent" then
+                columns.push(_column(text, start))
+                out.push(token)
+            case "dedent" then
+                let column = columns.pop().unwrap_or(0)
+                while not waiting.is_empty() and _column(text, waiting[0].1) >= column do
+                    out.push(waiting.remove(0))
+                out.push(token)
+            case _ then
+                out.extend(waiting)
+                waiting.clear()
+                out.push(token)
+                end = stop
+    return out
+
+fn _column(text: str, pos: int) -> int = pos - (text[0..pos].rfind("\n").unwrap_or(-1) + 1)
+
+impl _Reader
+    fn kind(self) -> str = self.tokens[self.at].0
+
+    fn token_text(self) -> str = self.text[self.tokens[self.at].1..self.tokens[self.at].2]
+
+    ## The text between the last token and this one.
+    fn gap(self) -> str = self.text[self.end..max(self.tokens[self.at].1, self.end)]
+
+    fn advance(mut self)
+        self.previous = self.kind()
+        self.end = self.tokens[self.at].2
+        self.at += 1
+
+    ## Reads the lines of a block, including the token that ends it.
+    fn lines(mut self) -> Vec(_Line)
+        let mut out: Vec(_Line) = []
+        loop do
+            match self.kind() do
+                case "eof" then return out
+                case "dedent" then
+                    self.at += 1
+                    return out
+                case "newline" | "indent" then self.at += 1
+                case "comment" then
+                    out.push(_Line{
+                        items: [],
+                        comment: _tidy(self.token_text()),
+                        blank: self.gap().count("\n") > 1,
+                    })
+                    self.advance()
+                case _ then out.push(self.line())
+
+    fn line(mut self) -> _Line
+        let blank = self.gap().count("\n") > 1
+        self.previous = ""
+        self.prefix = false
+        let mut line = _Line{ items: self.sequence(false), blank: blank }
+        if self.kind() == "comment" then
+            line.comment = _tidy(self.token_text())
+            line.column = _column(self.text, self.tokens[self.at].1)
+            line.gap = self.gap().len()
+            self.advance()
+        if self.kind() == "newline" then self.at += 1
+        if self.kind() == "indent" then
+            self.at += 1
+            line.items.push(_Item{
+                sort: _Sort.Block,
+                kind: "block",
+                text: line.comment,
+                space: false,
+                lines: self.lines(),
+            })
+            line.comment = ""
+        return line
+
+    ## What comes after the comments at this place?
+    fn after_comments(self) -> int
+        let mut at = self.at
+        while self.tokens[at].0 == "comment" do at += 1
+        return at
+
+    ## Reads tokens up to the end of the line, or of a part of a group.
+    fn sequence(mut self, inside: bool) -> Vec(_Item)
+        let mut items: Vec(_Item) = []
+        loop do
+            let kind = self.kind()
+            match kind do
+                case "eof" | "dedent" then return items
+                case "newline" then
+                    if not inside or self.tokens[self.at + 1].0 != "indent" then return items
+                    items.push(self.block(""))
+                case "comment" then
+                    let next = self.tokens[self.after_comments()].0
+                    if inside and next == "newline" then
+                        let comment = _tidy(self.token_text())
+                        self.advance()
+                        items.push(self.block(comment))
+                        continue
+                    if next == "newline"
+                            or next == "eof"
+                            or next == "dedent"
+                            or (inside and [",", ")", "]", "}"].contains(next)) then
+                        return items
+                    items.push(_Item{
+                        sort: _Sort.Comment,
+                        kind: kind,
+                        text: _tidy(self.token_text()),
+                        space: true,
+                        breaks: self.gap().contains("\n"),
+                    })
+                    self.advance()
+                case "," | ")" | "]" | "}" if inside then return items
+                case "(" | "[" | "{" then items.push(self.group())
+                case _ then
+                    let space = self.space_before(kind)
+                    let breaks = self.gap().contains("\n")
+                    let prefix = kind == "~"
+                        or (["-", "*", "&"].contains(kind) and not _VALUES.contains(self.previous))
+                    items.push(_Item{
+                        sort: _Sort.Token,
+                        kind: kind,
+                        text: self.token_text(),
+                        space: space,
+                        breaks: breaks,
+                    })
+                    self.advance()
+                    self.prefix = prefix
+
+    ## A block inside of brackets.
+    fn block(mut self, comment: str) -> _Item
+        self.at += if self.kind() == "newline" then 2 else 1
+        let lines = self.lines()
+        self.previous = "block"
+        self.prefix = false
+        return _Item{ sort: _Sort.Block, kind: "block", text: comment, space: false, lines: lines }
+
+    fn group(mut self) -> _Item
+        let open = self.kind()
+        let space = self.space_before(open)
+        let is_import = self.previous == "."
+        let is_call = not space and not ["", "(", "[", "{", ".", "!", "@"].contains(self.previous)
+        self.advance()
+        self.prefix = false
+        let mut g = _Group{
+            open: open,
+            close: if open == "(" then ")" else if open == "[" then "]" else "}",
+            parts: [],
+            broken: self.gap().contains("\n"),
+            forced: false,
+            comma: false,
+            index: open == "[" and is_call,
+        }
+        let mut commas = 0
+        let mut ends_with_comma = false
+        loop do
+            let mut above: Vec(str) = []
+            let breaks = self.gap().contains("\n")
+            while self.kind() == "comment" do
+                above.push(_tidy(self.token_text()))
+                self.advance()
+                g.forced = true
+            if self.kind() == g.close or self.kind() == "eof" then
+                g.below = above
+                break
+            let start = self.at
+            let mut part = _Part{ items: self.sequence(true), above: above, breaks: breaks }
+            let mut beside: Vec(str) = []
+            # comments above the closing bracket are no part of the last element
+            while self.kind() == "comment"
+                    and (
+                        not self.gap().contains("\n")
+                            or self.tokens[self.after_comments()].0 == ","
+                    ) do
+                beside.push(_tidy(self.token_text()))
+                self.advance()
+            ends_with_comma = self.kind() == ","
+            if ends_with_comma then
+                self.advance()
+                commas += 1
+            if self.kind() == "comment" and not self.gap().contains("\n") then
+                beside.push(_tidy(self.token_text()))
+                self.advance()
+            if not beside.is_empty() then g.forced = true
+            part.beside = beside.join(" ")
+            g.parts.push(part)
+            if self.at == start then break # cannot happen in a program without syntax errors
+        self.advance()
+        let repeats = g.parts.any(p => p.items.any(i => i.kind == ";"))
+        g.comma = not repeats
+            and (commas > 0 or (open == "(" and is_call) or open == "{")
+            and not g.index
+        g.broken = g.broken and not g.parts.is_empty()
+        if not g.forced
+                and g.parts.all(p => p.items.len() == 1 and p.items[0].sort == _Sort.Token) then
+            g.fills = is_import or (open == "[" and g.parts.len() > 8)
+        if not g.broken and not g.forced then
+            g.flat = _flat_group(
+                g,
+                keep_comma: ends_with_comma and open == "(" and not is_call and g.parts.len() == 1,
+            )
+        return _Item{ sort: _Sort.Group, kind: open, text: "", space: space, group: g }
+
+    ## Is there a space between the last token and one of this kind?
+    fn space_before(self, next: str) -> bool
+        let before = self.previous
+        if before == "" or before == "block" or self.prefix then return false
+        if [",", ")", "]", "?", ":", ";", "?.", ".", "!", "..", "..="].contains(next) then
+            # a range without a start: `case ..5`, `[a, ..rest]`
+            return (next == ".." or next == "..=")
+                and not _VALUES.contains(before)
+                and not ["(", "[", "{"].contains(before)
+        if ["(", "[", ".", "?.", "@", "!", "..", "..=", "..."].contains(before) then return false
+        if before == "{" then return next != "}"
+        if next == "(" then return not ["name", ")", "]", "}", "?", "fn", "self"].contains(before)
+        if next == "[" then
+            return not ["name", ")", "]", "?", "str", "fstr", "impl", "self"].contains(before)
+        if next == "{" then return not ["name", ")", "]"].contains(before)
+        return true
+
+## Puts a space after the `#` of a comment.
+fn _tidy(text: str) -> str
+    let text = text.trim_end()
+    if text.starts_with("###") then return text
+    let marks = if text.starts_with("##") then 2 else 1
+    let first = text[marks..].char_at(0).unwrap_or(" ")
+    return if first.is_alpha() or first.is_digit() or first == "`" or first == "\"" then
+        text[0..marks] + " " + text[marks..]
+    else
+        text
+
+## The text of a group on one line; none if that is not possible.
+fn _flat_group(g: _Group, keep_comma: bool) -> str?
+    let mut parts: Vec(str) = []
+    for p in g.parts do parts.push(try _flat(p.items))
+    if parts.is_empty() then return Some(g.open + g.close)
+    let inner = parts.join(", ") + (if keep_comma then "," else "")
+    return Some(if g.open == "{" then f"\{ {inner} \}" else g.open + inner + g.close)
+
+## The text of a sequence on one line, without the space before it.
+fn _flat(items: Vec(_Item)) -> str?
+    let mut out = ""
+    for (i, item) in items.enumerate() do
+        let text = match item.sort do
+            case _Sort.Token then item.text
+            case _Sort.Group then try item.group.flat
+            case _ then return none
+        out += if item.space and i > 0 then " " + text else text
+    return Some(out)
+
+# ---------------------------------------------------------------- writing
+
+struct _Writer
+    done: Vec(str) = []
+    line: str = ""
+    ## The indentation of the current line.
+    indent: int = 0
+    ## The current line ends with a comment.
+    commented: bool = false
+    ## Comments beside code: number of the line, width of the code, column and
+    ## gap in the source.
+    beside: Vec((int, int, int, int)) = []
+
+fn _width(text: str) -> int =
+    if text.contains("\n") then
+        text[0..text.find("\n").unwrap()].char_count()
+    else
+        text.char_count()
+
+impl _Writer
+    fn newline(mut self, indent: int)
+        self.done.push(self.line)
+        self.line = " ".repeat(indent)
+        self.indent = indent
+        self.commented = false
+
+    fn put(mut self, text: str)
+        if text.contains("\n") then # a string with several lines
+            let lines = (self.line + text).split("\n")
+            self.done.extend(lines.take(lines.len() - 1))
+            self.line = lines.last().unwrap()
+        else
+            self.line += text
+
+    fn comment(mut self, text: str, column: int = 0, gap: int = 0)
+        let is_beside = self.line.trim() != ""
+        if is_beside and gap > 0 then
+            self.beside.push((self.done.len(), self.line.char_count(), column, gap))
+        self.put(if is_beside then " " + text else text)
+        self.commented = true
+
+    fn fits(self, width: int) -> bool = self.line.char_count() + width <= WIDTH
+
+    ## Writes the lines of a block. The first one starts a new line; the last one
+    ## stays open.
+    fn block(mut self, lines: Vec(_Line), indent: int)
+        for (i, line) in lines.enumerate() do
+            if i > 0 and (line.blank or _needs_blank(lines, i)) then
+                self.newline(0)
+            self.newline(indent)
+            if line.items.is_empty() then
+                self.comment(line.comment)
+                continue
+            self.sequence(line.items, 0)
+            if line.comment != "" then self.comment(line.comment, line.column, line.gap)
+
+    ## Writes a sequence of items; `tail` is the width of what follows it on the
+    ## same line, and `inside` tells whether there are brackets around it.
+    fn sequence(mut self, items: Vec(_Item), tail: int, inside: bool = false)
+        let whole = _flat(items)
+        if whole is not none and not items.any(i => i.breaks and _may_break(i)) then
+            if self.fits(_width(whole.unwrap()) + tail) then return self.put(whole.unwrap())
+            if let Some(split) = self.split(items, inside) then
+                return self.sequence(split, tail, inside)
+        let has_block = items.any(i => i.sort == _Sort.Block)
+        let step = if has_block then 8 else 4
+        let base = self.indent
+        let at = self.breaks(items, tail)
+        let parameters = if items[0].kind == "fn"
+                and items.len() > 2
+                and items[1].kind == "name" then
+            items.position(i => i.kind == "(").unwrap_or(-1)
+        else
+            -1
+        let mut fresh = true # nothing on the line yet: no space
+        for (i, item) in items.enumerate() do
+            if i > 0 and (at.contains(i) or self.commented) then
+                self.newline(base + step)
+                fresh = true
+            let space = if item.space and not fresh then " " else ""
+            fresh = false
+            match item.sort do
+                case _Sort.Token then self.put(space + item.text)
+                case _Sort.Comment then
+                    if item.breaks and self.line.trim() != "" then self.newline(base + step)
+                    self.comment(item.text)
+                case _Sort.Block then
+                    if item.text != "" then self.comment(item.text)
+                    self.block(item.lines, base + 4)
+                    self.indent = base
+                    if i + 1 < items.len() then # `else` or `catch`
+                        self.newline(base)
+                        fresh = true
+                case _Sort.Group then
+                    # in the first line of a function, the parameters are split first
+                    let rest = if i == parameters then
+                        _header_rest(items, i + 1)
+                    else
+                        _rest(items, i + 1, at, tail)
+                    self.group(item.group, space, rest)
+        if self.commented and tail > 0 then self.newline(base)
+
+    ## Gives the body of a function, a closure, or a branch in a line that is too
+    ## long a line of its own.
+    fn split(self, items: Vec(_Item), inside: bool) -> Vec(_Item)?
+        let is_function = items[0].kind == "fn"
+            or (items[0].kind == "extern" and items.len() > 1 and items[1].kind == "fn")
+        let words = if inside then
+            ["then", "do", "=>"]
+        else if is_function then
+            ["="]
+        else
+            ["then", "do"]
+        let mut at = try items.position(i => i.sort == _Sort.Token and words.contains(i.kind))
+        if at + 1 >= items.len() then return none
+        let head = _flat(items.take(at + 1)).unwrap()
+        if is_function and not self.fits(_width(head)) then return none # split the parameters instead
+        return Some(_split_at(items, at))
+
+    ## The items that start a new line: where the author wants it, and in lines
+    ## that are too long.
+    fn breaks(self, items: Vec(_Item), tail: int) -> Vec(int)
+        let wanted = items
+            .enumerate()
+            .filter(e => e.0 > 0 and e.1.breaks and _may_break(e.1))
+            .map(e => e.0)
+        if not wanted.is_empty() then return wanted
+        # only the part before the first block
+        let count = items.position(i => i.sort == _Sort.Block).unwrap_or(items.len())
+        let header = items.take(count)
+        match _flat(header) do
+            case Some(text) if self.fits(_width(text) + tail) then return []
+            case None then return []
+            case _ then ()
+        let ends_open = count < items.len()
+        let tokens = header[(if items[0].kind == "else" then 1 else 0)..(if ends_open then count - 1 else count)].filter(
+            i => i.sort == _Sort.Token,
+        ).map(i => i.kind)
+        if ["then", "do", "else", "=>", "match", "case"].any(k => tokens.contains(k)) then return []
+        # `a and b and c`
+        let conditions = header
+            .enumerate()
+            .filter(e => e.0 > 0 and (e.1.kind == "and" or e.1.kind == "or"))
+            .map(e => e.0)
+        if not conditions.is_empty() then return conditions
+        # `value.first(...).second(...)`
+        if tokens.any(k => not _BEFORE_CHAIN.contains(k)) then return []
+        let start = header.enumerate().filter(e =>
+            ["=", "+=", "in", "return", "try", ":"].contains(e.1.kind)).map(e =>
+            e.0).last().unwrap_or(-1) + 1
+        let links = header
+            .enumerate()
+            .filter(e => e.0 > start and e.1.kind == "." and e.0 + 2 < count and header[e.0 + 2].kind == "(")
+            .map(e => e.0)
+        if links.len() < 2 then return []
+        # `App.new(...)` stays together
+        let of_type = links[0] == start + 1
+            and header[start].text.char_at(0).unwrap_or("").is_upper()
+        let at = if of_type then links.skip(1) else links
+        if links.len() > 2 then return at
+        # with only two links, it has to help
+        let ends = at.skip(1).concat([count])
+        for (from, to) in at.zip(ends) do
+            if self.indent + (if ends_open then 8 else 4) + _width(
+                _flat(header[from..to].to_vec()).unwrap(),
+            ) + tail > WIDTH then
+                return []
+        return if self.fits(_width(_flat(header.take(at[0])).unwrap())) then at else []
+
+    fn group(mut self, g: _Group, space: str, rest: int)
+        let flat = g.flat
+        if let Some(text) = flat then
+            if self.fits(space.len() + _width(text) + rest)
+                    or g.parts.is_empty()
+                    or not self.is_better_broken(g) then
+                return self.put(space + text)
+        self.put(space + g.open)
+        if not g.broken and not g.forced and self.is_hugging(g) then
+            if g.open == "{" then self.put(" ")
+            for (i, part) in g.parts.enumerate() do
+                if i > 0 then self.put(", ")
+                self.sequence(
+                    part.items, if i + 1 < g.parts.len() then 1 else 1 + rest, inside: true,
+                )
+            if self.line.trim() != "" and g.open == "{" then self.put(" ")
+            return self.put(g.close)
+        if g.fills then return self.fill(g)
+        let outer = self.indent
+        # first try to put all of them on one line
+        let together = not g.broken
+            and flat is not none
+            and g.open != "{"
+            and outer + 3 + _width(flat.unwrap()) <= WIDTH
+        let compact = together or (g.broken and not g.forced and self.is_compact(g, outer + 4))
+        for (i, part) in g.parts.enumerate() do
+            for text in part.above do
+                self.newline(outer + 4)
+                self.comment(text)
+            if i == 0 or not compact or (part.breaks and not together) then
+                self.newline(outer + 4)
+            else
+                self.put(" ")
+            self.sequence(part.items, 1, inside: true)
+            if i + 1 < g.parts.len() or g.comma then self.put(",")
+            if part.beside != "" then self.comment(part.beside)
+        for text in g.below do
+            self.newline(outer + 4)
+            self.comment(text)
+        self.newline(outer)
+        self.put(g.close)
+
+    ## Writes short elements, as many as possible on each line.
+    fn fill(mut self, g: _Group)
+        let outer = self.indent
+        self.newline(outer + 4)
+        for (i, part) in g.parts.enumerate() do
+            let text = _flat(part.items).unwrap()
+            if i > 0 then
+                if self.fits(_width(text) + 2) then self.put(" ") else self.newline(outer + 4)
+            self.put(text + (if i + 1 < g.parts.len() or g.comma then "," else ""))
+        self.newline(outer)
+        self.put(g.close)
+
+    ## Does a group with several elements per line keep them? Only if every line
+    ## fits and at least two elements share one.
+    fn is_compact(self, g: _Group, indent: int) -> bool
+        let mut width = indent
+        for (i, part) in g.parts.enumerate() do
+            let text = match _flat(part.items) do
+                case Some(text) then text
+                case None then
+                    return g.parts.len() > 1 and not g.parts.skip(1).any(p => not p.breaks)
+            if i == 0 or part.breaks then width = indent + _width(text) + 1
+            else width += _width(text) + 2
+            if width > WIDTH then return false
+        return true
+
+    ## Can the group go on in the current line, because only its last part (or a
+    ## part with a block) needs more lines?
+    fn is_hugging(self, g: _Group) -> bool
+        if g.parts.any(p => _flat(p.items) is none) then return true
+        let last = g.parts.last().unwrap().items
+        let mut width = 1
+        for part in g.parts.take(g.parts.len() - 1) do
+            width += _width(_flat(part.items).unwrap()) + 2
+        # `items.map(x =>` with the body on the next line
+        if let Some(arrow) = last.position(i => i.kind == "=>") then
+            return self.fits(width + _width(_flat(last.take(arrow + 1)).unwrap()))
+        # `out.push(Point{` with one line for each field
+        let end = last.last().unwrap()
+        if end.sort != _Sort.Group
+                or end.group.parts.is_empty()
+                or end.group.index
+                or last.any(i => i.kind == "then") then
+            return false
+        if end.kind == "(" and (g.parts.len() > 1 or end.group.parts.len() == 1) then return false
+        return self.fits(width + _width(_flat(last.take(last.len() - 1)).unwrap()) + 3)
+
+    ## Would a line break after the bracket help?
+    fn is_better_broken(self, g: _Group) -> bool
+        if g.index then return false
+        if g.parts.len() > 1 then return true
+        if not g.comma and g.open == "(" and _width(g.flat.unwrap()) < 60 then return false # just an expression
+        let items = g.parts[0].items
+        if items.any(i =>
+            i.kind == "then"
+                or (i.sort == _Sort.Group and not i.group.parts.is_empty() and not i.group.index)) then
+            return true
+        return self.indent + 4 + _width(g.flat.unwrap()) <= WIDTH
+
+## Tokens that may come before a chain of calls that is spread over lines.
+const _BEFORE_CHAIN = [
+    "let", "mut", "const", "name", "self", "=", "+=", "return", "try", ":", ".", "?", "?.", "for",
+    "in", ",", "str", "fstr",
+]
+
+## Turns what follows an item into a block, up to an `else` that belongs to it.
+fn _split_at(items: Vec(_Item), at: int) -> Vec(_Item)
+    let mut end = items.len()
+    let mut open = 0
+    if items[at].kind == "then" then
+        for i in at + 1..items.len() do
+            if items[i].kind == "if" then open += 1
+            if items[i].kind == "else" then
+                if open == 0 then
+                    end = i
+                    break
+                open -= 1
+    let out = items.take(at + 1).concat([_body(items[at + 1..end].to_vec())])
+    if end == items.len() then return out
+    let rest = items.skip(end)
+    if rest.len() > 1 and rest[1].kind == "if" then
+        return out.concat(_split_at(rest, rest.position(i => i.kind == "then").unwrap()))
+    return out.concat([rest[0], _body(rest.skip(1))])
+
+fn _body(items: Vec(_Item)) -> _Item
+    return _Item{ sort: _Sort.Block, kind: "block", text: "", space: false, lines: [_Line{
+        items: items,
+        blank: false,
+    }] }
+
+## May a new line start with this item? That is what the grammar allows without
+## brackets around.
+fn _may_break(item: _Item) -> bool =
+    item.sort == _Sort.Token and ["and", "or", "|>", ".", "?."].contains(item.kind)
+
+## The width of what follows, up to the next place where the line may be broken.
+fn _rest(items: Vec(_Item), from: int, at: Vec(int), tail: int) -> int
+    let mut width = 0
+    for i in from..items.len() do
+        if at.contains(i) then return width
+        let item = items[i]
+        width += item.space as int
+        match item.sort do
+            case _Sort.Token then width += _width(item.text)
+            case _Sort.Group then
+                let g: _Group = item.group
+                if g.flat is none or (g.comma and not g.parts.is_empty()) then return width + 1
+                width += _width(g.flat.unwrap())
+            case _ then return width
+    return width + tail
+
+## The width of the rest of the first line of a function.
+fn _header_rest(items: Vec(_Item), from: int) -> int
+    let mut width = 0
+    for item in items.skip(from) do
+        if item.sort == _Sort.Block then break
+        width += item.space as int + (
+            if item.sort == _Sort.Token then
+                _width(item.text)
+            else
+                item.group.flat.map(_width).unwrap_or(1)
+        )
+        if item.kind == "=" then break
+    return width
+
+# ---------------------------------------------------------------- blank lines and imports
+
+fn _starts_with(line: _Line, kinds: Vec(str)) -> bool =
+    not line.items.is_empty() and kinds.contains(line.items[0].kind)
+
+fn _is_definition(line: _Line) -> bool
+    if _starts_with(line, ["struct", "enum", "impl", "trait"]) then return true
+    return _starts_with(line, ["fn"])
+        and line.items.last().unwrap().sort == _Sort.Block
+        and not line.items.any(i => i.kind == "=")
+
+## The definition that a comment or attribute belongs to.
+fn _definition_after(lines: Vec(_Line), from: int) -> _Line?
+    for i in from..lines.len() do
+        if i > from and lines[i].blank then return none
+        if lines[i].items.is_empty() or _starts_with(lines[i], ["@"]) then continue
+        return Some(lines[i])
+    return none
+
+## Definitions with several lines are separated by empty lines.
+fn _needs_blank(lines: Vec(_Line), i: int) -> bool
+    let before = lines[i - 1]
+    # not between a definition and what belongs to it
+    if before.items.is_empty() or _starts_with(before, ["@"]) then return false
+    let next = _definition_after(lines, i)
+    return next.is_some_and(_is_definition) or _is_definition(before)
+
+## Sorts lines with `use` that follow each other, and the names in their braces.
+fn _sort_imports(mut lines: Vec(_Line)) -> Vec(_Line)
+    let mut out: Vec(_Line) = []
+    let mut i = 0
+    while i < lines.len() do
+        if not _starts_with(lines[i], ["use"]) then
+            out.push(lines[i])
+            i += 1
+            continue
+        let start = i
+        i += 1
+        while i < lines.len() and _starts_with(lines[i], ["use"]) and not lines[i].blank do i += 1
+        let mut group = lines[start..i].to_vec()
+        for line in group do
+            let mut last = line.items.last().unwrap()
+            if last.sort != _Sort.Group or last.group.forced then continue
+            last.group.parts = last.group.parts.sort_by_key(p =>
+                _flat(p.items).unwrap_or("").to_lower())
+            last.group.flat = last.group.flat.and_then(_ =>
+                _flat_group(last.group, keep_comma: false))
+        let blank = group[0].blank
+        group = group.sort_by_key(_import_key)
+        for line in group do line.blank = false
+        group[0].blank = blank
+        out.extend(group)
+    return out
+
+fn _import_key(line: _Line) -> (int, str)
+    let names = line.items
+        .skip(1)
+        .take_while(i =>
+            i.sort == _Sort.Token
+                and (i.kind == "name" or i.kind == "." or not i.space or i.kind == "task"))
+        .map(i => i.text)
+        .join("")
+        .trim_end(".")
+    let is_std = names.starts_with("axstd.") or ast.find_module(names, "") is not none
+    let last = line.items.last().unwrap()
+    let parts = if last.sort == _Sort.Group then
+        last.group.parts.map(p => _flat(p.items).unwrap_or(""))
+    else
+        []
+    return (if is_std then 0 else 1, f"{names} {parts.join(",")}".to_lower())
+
+# ---------------------------------------------------------------- all together
+
+enum FormatError
+    ## The text has syntax errors.
+    Invalid(Vec(Diagnostic))
+    ## Something went wrong in the formatter.
+    Changed(str)
+
+## Formats the text of a program.
+fn format(text: str) -> str!FormatError
+    if text.starts_with("#!") then # the line that makes a script executable
+        let end = text.find("\n").map(n => n + 1).unwrap_or(text.len())
+        return Ok(text[0..end] + (try format(text[end..])))
+    let windows = text.contains("\r\n")
+    let source = if windows then text.replace("\r\n", "\n") else text
+    let (tree, found) = ast.parse(source)
+    if not found.is_empty() then return Err(FormatError.Invalid(found))
+    let (tokens, _) = ast.tokenize(source, comments: true)
+    let mut reader = _Reader{ text: source, tokens: _settle_comments(source, tokens) }
+    let lines = _sort_imports(reader.lines())
+    let mut writer = _Writer{}
+    writer.block(lines, 0)
+    writer.newline(0)
+    let out = _aligned(writer).skip(1).map(l => l).join("\n").trim_end("\n")
+    let result = if out.trim() == "" then "" else out + "\n"
+    let (after, errors) = ast.parse(result)
+    if not errors.is_empty() then
+        return Err(FormatError.Changed(errors[0].render("formatted.ax", result)))
+    if let Some(node) = _difference(tree, after) then
+        let line = source[0..node.pos].count("\n") + 1
+        return Err(FormatError.Changed(f"the meaning of line {line} would change"))
+    if _comments(source) != _comments(result) then
+        return Err(FormatError.Changed("a comment would get lost"))
+    return Ok(if windows then result.replace("\n", "\r\n") else result)
+
+## Comments beside the code of neighboring lines that were aligned stay aligned.
+fn _aligned(w: _Writer) -> Vec(str)
+    let mut lines = w.done
+    let mut i = 0
+    while i < w.beside.len() do
+        let mut j = i + 1
+        while j < w.beside.len()
+                and w.beside[j].0 == w.beside[j - 1].0 + 1
+                and w.beside[j].2 == w.beside[i].2 do
+            j += 1
+        let run = w.beside[i..j]
+        if run.len() > 1 and run.any(b => b.3 > 1) then
+            let column = run.map(b => b.1).max().unwrap() + 2
+            for (line, width, _, _) in run do
+                let text = lines[line]
+                let cut = text.chars().take(width).join("").len()
+                lines[line] = text[0..cut] + " ".repeat(column - width) + text[cut..].trim_start()
+        i = j
+    return lines
+
+## A block with a single statement means the same as the statement itself.
+fn _only(n: Node) -> Node
+    let mut n = n
+    while n.kind == Kind.Block and n.list.len() == 1 do n = n.list[0]
+    return n
+
+fn _comments(text: str) -> Vec(str)
+    return ast.tokenize(text, comments: true).0.filter(t => t.0 == "comment").map(t =>
+        _tidy(text[t.1..t.2])).sort()
+
+## Compares two syntax trees; returns the first node of `a` that has changed.
+fn _difference(a: Node, b: Node) -> Node?
+    let a = _only(a)
+    let b = _only(b)
+    if a.kind == Kind.Use and b.kind == Kind.Use then
+        return if _import_text(a) == _import_text(b) then none else Some(a)
+    if a.kind != b.kind
+            or a.op != b.op
+            or a.flags & ~ast.BLOCK != b.flags & ~ast.BLOCK
+            or a.name != b.name
+            or a.list.len() != b.list.len() then
+        return Some(a)
+    if type_of(a.value) != Node and a.value != b.value then return Some(a)
+    for (x, y) in [(a.a, b.a), (a.b, b.b), (a.c, b.c), (a.d, b.d)] do
+        if x.kind == Kind.Nothing and y.kind == Kind.Nothing then continue
+        if let Some(node) = _difference(x, y) then return Some(node)
+    let (left, right) = if a.kind == Kind.Module then
+        (_imports_last(a.list), _imports_last(b.list))
+    else
+        (a.list, b.list)
+    for (x, y) in left.zip(right) do
+        if let Some(node) = _difference(x, y) then return Some(node)
+    return none
+
+## The order of imports, and of the names in one, may change.
+fn _imports_last(nodes: Vec(Node)) -> Vec(Node)
+    let (imports, others) = nodes.partition(n => n.kind == Kind.Use)
+    return others.concat(imports.sort_by_key(_import_text))
+
+fn _import_text(n: Node) -> str
+    return n.list.map(p => p.name).join(".") + " " + n.name + " " + n.a.list.map(i =>
+        i.name + i.a.name).sort().join(" ")

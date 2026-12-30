@@ -1,14 +1,13 @@
 use axstd.collections.{ Map, Vec }
 use axstd.concurrency.{ Arc, Mutex, RwLock }
-use axstd.crypto.{ sha256, hmac_sha256, random_bytes, base64_encode }
+use axstd.crypto.{ base64_encode, hmac_sha256, random_bytes, sha256 }
 use axstd.http.{ HttpServer, Request, Response, Router, StatusCode }
 use axstd.io.{ IoError }
 use axstd.json
 use axstd.log.{ Logger, LogLevel }
 use axstd.process.env
-use axstd.time.{ Instant, Duration, DateTime }
 use axstd.str
-
+use axstd.time.{ DateTime, Duration, Instant }
 
 struct Config
     host: str
@@ -26,7 +25,6 @@ impl Config
             rate_limit: env.get("RATE_LIMIT").unwrap_or("100").parse(uint32).unwrap_or(100),
             token_ttl_secs: env.get("TOKEN_TTL").unwrap_or("3600").parse(uint64).unwrap_or(3600),
         }
-
 
 struct Task
     id: str
@@ -69,7 +67,6 @@ struct TaskListResponse
     total: uint32
     page: uint32
     per_page: uint32
-
 
 struct RateEntry
     count: uint32
@@ -194,7 +191,9 @@ impl Store
             case None then
                 return false
 
-    fn list_tasks(self, owner: str, page: uint32, per_page: uint32, filter_done: bool?) -> TaskListResponse
+    fn list_tasks(
+        self, owner: str, page: uint32, per_page: uint32, filter_done: bool?,
+    ) -> TaskListResponse
         let tasks = self.tasks.read()
         let mut owned: Vec(Task) = tasks
             .values()
@@ -217,7 +216,6 @@ impl Store
             page: page,
             per_page: per_page,
         }
-
 
 fn hash_password(password: str, secret: str) -> str
     return base64_encode(hmac_sha256(secret, password))
@@ -252,7 +250,6 @@ fn json_ok(val: any) -> Response
         .header("Content-Type", "application/json")
         .body(json.stringify(val))
 
-
 fn handle_login(store: Arc(Store), req: Request) -> Response
     let body = match json.parse(req.body) do
         case Ok(val) then val
@@ -269,7 +266,6 @@ fn handle_login(store: Arc(Store), req: Request) -> Response
         case Some(resp) then return json_ok(resp)
         case None then return json_error(StatusCode.UNAUTHORIZED, "invalid credentials", 1004)
 
-
 fn handle_list_tasks(store: Arc(Store), req: Request) -> Response
     let token = match extract_bearer(req) do
         case Some(t) then t
@@ -280,14 +276,18 @@ fn handle_list_tasks(store: Arc(Store), req: Request) -> Response
         case None then return json_error(StatusCode.UNAUTHORIZED, "token expired or invalid", 2002)
 
     let page = req.query.get("page").unwrap_or("1").parse(uint32).unwrap_or(1).max(1)
-    let per_page = req.query.get("per_page").unwrap_or("20").parse(uint32).unwrap_or(20).clamp(1, 100)
+    let per_page = req.query
+        .get("per_page")
+        .unwrap_or("20")
+        .parse(uint32)
+        .unwrap_or(20)
+        .clamp(1, 100)
     let filter_done = match req.query.get("done") do
         case Some("true") then Some(true)
         case Some("false") then Some(false)
         case _ then None
 
     return json_ok(store.list_tasks(owner, page, per_page, filter_done))
-
 
 fn handle_create_task(store: Arc(Store), req: Request) -> Response
     let token = match extract_bearer(req) do
@@ -317,7 +317,6 @@ fn handle_create_task(store: Arc(Store), req: Request) -> Response
         .header("Content-Type", "application/json")
         .body(json.stringify(task))
 
-
 fn handle_get_task(store: Arc(Store), req: Request) -> Response
     let token = match extract_bearer(req) do
         case Some(t) then t
@@ -334,7 +333,6 @@ fn handle_get_task(store: Arc(Store), req: Request) -> Response
     match store.get_task(id, owner) do
         case Some(task) then return json_ok(task)
         case None then return json_error(StatusCode.NOT_FOUND, "task not found", 3001)
-
 
 fn handle_update_task(store: Arc(Store), req: Request) -> Response
     let token = match extract_bearer(req) do
@@ -367,7 +365,6 @@ fn handle_update_task(store: Arc(Store), req: Request) -> Response
         case Some(task) then return json_ok(task)
         case None then return json_error(StatusCode.NOT_FOUND, "task not found", 3001)
 
-
 fn handle_delete_task(store: Arc(Store), req: Request) -> Response
     let token = match extract_bearer(req) do
         case Some(t) then t
@@ -385,13 +382,11 @@ fn handle_delete_task(store: Arc(Store), req: Request) -> Response
         return Response.new(StatusCode.NO_CONTENT)
     return json_error(StatusCode.NOT_FOUND, "task not found", 3001)
 
-
 fn with_rate_limit(store: Arc(Store), req: Request, next: fn(Request) -> Response) -> Response
     let ip = extract_ip(req)
     if not store.check_rate_limit(ip) then
         return json_error(StatusCode.TOO_MANY_REQUESTS, "rate limit exceeded", 4001)
     return next(req)
-
 
 fn main() -> void!IoError
     let config = Config.from_env()

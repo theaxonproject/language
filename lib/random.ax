@@ -80,7 +80,8 @@ impl Rng
     fn chance(mut self, probability: float64 = 0.5) -> bool = self.float() < probability
 
     ## A random element, or `none` from an empty list.
-    fn choice[T](mut self, items: Vec(T)) -> T? = if items.is_empty() then none else Some(items[self.range(0, items.len())])
+    fn choice[T](mut self, items: Vec(T)) -> T? =
+        if items.is_empty() then none else Some(items[self.range(0, items.len())])
 
     ## A copy in random order.
     fn shuffle[T](mut self, items: Vec(T)) -> Vec(T)

@@ -1,0 +1,88 @@
+## axfmt - formats AXON programs.
+use axstd.axon.ast.{ Diagnostic }
+use axstd.axon.format
+use axstd.axon.format.{ FormatError }
+use axstd.axon.project
+use axstd.cli
+use axstd.io
+use axstd.runtime
+use axstd.test
+
+fn main() -> int
+    let m = cli.App.new(
+        name: "axfmt",
+        version: runtime.version(),
+        about: "Formats AXON programs. There is nothing to configure.",
+    )
+        .arg(
+            "paths",
+            help: "Files, or directories with files; - formats the standard input",
+            many: true,
+            required: false,
+        )
+        .flag("check", help: "Only tell whether files are formatted; exit status 1 if not")
+        .flag("diff", help: "Show what would change instead of writing files")
+        .parse_or_exit()
+    if m.values("paths") == ["-"] then
+        let text = io.stdin().read_all_text().unwrap_or("")
+        match format.format(text) do
+            case Ok(result) then print(result)
+            case Err(error) then
+                _complain("<input>", text, error)
+                return 1
+        return 0
+    let files = match project.source_files(m.values("paths")) do
+        case Ok(files) then files
+        case Err(message) then
+            eprintln(f"axfmt: {message}")
+            return 2
+    let mut changed = 0
+    let mut failed = false
+    for path in files do
+        let text = match io.read_file(path) do
+            case Ok(text) then text
+            case Err(e) then
+                eprintln(f"axfmt: {e}")
+                failed = true
+                continue
+        match format.format(text) do
+            case Ok(result) if result == text then ()
+            case Ok(result) then
+                changed += 1
+                if m.flag("diff") then
+                    println(
+                        f"--- {path}\n+++ {path} (formatted)\n{_colored(test.diff(text, result))}",
+                    )
+                else if m.flag("check") then
+                    println(f"{path} is not formatted")
+                else
+                    match io.write_file(path, result) do
+                        case Ok(_) then println(f"formatted {path}")
+                        case Err(e) then
+                            eprintln(f"axfmt: {e}")
+                            failed = true
+            case Err(error) then
+                _complain(path, text, error)
+                failed = true
+    return if failed or (changed > 0 and (m.flag("check") or m.flag("diff"))) then 1 else 0
+
+fn _complain(path: str, text: str, error: FormatError)
+    match error do
+        case FormatError.Invalid(found) then
+            for d in found do eprint(d.render(path, text, cli.has_colors(2)))
+        case FormatError.Changed(message) then
+            eprintln(
+                f"axfmt: {path}: left as it is because of a mistake in the formatter: {message}",
+            )
+
+fn _colored(diff: str) -> str
+    return diff
+        .lines()
+        .map(l =>
+            if l.starts_with("-") then
+                cli.style(l, "red")
+            else if l.starts_with("+") then
+                cli.style(l, "green")
+            else
+                l)
+        .join("\n")

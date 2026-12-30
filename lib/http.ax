@@ -9,9 +9,9 @@
 ##
 ## Both speak HTTP/1.1, keep connections open for further requests, and support
 ## TLS. Each connection of the server has its own task.
-use io
-use io.{ IoError, BufReader }
 use crypto
+use io
+use io.{ BufReader, IoError }
 use json
 use net.{ TcpListener, TcpStream }
 use process
@@ -53,7 +53,8 @@ impl Headers
         self.entries.push((_one_line(name), _one_line(value.to_string())))
 
     fn remove(mut self, name: str)
-        if self.contains(name) then self.entries = self.entries.filter(e => e.0.to_lower() != name.to_lower())
+        if self.contains(name) then
+            self.entries = self.entries.filter(e => e.0.to_lower() != name.to_lower())
 
     fn len(self) -> int = self.entries.len()
 
@@ -65,7 +66,8 @@ impl Headers as Iterable((str, str))
 impl Headers as Printable
     fn print(self) -> str = self.entries.map(e => f"{e.0}: {e.1}").join("\n")
 
-fn _one_line(text: str) -> str = if text.scan("\r\n") == text.len() then text else text.replace("\r", " ").replace("\n", " ")
+fn _one_line(text: str) -> str =
+    if text.scan("\r\n") == text.len() then text else text.replace("\r", " ").replace("\n", " ")
 
 ## The result of a request. It can be compared with numbers:
 ## `response.status == 404`.
@@ -108,7 +110,8 @@ impl StatusCode
     const SERVICE_UNAVAILABLE = StatusCode{ code: 503 }
     const GATEWAY_TIMEOUT = StatusCode{ code: 504 }
 
-    fn new(code: any) -> StatusCode = if type_of(code) == StatusCode then code else StatusCode{ code: code }
+    fn new(code: any) -> StatusCode =
+        if type_of(code) == StatusCode then code else StatusCode{ code: code }
 
     fn is_success(self) -> bool = self.code >= 200 and self.code < 300
 
@@ -189,7 +192,15 @@ impl Request
     fn new(method: str, address: str) -> Request
         let target = Url.parse(address).map(u => u.target()).unwrap_or(address)
         let (path, query) = target.split_once("?").unwrap_or((target, ""))
-        return Request{ method: method.to_upper(), path: url.decode(path), headers: Headers.new(), query: _to_map(url.parse_query(query)), params: {}, bytes: Vec.zeros(0), url: address }
+        return Request{
+            method: method.to_upper(),
+            path: url.decode(path),
+            headers: Headers.new(),
+            query: _to_map(url.parse_query(query)),
+            params: {},
+            bytes: Vec.zeros(0),
+            url: address,
+        }
 
     ## Sets a header.
     fn header(mut self, name: str, value: any) -> Request
@@ -208,7 +219,9 @@ impl Request
 
     ## Sets the body to the fields of a form: a map or a list of pairs.
     fn with_form(mut self, values: any) -> Request
-        return self.header("Content-Type", "application/x-www-form-urlencoded").body(url.build_query(values))
+        return self
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(url.build_query(values))
 
     ## Reads the body as JSON.
     fn json(self) -> any!str = json.parse(self.body)
@@ -250,7 +263,11 @@ struct Response
 impl Response
     ## An answer with a status such as `StatusCode.OK` or 200.
     fn new(status: any = 200) -> Response
-        return Response{ status: StatusCode.new(status), headers: Headers.new(), bytes: Vec.zeros(0) }
+        return Response{
+            status: StatusCode.new(status),
+            headers: Headers.new(),
+            bytes: Vec.zeros(0),
+        }
 
     ## Sets a header.
     fn header(mut self, name: str, value: any) -> Response
@@ -273,13 +290,18 @@ impl Response
 
     ## An answer with a value in JSON format.
     fn json(value: any, status: any = 200) -> Response
-        return Response.new(status).header("Content-Type", "application/json").body(json.stringify(value))
+        return Response.new(status)
+            .header("Content-Type", "application/json")
+            .body(json.stringify(value))
 
     ## Sends the client to another address.
-    fn redirect(address: str, status: any = 302) -> Response = Response.new(status).header("Location", address)
+    fn redirect(address: str, status: any = 302) -> Response =
+        Response.new(status).header("Location", address)
 
     ## Adds a cookie. `options` are attributes such as "Max-Age=3600; Secure".
-    fn cookie(mut self, name: str, value: str, options: str = "Path=/; HttpOnly; SameSite=Lax") -> Response
+    fn cookie(
+        mut self, name: str, value: str, options: str = "Path=/; HttpOnly; SameSite=Lax",
+    ) -> Response
         self.headers.add("Set-Cookie", f"{name}={value}; {options}".trim_end("; "))
         return self
 
@@ -297,7 +319,10 @@ impl Response
     ## The response itself, or an error when the status is 400 or above.
     fn check(self) -> Response!IoError
         if not self.status.is_error() then return Ok(self)
-        return Err(IoError{ kind: "http_status", message: f"{if self.url.is_empty() then "the server" else self.url} answered {self.status} {self.status.reason()}".trim() })
+        return Err(IoError{
+            kind: "http_status",
+            message: f"{if self.url.is_empty() then "the server" else self.url} answered {self.status} {self.status.reason()}".trim(),
+        })
 
 # ---------------------------------------------------------------- the protocol
 
@@ -310,12 +335,16 @@ fn _read_headers(mut reader: BufReader(TcpStream)) -> Headers!IoError
     let mut headers = Headers.new()
     let mut size = 0
     loop do
-        let line = try (try reader.read_line()).ok_or(_protocol_error("the connection was closed too early"))
+        let line = try (try reader.read_line()).ok_or(
+            _protocol_error("the connection was closed too early"),
+        )
         if line.is_empty() then return Ok(headers)
         size += line.len()
-        if size > _HEAD_LIMIT then return Err(IoError{ kind: "too_large", message: "the headers are too long" })
+        if size > _HEAD_LIMIT then
+            return Err(IoError{ kind: "too_large", message: "the headers are too long" })
         let (name, value) = line.split_once(":").unwrap_or(("", ""))
-        if name.is_empty() or name.scan(" \t") < name.len() then return Err(_protocol_error(f"`{line}` is not a header"))
+        if name.is_empty() or name.scan(" \t") < name.len() then
+            return Err(_protocol_error(f"`{line}` is not a header"))
         headers.entries.push((name, value.trim()))
 
 ## Reads a body that is sent in chunks.
@@ -324,7 +353,10 @@ fn _read_chunks(mut reader: BufReader(TcpStream), limit: int) -> Vec(uint8)!IoEr
     loop do
         let line = (try reader.read_line()).unwrap_or("")
         let digits = line[0..line.scan("; \t")]
-        let size = if digits.is_empty() or digits.len() > 15 then -1 else digits.parse_radix(16).unwrap_or(-1)
+        let size = if digits.is_empty() or digits.len() > 15 then
+            -1
+        else
+            digits.parse_radix(16).unwrap_or(-1)
         if size < 0 then return Err(_protocol_error("the body has an invalid chunk"))
         if size == 0 then
             try _read_headers(reader)
@@ -335,7 +367,8 @@ fn _read_chunks(mut reader: BufReader(TcpStream), limit: int) -> Vec(uint8)!IoEr
 
 fn _too_large() -> IoError = IoError{ kind: "too_large", message: "the body is too large" }
 
-fn _is_chunked(headers: Headers) -> bool = headers.get("Transfer-Encoding").unwrap_or("").to_lower().ends_with("chunked")
+fn _is_chunked(headers: Headers) -> bool =
+    headers.get("Transfer-Encoding").unwrap_or("").to_lower().ends_with("chunked")
 
 fn _has_token(headers: Headers, name: str, token: str) -> bool
     return headers.get(name).unwrap_or("").to_lower().split(",").any(t => t.trim() == token)
@@ -365,18 +398,24 @@ impl Router
         self.routes.push(_Route{ method: method, parts: _parts(path), handler: handler })
         return self
 
-    fn get(mut self, path: str, handler: fn(Request) -> any) -> Router = self.route("GET", path, handler)
+    fn get(mut self, path: str, handler: fn(Request) -> any) -> Router =
+        self.route("GET", path, handler)
 
-    fn post(mut self, path: str, handler: fn(Request) -> any) -> Router = self.route("POST", path, handler)
+    fn post(mut self, path: str, handler: fn(Request) -> any) -> Router =
+        self.route("POST", path, handler)
 
-    fn put(mut self, path: str, handler: fn(Request) -> any) -> Router = self.route("PUT", path, handler)
+    fn put(mut self, path: str, handler: fn(Request) -> any) -> Router =
+        self.route("PUT", path, handler)
 
-    fn patch(mut self, path: str, handler: fn(Request) -> any) -> Router = self.route("PATCH", path, handler)
+    fn patch(mut self, path: str, handler: fn(Request) -> any) -> Router =
+        self.route("PATCH", path, handler)
 
-    fn delete(mut self, path: str, handler: fn(Request) -> any) -> Router = self.route("DELETE", path, handler)
+    fn delete(mut self, path: str, handler: fn(Request) -> any) -> Router =
+        self.route("DELETE", path, handler)
 
     ## A route for all methods.
-    fn any(mut self, path: str, handler: fn(Request) -> any) -> Router = self.route("*", path, handler)
+    fn any(mut self, path: str, handler: fn(Request) -> any) -> Router =
+        self.route("*", path, handler)
 
     ## Answers requests that no route fits.
     fn fallback(mut self, handler: fn(Request) -> any) -> Router
@@ -399,7 +438,8 @@ impl Router
         for route in inner.routes do
             let mut full = parts.to_vec()
             full.extend(route.parts)
-            self.routes.push(_Route{ method: route.method, parts: full, handler: req => inner._wrap(route.handler)(req) })
+            self.routes.push(_Route{ method: route.method, parts: full, handler: req =>
+                inner._wrap(route.handler)(req) })
         return self
 
     ## Answers with the files in a directory.
@@ -421,17 +461,22 @@ impl Router
         for route in self.routes do
             let params = _match_route(route.parts, parts)
             if params is none then continue
-            if route.method == req.method or route.method == "*" or (route.method == "GET" and req.method == "HEAD") then
+            if route.method == req.method
+                    or route.method == "*"
+                    or (route.method == "GET" and req.method == "HEAD") then
                 req.params = params.unwrap()
                 return (route.handler)(req)
             allowed.push(route.method)
         if not allowed.is_empty() then
-            return Response.text("method not allowed\n", 405).header("Allow", allowed.unique().join(", "))
+            return Response.text("method not allowed\n", 405)
+                .header("Allow", allowed.unique().join(", "))
         return match self.missing do
             case Some(f) then f(req)
             case None then Response.text("not found\n", 404)
 
-fn _around(wrapper: fn(Request, fn(Request) -> Response) -> Response, next: fn(Request) -> Response) -> fn(Request) -> Response
+fn _around(
+    wrapper: fn(Request, fn(Request) -> Response) -> Response, next: fn(Request) -> Response,
+) -> fn(Request) -> Response
     return req => _to_response(wrapper(req, next))
 
 fn _parts(path: str) -> Vec(str) = path.trim("/").split("/").filter(p => not p.is_empty())
@@ -443,25 +488,59 @@ fn _match_route(route: Vec(str), path: Vec(str)) -> Map(str, str)?
             params.insert(part[1..], path[min(i, path.len())..].join("/"))
             return Some(params)
         if i >= path.len() then return none
-        if part.starts_with(":") then params.insert(part[1..], path[i]) else if part != path[i] then return none
+        if part.starts_with(":") then
+            params.insert(part[1..], path[i])
+        else if part != path[i] then
+            return none
     return if route.len() == path.len() then Some(params) else none
 
 fn _to_response(value: any) -> Response
     let T = type_of(value)
     if T == Response then return value
     if T == str then return Response.text(value)
-    if T == Result then return if value.is_ok() then _to_response(value.unwrap()) else Response.text(f"{value.unwrap_err()}\n", 500)
+    if T == Result then
+        return if value.is_ok() then
+            _to_response(value.unwrap())
+        else
+            Response.text(f"{value.unwrap_err()}\n", 500)
     return if value is none then Response.text("not found\n", 404) else Response.json(value)
 
-const _TYPES = { "html": "text/html; charset=utf-8", "htm": "text/html; charset=utf-8", "css": "text/css; charset=utf-8", "js": "text/javascript; charset=utf-8", "mjs": "text/javascript; charset=utf-8", "json": "application/json", "txt": "text/plain; charset=utf-8", "md": "text/plain; charset=utf-8", "ax": "text/plain; charset=utf-8", "xml": "application/xml", "svg": "image/svg+xml", "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif", "webp": "image/webp", "ico": "image/x-icon", "pdf": "application/pdf", "wasm": "application/wasm", "woff2": "font/woff2", "mp4": "video/mp4", "mp3": "audio/mpeg", "zip": "application/zip" }
+const _TYPES = {
+    "html": "text/html; charset=utf-8",
+    "htm": "text/html; charset=utf-8",
+    "css": "text/css; charset=utf-8",
+    "js": "text/javascript; charset=utf-8",
+    "mjs": "text/javascript; charset=utf-8",
+    "json": "application/json",
+    "txt": "text/plain; charset=utf-8",
+    "md": "text/plain; charset=utf-8",
+    "ax": "text/plain; charset=utf-8",
+    "xml": "application/xml",
+    "svg": "image/svg+xml",
+    "png": "image/png",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "gif": "image/gif",
+    "webp": "image/webp",
+    "ico": "image/x-icon",
+    "pdf": "application/pdf",
+    "wasm": "application/wasm",
+    "woff2": "font/woff2",
+    "mp4": "video/mp4",
+    "mp3": "audio/mpeg",
+    "zip": "application/zip",
+}
 
 ## The content type for a file name.
 fn content_type(path: str) -> str
-    return _TYPES.get(io.Path.new(path).extension().to_lower()).unwrap_or("application/octet-stream")
+    return _TYPES
+        .get(io.Path.new(path).extension().to_lower())
+        .unwrap_or("application/octet-stream")
 
 fn _send_file(dir: str, req: Request) -> Response
     let parts = _parts(req.param("path"))
-    if parts.any(p => p == ".." or p.contains("\\") or p.contains("\0")) then return Response.text("not found\n", 404)
+    if parts.any(p => p == ".." or p.contains("\\") or p.contains("\0")) then
+        return Response.text("not found\n", 404)
     let mut path = io.join(dir, parts.join("/"))
     if io.is_dir(path) then path = io.join(path, "index.html")
     return match io.read_bytes(path) do
@@ -483,7 +562,10 @@ struct HttpServer
 impl HttpServer
     ## A server that asks a `Router`, or a function, for its answers.
     fn new(handler: any) -> HttpServer
-        let f = if type_of(handler) == Router then req => handler.handle(req) else req => _to_response(handler(req))
+        let f = if type_of(handler) == Router then
+            req => handler.handle(req)
+        else
+            req => _to_response(handler(req))
         return HttpServer{ handler: f, limit: Semaphore.new(256), idle: Duration.from_secs(30) }
 
     ## The address to listen on. "0.0.0.0:8080" accepts requests from other
@@ -567,7 +649,8 @@ impl HttpServer
                 case Ok(Some(text)) then line = text
                 case _ then return false
         let words = line.split(" ")
-        if words.len() != 3 or not words[2].starts_with("HTTP/1.") then return self._refuse(stream, 400, "this is not an HTTP request")
+        if words.len() != 3 or not words[2].starts_with("HTTP/1.") then
+            return self._refuse(stream, 400, "this is not an HTTP request")
         let (headers, bytes) = match self._read_rest(stream, reader) do
             case Ok(found) then found
             case Err(e) if e.kind == "too_large" then return self._refuse(stream, 413, e.message)
@@ -575,31 +658,55 @@ impl HttpServer
             case Err(e) then return self._refuse(stream, 400, e.message)
         let method = words[0]
         # requests to a proxy contain the complete address
-        let target = if words[1].contains("://") then Url.parse(words[1]).map(u => u.target()).unwrap_or("/") else words[1]
+        let target = if words[1].contains("://") then
+            Url.parse(words[1]).map(u => u.target()).unwrap_or("/")
+        else
+            words[1]
         let (path, query) = target.split_once("?").unwrap_or((target, ""))
-        let req = Request{ method: method, path: url.decode(path), headers: headers, query: _to_map(url.parse_query(query)), params: {}, body: str.from_utf8_lossy(bytes), bytes: bytes, remote_addr: stream.peer_addr(), url: target }
+        let req = Request{
+            method: method,
+            path: url.decode(path),
+            headers: headers,
+            query: _to_map(url.parse_query(query)),
+            params: {},
+            body: str.from_utf8_lossy(bytes),
+            bytes: bytes,
+            remote_addr: stream.peer_addr(),
+            url: target,
+        }
         self.limit.acquire()
         let answer = catch_panic(() => (self.handler)(req))
         self.limit.release()
         let response = match answer do
             case Ok(r) then r
             case Err(message) then
-                if let Some(f) = self.report then f(message) else eprintln(f"{method} {target}: {message}")
+                if let Some(f) = self.report then
+                    f(message)
+                else
+                    eprintln(f"{method} {target}: {message}")
                 Response.text("internal server error\n", 500)
-        let keep = if words[2] == "HTTP/1.0" then _has_token(headers, "Connection", "keep-alive") else not _has_token(headers, "Connection", "close")
+        let keep = if words[2] == "HTTP/1.0" then
+            _has_token(headers, "Connection", "keep-alive")
+        else
+            not _has_token(headers, "Connection", "close")
         let open = keep and not _has_token(response.headers, "Connection", "close")
         return _send_response(stream, response, open, method == "HEAD").is_ok() and open
 
-    fn _read_rest(self, stream: TcpStream, mut reader: BufReader(TcpStream)) -> (Headers, Vec(uint8))!IoError
+    fn _read_rest(
+        self, stream: TcpStream, mut reader: BufReader(TcpStream),
+    ) -> (Headers, Vec(uint8))!IoError
         let headers = try _read_headers(reader)
-        if _has_token(headers, "Expect", "100-continue") then try stream.write_all("HTTP/1.1 100 Continue\r\n\r\n")
+        if _has_token(headers, "Expect", "100-continue") then
+            try stream.write_all("HTTP/1.1 100 Continue\r\n\r\n")
         let length = headers.get("Content-Length")
         if headers.contains("Transfer-Encoding") then
-            if length is not none or not _is_chunked(headers) then return Err(_protocol_error("the length of the body is unclear"))
+            if length is not none or not _is_chunked(headers) then
+                return Err(_protocol_error("the length of the body is unclear"))
             return Ok((headers, try _read_chunks(reader, self.body_limit)))
         let text = length.unwrap_or("0")
         let size = if text.is_digit() then text.parse(int).unwrap_or(-1) else -1
-        if size < 0 or headers.get_all("Content-Length").unique().len() > 1 then return Err(_protocol_error("the length of the body is unclear"))
+        if size < 0 or headers.get_all("Content-Length").unique().len() > 1 then
+            return Err(_protocol_error("the length of the body is unclear"))
         if size > self.body_limit then return Err(_too_large())
         return Ok((headers, if size == 0 then Vec.zeros(0) else try reader.read_exact(size)))
 
@@ -607,16 +714,22 @@ impl HttpServer
         _send_response(stream, Response.text(message + "\n", status), false, false)
         return false
 
-fn _send_response(stream: TcpStream, response: Response, open: bool, head_only: bool) -> void!IoError
+fn _send_response(
+    stream: TcpStream, response: Response, open: bool, head_only: bool,
+) -> void!IoError
     let code = response.status.code
     let mut head = f"HTTP/1.1 {code} {response.status.reason()}\r\n"
     for (name, value) in response.headers do
         let lower = name.to_lower()
-        if lower != "content-length" and lower != "connection" and lower != "transfer-encoding" then head += f"{name}: {value}\r\n"
-    if not response.headers.contains("Date") then head += f"Date: {DateTime.now().format_http()}\r\n"
-    if code >= 200 and code != 204 and code != 304 then head += f"Content-Length: {response.bytes.len()}\r\n"
+        if lower != "content-length" and lower != "connection" and lower != "transfer-encoding" then
+            head += f"{name}: {value}\r\n"
+    if not response.headers.contains("Date") then
+        head += f"Date: {DateTime.now().format_http()}\r\n"
+    if code >= 200 and code != 204 and code != 304 then
+        head += f"Content-Length: {response.bytes.len()}\r\n"
     head += if open then "Connection: keep-alive\r\n\r\n" else "Connection: close\r\n\r\n"
-    if head_only or response.bytes.is_empty() or code == 204 or code == 304 then return stream.write_all(head)
+    if head_only or response.bytes.is_empty() or code == 204 or code == 304 then
+        return stream.write_all(head)
     let mut data = head.bytes()
     data.extend(response.bytes)
     return stream.write_all(data)
@@ -639,10 +752,22 @@ struct HttpClient
     pool: Map(str, Vec(TcpStream))
 
 impl HttpClient
-    fn new(timeout: Duration? = Some(Duration.from_secs(30)), max_redirects: int = 10, verify: bool = true, ca_file: str? = none) -> HttpClient
+    fn new(
+        timeout: Duration? = Some(Duration.from_secs(30)),
+        max_redirects: int = 10,
+        verify: bool = true,
+        ca_file: str? = none,
+    ) -> HttpClient
         let mut headers = Headers.new()
         headers.set("User-Agent", "axon")
-        return HttpClient{ headers: headers, timeout: timeout, max_redirects: max_redirects, verify: verify, ca_file: ca_file, pool: {} }
+        return HttpClient{
+            headers: headers,
+            timeout: timeout,
+            max_redirects: max_redirects,
+            verify: verify,
+            ca_file: ca_file,
+            pool: {},
+        }
 
     ## Sets a header for all requests.
     fn header(mut self, name: str, value: any) -> HttpClient
@@ -679,7 +804,8 @@ impl HttpClient
             let response = try self._exchange(address, req)
             let location = response.headers.get("Location")
             let code = response.status.code
-            if location is none or not [301, 302, 303, 307, 308].contains(code) then return Ok(response)
+            if location is none or not [301, 302, 303, 307, 308].contains(code) then
+                return Ok(response)
             let next = try address.join(location.unwrap()).map_err(e => _protocol_error(e))
             if code == 303 or (code < 303 and req.method == "POST") then
                 req.method = if req.method == "HEAD" then "HEAD" else "GET"
@@ -703,20 +829,34 @@ impl HttpClient
         while let Some(stream) = self.pool.get(key).and_then(streams => streams.pop()) do
             # the server may have closed the connection in the meantime
             let answer = self._try_exchange(stream, key, address, req)
-            if answer.is_ok() or not ["connection_closed", "closed"].contains(answer.unwrap_err().kind) then return answer
+            if answer.is_ok()
+                    or not ["connection_closed", "closed"].contains(answer.unwrap_err().kind) then
+                return answer
         return self._try_exchange(try self._connect(address), key, address, req)
 
     fn _proxy(self, address: Url) -> Url?
         let hidden = process.env("NO_PROXY").or(process.env("no_proxy")).unwrap_or("")
         for name in hidden.split(",") do
             let suffix = name.trim().trim_start("*").trim_start(".")
-            if name.trim() == "*" or (not suffix.is_empty() and (address.host == suffix or address.host.ends_with("." + suffix))) then return none
+            if name.trim() == "*"
+                    or (
+                        not suffix.is_empty()
+                            and (address.host == suffix or address.host.ends_with("." + suffix))
+                    ) then
+                return none
         let upper = address.scheme.to_upper() + "_PROXY"
-        let found = process.env(upper).or(process.env(upper.to_lower())).filter(p => not p.is_empty())
+        let found = process
+            .env(upper)
+            .or(process.env(upper.to_lower()))
+            .filter(p => not p.is_empty())
         return found.and_then(p => Url.parse(if p.contains("://") then p else "http://" + p).ok())
 
     fn _connect(self, address: Url) -> TcpStream!IoError
-        if address.scheme != "http" and address.scheme != "https" then return Err(IoError{ kind: "unsupported", message: f"cannot open {address}: the scheme `{address.scheme}` is not supported" })
+        if address.scheme != "http" and address.scheme != "https" then
+            return Err(IoError{
+                kind: "unsupported",
+                message: f"cannot open {address}: the scheme `{address.scheme}` is not supported",
+            })
         let target = f"{if address.host.contains(":") then f"[{address.host}]" else address.host}:{address.port}"
         let proxy = self._proxy(address)
         let stream = match proxy do
@@ -730,16 +870,23 @@ impl HttpClient
         return Ok(stream)
 
     fn _open_tunnel(self, stream: TcpStream, proxy: Url, target: str) -> void!IoError
-        try stream.write_all(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n{_proxy_login(proxy)}\r\n")
+        try stream.write_all(
+            f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n{_proxy_login(proxy)}\r\n",
+        )
         let mut reader = BufReader.new(stream)
         let line = (try reader.read_line()).unwrap_or("")
         try _read_headers(reader)
         if line.split(" ").get(1).unwrap_or("") != "200" then
             stream.close()
-            return Err(IoError{ kind: "other", message: f"the proxy {proxy.authority()} refused to connect to {target}: {line}" })
+            return Err(IoError{
+                kind: "other",
+                message: f"the proxy {proxy.authority()} refused to connect to {target}: {line}",
+            })
         return Ok(())
 
-    fn _try_exchange(self, stream: TcpStream, key: str, address: Url, req: Request) -> Response!IoError
+    fn _try_exchange(
+        self, stream: TcpStream, key: str, address: Url, req: Request,
+    ) -> Response!IoError
         stream.set_timeout(self.timeout)
         let answer = self._talk(stream, address, req)
         match answer do
@@ -759,27 +906,44 @@ impl HttpClient
                 extra = _proxy_login(p)
         let mut head = f"{req.method} {target.replace(" ", "%20")} HTTP/1.1\r\nHost: {address.authority()}\r\n{extra}"
         for (name, value) in req.headers do
-            if not ["host", "content-length", "transfer-encoding"].contains(name.to_lower()) then head += f"{name}: {value}\r\n"
-        if not address.user.is_empty() and not req.headers.contains("Authorization") then head += f"Authorization: Basic {crypto.base64_encode(address.user + ":" + address.password)}\r\n"
+            if not ["host", "content-length", "transfer-encoding"].contains(name.to_lower()) then
+                head += f"{name}: {value}\r\n"
+        if not address.user.is_empty() and not req.headers.contains("Authorization") then
+            head += f"Authorization: Basic {crypto.base64_encode(address.user + ":" + address.password)}\r\n"
         if not req.headers.contains("Accept") then head += "Accept: */*\r\n"
-        if not req.bytes.is_empty() or ["POST", "PUT", "PATCH"].contains(req.method) then head += f"Content-Length: {req.bytes.len()}\r\n"
+        if not req.bytes.is_empty() or ["POST", "PUT", "PATCH"].contains(req.method) then
+            head += f"Content-Length: {req.bytes.len()}\r\n"
         let mut data = (head + "\r\n").bytes()
         data.extend(req.bytes)
         try stream.write_all(data)
         return self._read_response(stream, address, req)
 
-    fn _read_response(self, stream: TcpStream, address: Url, req: Request) -> (Response, bool)!IoError
+    fn _read_response(
+        self, stream: TcpStream, address: Url, req: Request,
+    ) -> (Response, bool)!IoError
         let mut reader = BufReader.new(stream)
         loop do
-            let closed = IoError{ kind: "connection_closed", message: f"{address.host} closed the connection without an answer" }
+            let closed = IoError{
+                kind: "connection_closed",
+                message: f"{address.host} closed the connection without an answer",
+            }
             let line = try (try reader.read_line()).ok_or(closed)
             let words = line.split(" ")
             let code = words.get(1).unwrap_or("").parse(int).unwrap_or(0)
-            if not line.starts_with("HTTP/1.") or code < 100 or code > 999 then return Err(_protocol_error(f"the answer of {address.host} is not HTTP"))
+            if not line.starts_with("HTTP/1.") or code < 100 or code > 999 then
+                return Err(_protocol_error(f"the answer of {address.host} is not HTTP"))
             let headers = try _read_headers(reader)
             if code >= 100 and code < 200 and code != 101 then continue
-            let mut response = Response{ status: StatusCode{ code: code }, headers: headers, bytes: Vec.zeros(0), url: address.to_string() }
-            let mut open = if words[0] == "HTTP/1.0" then _has_token(headers, "Connection", "keep-alive") else not _has_token(headers, "Connection", "close")
+            let mut response = Response{
+                status: StatusCode{ code: code },
+                headers: headers,
+                bytes: Vec.zeros(0),
+                url: address.to_string(),
+            }
+            let mut open = if words[0] == "HTTP/1.0" then
+                _has_token(headers, "Connection", "keep-alive")
+            else
+                not _has_token(headers, "Connection", "close")
             if req.method != "HEAD" and code != 204 and code != 304 then
                 if _is_chunked(headers) then
                     response.bytes = try _read_chunks(reader, -1)
@@ -794,14 +958,21 @@ impl HttpClient
             return Ok((response, open))
 
 fn _proxy_login(proxy: Url) -> str
-    return if proxy.user.is_empty() then "" else f"Proxy-Authorization: Basic {crypto.base64_encode(proxy.user + ":" + proxy.password)}\r\n"
+    return if proxy.user.is_empty() then
+        ""
+    else
+        f"Proxy-Authorization: Basic {crypto.base64_encode(proxy.user + ":" + proxy.password)}\r\n"
 
 fn _with_body(request: Request, body: any, content_type: str) -> Request
     let mut req = request
     let T = type_of(body)
     if T == str or (T == Vec and body.is_bytes()) then req.body(body) else req.with_json(body)
     if not content_type.is_empty() then req.headers.set("Content-Type", content_type)
-    if not req.headers.contains("Content-Type") then req.headers.set("Content-Type", if T == str then "text/plain; charset=utf-8" else "application/octet-stream")
+    if not req.headers.contains("Content-Type") then
+        req.headers.set(
+            "Content-Type",
+            if T == str then "text/plain; charset=utf-8" else "application/octet-stream",
+        )
     return req
 
 ## Sends a GET request.

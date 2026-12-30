@@ -192,7 +192,8 @@ impl File
     fn open_with(path: str, mode: str) -> File
         match _open(path, mode) do
             case Ok(handle) then return File{ path: path, handle: Some(handle) }
-            case Err(e) then return File{ path: path, handle: none, error: Some(_failure(f"open {path}", e)) }
+            case Err(e) then
+                return File{ path: path, handle: none, error: Some(_failure(f"open {path}", e)) }
 
     ## The file itself, or the reason why it could not be opened.
     fn check(self) -> File!IoError
@@ -212,7 +213,9 @@ impl File
 
     fn read_all_text(self) -> str!IoError
         let bytes = try self.read_all()
-        return str.from_utf8(bytes).map_err(e => IoError{ kind: "invalid_data", message: f"cannot read {self.path}: {e}" })
+        return str
+            .from_utf8(bytes)
+            .map_err(e => IoError{ kind: "invalid_data", message: f"cannot read {self.path}: {e}" })
 
     fn is_open(self) -> bool = match self.handle do
         case Some(h) then _is_open(h)
@@ -229,7 +232,8 @@ impl File
 
 impl File as Reader
     fn read(self, buf: mut ref [uint8]) -> int!IoError
-        let bytes = try _read(try self._use(), buf.len()).map_err(e => _failure(f"read {self.path}", e))
+        let bytes = try _read(try self._use(), buf.len()).map_err(e =>
+            _failure(f"read {self.path}", e))
         buf.copy_from(bytes)
         return Ok(bytes.len())
 
@@ -259,7 +263,8 @@ impl File as Seeker
             case Start(n) then (n, 0)
             case Current(n) then (n, 1)
             case End(n) then (n, 2)
-        return _seek(try self._use(), offset, whence).map_err(e => _failure(f"seek in {self.path}", e))
+        return _seek(try self._use(), offset, whence).map_err(e =>
+            _failure(f"seek in {self.path}", e))
 
 impl File as Closer
     fn close(self)
@@ -273,7 +278,8 @@ impl File as Printable
 ## Reads a whole file as text; fails when it is not valid UTF-8.
 fn read_file(path: str) -> str!IoError = _read_text(path).map_err(e => _failure(f"read {path}", e))
 
-fn read_bytes(path: str) -> Vec(uint8)!IoError = _read_file(path).map_err(e => _failure(f"read {path}", e))
+fn read_bytes(path: str) -> Vec(uint8)!IoError =
+    _read_file(path).map_err(e => _failure(f"read {path}", e))
 
 ## Replaces the contents of a file with text or bytes, or creates it.
 fn write_file(path: str, data: any) -> void!IoError
@@ -300,7 +306,8 @@ fn copy(from: str, to: str) -> void!IoError
 fn rename(from: str, to: str) -> void!IoError
     return _move_path(from, to).map_err(e => _failure(f"rename {from} to {to}", e))
 
-fn remove_file(path: str) -> void!IoError = _remove_file(path).map_err(e => _failure(f"remove {path}", e))
+fn remove_file(path: str) -> void!IoError =
+    _remove_file(path).map_err(e => _failure(f"remove {path}", e))
 
 fn exists(path: str) -> bool = _stat(path, true).is_ok()
 
@@ -327,7 +334,8 @@ impl Metadata
     fn is_dir(self) -> bool = self.kind == "dir"
 
 fn metadata(path: str) -> Metadata!IoError
-    let (kind, size, modified, mode) = try _stat(path, true).map_err(e => _failure(f"read {path}", e))
+    let (kind, size, modified, mode) = try _stat(path, true).map_err(e =>
+        _failure(f"read {path}", e))
     return Ok(Metadata{ kind: kind, size: size, modified: modified, mode: mode })
 
 ## Changes the permission bits. Has no effect on Windows.
@@ -347,7 +355,9 @@ fn real_path(path: str) -> str!IoError = _real_path(path).map_err(e => _failure(
 
 ## The names in a directory, sorted.
 fn list_dir(path: str) -> Vec(str)!IoError
-    return _list_dir(path).map(names => names.sort()).map_err(e => _failure(f"read the directory {path}", e))
+    return _list_dir(path)
+        .map(names => names.sort())
+        .map_err(e => _failure(f"read the directory {path}", e))
 
 fn create_dir(path: str) -> void!IoError
     return _make_dir(path).map_err(e => _failure(f"create the directory {path}", e))
@@ -633,7 +643,8 @@ impl Stdout
     fn is_terminal(self) -> bool = is_terminal(1)
 
 impl Stdout as Writer
-    fn write(self, data: any) -> int!IoError = _write(_std(1), data, 0).map_err(e => _failure("write", e))
+    fn write(self, data: any) -> int!IoError =
+        _write(_std(1), data, 0).map_err(e => _failure("write", e))
 
     fn flush(self) -> void!IoError
         flush()
@@ -648,7 +659,8 @@ impl Stderr
     fn is_terminal(self) -> bool = is_terminal(2)
 
 impl Stderr as Writer
-    fn write(self, data: any) -> int!IoError = _write(_std(2), data, 0).map_err(e => _failure("write", e))
+    fn write(self, data: any) -> int!IoError =
+        _write(_std(2), data, 0).map_err(e => _failure("write", e))
 
 fn stdin() -> Stdin = Stdin{}
 
@@ -665,7 +677,9 @@ fn join(base: str, part: str) -> str
     return if base.ends_with("/") then base + part else base + "/" + part
 
 fn _is_absolute(path: str) -> bool
-    return path.starts_with("/") or path.starts_with("\\") or (path.len() > 1 and path.byte_at(1) == 58)
+    return path.starts_with("/")
+        or path.starts_with("\\")
+        or (path.len() > 1 and path.byte_at(1) == 58)
 
 ## A path of the file system. Both `/` and `\` separate its parts.
 struct Path
@@ -711,7 +725,8 @@ impl Path
     fn is_absolute(self) -> bool = _is_absolute(self.text)
 
     ## The parts between the separators.
-    fn components(self) -> Vec(str) = self.text.replace("\\", "/").split("/").filter(p => not p.is_empty())
+    fn components(self) -> Vec(str) =
+        self.text.replace("\\", "/").split("/").filter(p => not p.is_empty())
 
     ## Removes `.` and resolves `..` without looking at the file system.
     fn normalize(self) -> Path
@@ -741,7 +756,8 @@ impl Path
     fn write(self, data: any) -> void!IoError = write_file(self.text, data)
 
     ## The paths of what a directory contains, sorted.
-    fn entries(self) -> Vec(Path)!IoError = list_dir(self.text).map(names => names.map(name => self.join(name)))
+    fn entries(self) -> Vec(Path)!IoError =
+        list_dir(self.text).map(names => names.map(name => self.join(name)))
 
     fn remove(self) -> void!IoError = remove_all(self.text)
 

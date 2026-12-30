@@ -4,10 +4,16 @@
 ## worked out when they are needed for the first time.
 
 use axon.ast
-use axon.ast.{ Node, Kind, Diagnostic }
-use axon.types.{ Type, TypeDecl, Tk, Sort, Field, Variant, Member, TraitImpl, Owner, Env, Param, Fun, Global, AliasDecl, Weak, Decl, Module }
-use axon.types.{ ANY, VOID, NEVER, INT, named, option_of, result_of, vec_of, tuple_of, fn_of, meta_of, new_param, fresh, prune, subst, with_params, similar }
+use axon.ast.{ Diagnostic, Kind, Node }
 use axon.types
+use axon.types.{
+    AliasDecl, Decl, Env, Field, Fun, Global, Member, Module, Owner, Param, Sort, Tk, TraitImpl,
+    Type, TypeDecl, Variant, Weak,
+}
+use axon.types.{
+    ANY, fn_of, fresh, INT, meta_of, named, NEVER, new_param, option_of, prune, result_of, similar,
+    subst, tuple_of, vec_of, VOID, with_params,
+}
 use axstd.io
 use axstd.runtime
 
@@ -43,7 +49,13 @@ impl Program
 
     ## Declares the names of a module whose text is given.
     fn load(mut self, path: str, text: str, earlier: Module? = none) -> Module
-        let mut m = _parse(path.split("/").last().unwrap().strip_suffix(".ax").unwrap_or(path), path, text, false, true)
+        let mut m = _parse(
+            path.split("/").last().unwrap().strip_suffix(".ax").unwrap_or(path),
+            path,
+            text,
+            false,
+            true,
+        )
         m.earlier = earlier
         self.modules.insert(path, m)
         self._declare(m)
@@ -78,16 +90,27 @@ impl Program
                     _note_import(m, sub)
                     _bind(m, name, Decl.Namespace(sub))
                 else if let Some(other) = from then
-                    m.report("E200", item, f"module `{whole}` has no member `{item.name}`", similar(item.name, other.names.keys()))
+                    m.report(
+                        "E200",
+                        item,
+                        f"module `{whole}` has no member `{item.name}`",
+                        similar(item.name, other.names.keys()),
+                    )
                 else
-                    m.report("E200", use_node, f"cannot find a module named `{whole}`", _module_help(whole))
+                    m.report(
+                        "E200",
+                        use_node,
+                        f"cannot find a module named `{whole}`",
+                        _module_help(whole),
+                    )
                     return
             return
         let last = use_node.list[use_node.list.len() - 1]
         let name = if use_node.name != "" then use_node.name else last.name
         if let Some(other) = self.find(whole, m) then
             _note_import(m, other)
-            if other.name != "core" or use_node.name != "" then _bind(m, name, Decl.Namespace(other))
+            if other.name != "core" or use_node.name != "" then
+                _bind(m, name, Decl.Namespace(other))
             return
         if use_node.list.len() > 1 then
             let parent = use_node.list.take(use_node.list.len() - 1).map(p => p.name).join(".")
@@ -96,15 +119,27 @@ impl Program
                 if let Some(d) = other.names.get(last.name) then
                     _bind(m, name, d)
                 else
-                    m.report("E200", last, f"module `{parent}` has no member `{last.name}`", similar(last.name, other.names.keys()))
+                    m.report(
+                        "E200",
+                        last,
+                        f"module `{parent}` has no member `{last.name}`",
+                        similar(last.name, other.names.keys()),
+                    )
                 return
         m.report("E200", use_node, f"cannot find a module named `{whole}`", _module_help(whole))
 
 fn _module_help(name: str) -> str
-    let known = runtime.sources().filter(p => p.starts_with("lib/")).map(p => p.strip_prefix("lib/").unwrap().strip_suffix(".ax").unwrap_or("").replace("/", "."))
+    let known = runtime
+        .sources()
+        .filter(p => p.starts_with("lib/"))
+        .map(p =>
+            p.strip_prefix("lib/").unwrap().strip_suffix(".ax").unwrap_or("").replace("/", "."))
     let short = name.strip_prefix("axstd.").unwrap_or(name)
     let help = similar(short, known)
-    return if help == "" then "modules are files next to this one, in the `src` directory of the project, in installed packages, or in the standard library" else help
+    return if help == "" then
+        "modules are files next to this one, in the `src` directory of the project, in installed packages, or in the standard library"
+    else
+        help
 
 fn _parse(name: str, path: str, text: str, is_std: bool, bodies: bool) -> Module
     let (tree, found) = ast.parse(text, bodies: bodies)
@@ -115,11 +150,20 @@ fn library(path: str) -> Module
     if let Some(m) = _library.get(path) then return m
     let short = path.strip_prefix("axstd/").unwrap()
     let text = runtime.read_source("lib/" + short).expect(f"cannot read {path}")
-    let mut m = _parse(short.strip_suffix(".ax").unwrap().replace("/", "."), path, text, true, _with_bodies)
+    let mut m = _parse(
+        short.strip_suffix(".ax").unwrap().replace("/", "."), path, text, true, _with_bodies,
+    )
     _library.insert(path, m)
     if m.name == "core" then
         for (name, decl) in types.builtins() do m.names.insert(name, Decl.Named(decl))
-        for (name, same_as) in [("int64", "int"), ("uint", "uint64"), ("float", "float64"), ("byte", "uint8"), ("rune", "uint32"), ("char", "str")] do
+        for (name, same_as) in [
+            ("int64", "int"),
+            ("uint", "uint64"),
+            ("float", "float64"),
+            ("byte", "uint8"),
+            ("rune", "uint32"),
+            ("char", "str"),
+        ] do
             m.names.insert(name, Decl.Named(types.builtin(same_as)))
     let mut p = Program{}
     p._declare(m)
@@ -132,7 +176,10 @@ fn core() -> Module = library("axstd/core.ax")
 fn whole_library() -> Vec(Module)
     assert(_library.is_empty(), "the library has been loaded already")
     _with_bodies = true
-    return runtime.sources().filter(p => p.starts_with("lib/")).map(p => library("axstd/" + p.strip_prefix("lib/").unwrap()))
+    return runtime
+        .sources()
+        .filter(p => p.starts_with("lib/"))
+        .map(p => library("axstd/" + p.strip_prefix("lib/").unwrap()))
 
 fn _note_import(mut m: Module, other: Module)
     if not m.imports.any(i => same(i, other)) then m.imports.push(other)
@@ -160,8 +207,14 @@ fn _belongs_to(d: Decl, m: Module) -> bool
 
 ## Names that can be used without `use`.
 let _prelude: Map(str, (str, str)) = {
-    "Math": ("math", ""), "Json": ("json", ""), "Process": ("process", ""), "File": ("io", "File"), "App": ("cli", "App"),
-    "HttpClient": ("http", "HttpClient"), "TcpListener": ("net", "TcpListener"), "TcpStream": ("net", "TcpStream")
+    "Math": ("math", ""),
+    "Json": ("json", ""),
+    "Process": ("process", ""),
+    "File": ("io", "File"),
+    "App": ("cli", "App"),
+    "HttpClient": ("http", "HttpClient"),
+    "TcpListener": ("net", "TcpListener"),
+    "TcpStream": ("net", "TcpStream"),
 }
 
 impl Module
@@ -209,7 +262,14 @@ fn _add(mut m: Module, at: Node, name: str, d: Decl)
     m.names.insert(name, d)
 
 fn _new_fun(node: Node, m: Module, owner: any) -> Fun
-    return Fun{ name: node.name, node: node, module: m, owner: owner, has_self: node.has(ast.SELF), mut_self: node.has(ast.SELF) and node.has(ast.MUT) }
+    return Fun{
+        name: node.name,
+        node: node,
+        module: m,
+        owner: owner,
+        has_self: node.has(ast.SELF),
+        mut_self: node.has(ast.SELF) and node.has(ast.MUT),
+    }
 
 fn _declare_names(mut m: Module)
     for n in m.tree.list do
@@ -220,16 +280,34 @@ fn _declare_names(mut m: Module)
                 m.funs.push(f)
                 _add(m, n, n.name, Decl.Function(f))
             case Kind.Struct | Kind.Enum | Kind.Trait then
-                let sort = if n.kind == Kind.Struct then Sort.Struct else if n.kind == Kind.Enum then Sort.Enum else Sort.Trait
+                let sort = if n.kind == Kind.Struct then
+                    Sort.Struct
+                else if n.kind == Kind.Enum then
+                    Sort.Enum
+                else
+                    Sort.Trait
                 let mut t = TypeDecl{ name: n.name, sort: sort, module: m, node: n }
                 if sort == Sort.Enum then t.variants = _variants(m, t, n)
                 if sort == Sort.Struct then
-                    t.transparent = n.d.list.any(a => a.name == "transparent") and not n.list.is_empty()
+                    t.transparent = n.d.list.any(a => a.name == "transparent")
+                        and not n.list.is_empty()
                     t.shared = t.transparent or n.d.list.any(a => a.name == "shared")
                 _add(m, n, n.name, Decl.Named(t))
-            case Kind.Alias then _add(m, n, n.name, Decl.Alias(AliasDecl{ name: n.name, node: n, module: m }))
+            case Kind.Alias then
+                _add(m, n, n.name, Decl.Alias(AliasDecl{ name: n.name, node: n, module: m }))
             case Kind.Const then
-                _add(m, n, n.name, Decl.Variable(Global{ name: n.name, node: n, module: m, owner: none, mutable: false }))
+                _add(
+                    m,
+                    n,
+                    n.name,
+                    Decl.Variable(Global{
+                        name: n.name,
+                        node: n,
+                        module: m,
+                        owner: none,
+                        mutable: false,
+                    }),
+                )
             case Kind.Let then _declare_variables(m, n, n.a)
             case Kind.Extern then
                 for f in n.list do
@@ -243,13 +321,25 @@ fn _variants(mut m: Module, t: TypeDecl, n: Node) -> Vec(Variant)
     let mut out: Vec(Variant) = []
     for v in n.list do
         if v.kind != Kind.Variant then continue
-        if out.any(o => o.name == v.name) then m.report("E101", v, f"variant `{v.name}` is already defined")
+        if out.any(o => o.name == v.name) then
+            m.report("E101", v, f"variant `{v.name}` is already defined")
         out.push(Variant{ name: v.name, decl: t, node: v })
     return out
 
 fn _declare_variables(mut m: Module, node: Node, pattern: Node)
     if pattern.kind == Kind.PBind then
-        _add(m, pattern, pattern.name, Decl.Variable(Global{ name: pattern.name, node: node, module: m, owner: none, mutable: node.has(ast.MUT) }))
+        _add(
+            m,
+            pattern,
+            pattern.name,
+            Decl.Variable(Global{
+                name: pattern.name,
+                node: node,
+                module: m,
+                owner: none,
+                mutable: node.has(ast.MUT),
+            }),
+        )
     if pattern.kind == Kind.Named then _declare_variables(m, node, pattern.a)
     for p in pattern.list do _declare_variables(m, node, p)
 
@@ -275,11 +365,21 @@ fn _declare_members(mut m: Module)
                 let owner = _add_members(m, t, n)
                 if n.b.exists() then
                     match _declaration(m, n.b) do
-                        case Some(wanted) if wanted.sort == Sort.Trait then t.traits.push(TraitImpl{ trait_type: wanted, owner: owner })
-                        case Some(other) then m.report("E102", n.b, f"`{other.name}` is not a trait")
-                        case none then m.report("E102", n.b, f"unknown trait `{_text(m, n.b)}`", similar(n.b.name, m.known()))
+                        case Some(wanted) if wanted.sort == Sort.Trait then
+                            t.traits.push(TraitImpl{ trait_type: wanted, owner: owner })
+                        case Some(other) then
+                            m.report("E102", n.b, f"`{other.name}` is not a trait")
+                        case none then
+                            m.report(
+                                "E102",
+                                n.b,
+                                f"unknown trait `{_text(m, n.b)}`",
+                                similar(n.b.name, m.known()),
+                            )
             else
-                m.report("E102", n.a, f"unknown type `{_text(m, n.a)}`", similar(n.a.name, m.known()))
+                m.report(
+                    "E102", n.a, f"unknown type `{_text(m, n.a)}`", similar(n.a.name, m.known()),
+                )
         if n.d.exists() and (n.kind == Kind.Struct or n.kind == Kind.Enum) then
             if let Some(Decl.Named(t)) = m.names.get(n.name) then _derive(m, t, n)
 
@@ -320,7 +420,15 @@ fn _add_members(mut m: Module, mut t: TypeDecl, n: Node) -> Owner
     for item in n.list do
         let mut member: Member? = none
         if item.kind == Kind.Const then
-            member = Some(Member.Constant(Global{ name: item.name, node: item, module: m, owner: owner, mutable: false }))
+            member = Some(
+                Member.Constant(Global{
+                    name: item.name,
+                    node: item,
+                    module: m,
+                    owner: owner,
+                    mutable: false,
+                }),
+            )
         else if item.kind == Kind.Fn then
             let f = _new_fun(item, m, owner)
             m.funs.push(f)
@@ -346,7 +454,12 @@ fn _derive(mut m: Module, mut t: TypeDecl, n: Node)
     for a in n.d.list do
         if a.name != "derive" then continue
         for item in a.list do
-            let found = if item.kind == Kind.Name then m.lookup(item.name) else if item.kind == Kind.Field then _member_of(m, item.a, item.name) else none
+            let found = if item.kind == Kind.Name then
+                m.lookup(item.name)
+            else if item.kind == Kind.Field then
+                _member_of(m, item.a, item.name)
+            else
+                none
             let wanted = match found do
                 case Some(Decl.Named(it)) then Some(it)
                 case Some(Decl.Namespace(other)) then
@@ -360,7 +473,13 @@ fn _derive(mut m: Module, mut t: TypeDecl, n: Node)
                     let owner = Owner{ decl: t, node: n, module: m }
                     m.owners.push(owner)
                     t.traits.push(TraitImpl{ trait_type: it, owner: owner })
-                case _ then m.report("E102", item, f"unknown trait `{_text(m, item)}`", similar(item.name, m.known()))
+                case _ then
+                    m.report(
+                        "E102",
+                        item,
+                        f"unknown trait `{_text(m, item)}`",
+                        similar(item.name, m.known()),
+                    )
 
 # ---------------------------------------------------------------- types in the text
 
@@ -369,7 +488,8 @@ fn type_from(env: Env, n: Node) -> Type
     match n.kind do
         case Kind.TName then return _named_type(env, n)
         case Kind.TOpt then return option_of(type_from(env, n.a))
-        case Kind.TRes then return result_of(type_from(env, n.a), if n.b.exists() then type_from(env, n.b) else ANY)
+        case Kind.TRes then
+            return result_of(type_from(env, n.a), if n.b.exists() then type_from(env, n.b) else ANY)
         case Kind.TRef then return type_from(env, n.a)
         case Kind.TPtr then
             type_from(env, n.a)
@@ -392,19 +512,36 @@ fn _named_type(env: Env, n: Node) -> Type
             generics_of(t)
             if args.len() > t.generics.len() then
                 let count = t.generics.len()
-                let takes = if count == 0 then "no type arguments" else if count == 1 then "1 type argument" else f"{count} type arguments"
-                m.report("E102", n, f"`{t.name}` takes {takes} but {args.len()} {if args.len() == 1 then "is" else "are"} given")
+                let takes = if count == 0 then
+                    "no type arguments"
+                else if count == 1 then
+                    "1 type argument"
+                else
+                    f"{count} type arguments"
+                m.report(
+                    "E102",
+                    n,
+                    f"`{t.name}` takes {takes} but {args.len()} {if args.len() == 1 then "is" else "are"} given",
+                )
                 return named(t, args.take(count))
             return named(t, args)
         case Some(Decl.Alias(a)) then
             let target = alias_type(a)
             if a.generics.is_empty() then return target
-            let values = args.concat(types.times(ANY, a.generics.len() - args.len())).take(a.generics.len())
+            let values = args
+                .concat(types.times(ANY, a.generics.len() - args.len()))
+                .take(a.generics.len())
             return with_params(a.generics, values, () => subst(target))
         case _ then
-            if not n.a.exists() and env.vars is not none and env.vars.contains_key(n.name) then return ANY
-            let help = if n.a.exists() then "" else similar(n.name, env.names.keys().concat(m.known()))
-            m.report("E102", n, f"unknown type `{if n.a.exists() then _text(m, n) else n.name}`", help)
+            if not n.a.exists() and env.vars is not none and env.vars.contains_key(n.name) then
+                return ANY
+            let help = if n.a.exists() then
+                ""
+            else
+                similar(n.name, env.names.keys().concat(m.known()))
+            m.report(
+                "E102", n, f"unknown type `{if n.a.exists() then _text(m, n) else n.name}`", help,
+            )
             return ANY
 
 ## The type parameters of a declaration.
@@ -412,7 +549,8 @@ fn generics_of(mut t: TypeDecl) -> Vec(Type)
     if t.generics.is_empty() and t.node.a.kind == Kind.Generics then
         t.generics = t.node.a.list.map(p => new_param(p.name, []))
         let env = Env{ module: t.module, names: _by_name(t.generics), self_type: none }
-        for (i, p) in t.node.a.list.enumerate() do t.generics[i].decl.bounds = p.list.map(b => type_from(env, b))
+        for (i, p) in t.node.a.list.enumerate() do
+            t.generics[i].decl.bounds = p.list.map(b => type_from(env, b))
     return t.generics
 
 fn _by_name(params: Vec(Type)) -> Map(str, Type)
@@ -427,7 +565,9 @@ fn alias_type(mut a: AliasDecl) -> Type
         return ANY
     a.progress = 1
     a.generics = a.node.a.list.map(p => new_param(p.name, []))
-    a.of = type_from(Env{ module: a.module, names: _by_name(a.generics), self_type: none }, a.node.b)
+    a.of = type_from(
+        Env{ module: a.module, names: _by_name(a.generics), self_type: none }, a.node.b,
+    )
     a.progress = 2
     return a.of
 
@@ -448,7 +588,8 @@ fn _fields(env: Env, n: Node) -> Vec(Field)
     let mut m = env.module
     for f in n.list do
         if f.kind != Kind.FieldDef then continue
-        if f.name != "" and out.any(o => o.name == f.name) then m.report("E101", f, f"field `{f.name}` is already defined")
+        if f.name != "" and out.any(o => o.name == f.name) then
+            m.report("E101", f, f"field `{f.name}` is already defined")
         out.push(Field{ name: f.name, of: type_from(env, f.a), node: f, optional: f.b.exists() })
     return out
 
@@ -471,13 +612,19 @@ fn owner_env(mut o: Owner) -> Env
         for p in n.c.list do names.insert(p.name, new_param(p.name, []))
         o.generics = names.values()
         o.env = Env{ module: m, names: names, self_type: none }
-        for (i, p) in n.c.list.enumerate() do o.generics[i].decl.bounds = p.list.map(b => type_from(o.env, b))
+        for (i, p) in n.c.list.enumerate() do
+            o.generics[i].decl.bounds = p.list.map(b => type_from(o.env, b))
         # `impl Stack(T)` declares T, too
         for a in n.a.list do
-            if a.kind == Kind.TName and a.list.is_empty() and not a.a.exists() and not names.contains_key(a.name) and m.lookup(a.name) is none then
+            if a.kind == Kind.TName
+                    and a.list.is_empty()
+                    and not a.a.exists()
+                    and not names.contains_key(a.name)
+                    and m.lookup(a.name) is none then
                 names.insert(a.name, new_param(a.name, []))
         o.generics = names.values()
-        if o.decl.sort == Sort.Builtin and (o.decl.name == "int" or o.decl.name == "float64" or o.decl.name == "any") then
+        if o.decl.sort == Sort.Builtin
+                and (o.decl.name == "int" or o.decl.name == "float64" or o.decl.name == "any") then
             # the methods of int belong to int8 ... uint64, too
             o.self_type = new_param("Self", if o.decl.name == "any" then [] else [named(o.decl)])
             o.generics = o.generics.concat([o.self_type])
@@ -505,24 +652,39 @@ fn signature(mut f: Fun, outer: Env? = none)
         case none then if f.owner is none then m.env() else owner_env(f.owner)
     let mut own: Vec(Type) = n.a.list.map(p => new_param(p.name, []))
     # a parameter `T: type` can be used like a type parameter
-    let holders = n.list.filter(p => p.a.kind == Kind.TName and p.a.name == "type" and not p.a.a.exists())
+    let holders = n.list.filter(p =>
+        p.a.kind == Kind.TName and p.a.name == "type" and not p.a.a.exists())
     for p in holders do own.push(new_param(p.name, []))
     if not own.is_empty() then
         let mut names: Map(str, Type) = {}
         names.extend(env.names)
         names.extend(_by_name(own))
         env = Env{ module: m, names: names, self_type: env.self_type, vars: env.vars }
-        for (i, p) in n.a.list.enumerate() do own[i].decl.bounds = p.list.map(b => type_from(env, b))
+        for (i, p) in n.a.list.enumerate() do
+            own[i].decl.bounds = p.list.map(b => type_from(env, b))
     f.env = env
     f.generics = if f.owner is none then own else own.concat(f.owner.generics)
     let mut seen: Map(str, bool) = {}
     for p in n.list do
-        if seen.contains_key(p.name) then m.report("E101", p, f"there are two parameters named `{p.name}`")
+        if seen.contains_key(p.name) then
+            m.report("E101", p, f"there are two parameters named `{p.name}`")
         seen.insert(p.name, true)
         if p.has(ast.SELF) then continue
-        let of = if not p.a.exists() then ANY else if holders.any(h => same(h, p)) then meta_of(env.names[p.name]) else type_from(env, p.a)
+        let of = if not p.a.exists() then
+            ANY
+        else if holders.any(h => same(h, p)) then
+            meta_of(env.names[p.name])
+        else
+            type_from(env, p.a)
         let by_ref = is_reference(p.a)
-        f.params.push(Param{ name: p.name, of: of, node: p, optional: p.b.exists(), variadic: p.has(ast.VARIADIC), by_ref: by_ref })
+        f.params.push(Param{
+            name: p.name,
+            of: of,
+            node: p,
+            optional: p.b.exists(),
+            variadic: p.has(ast.VARIADIC),
+            by_ref: by_ref,
+        })
         f.types.push(of)
     if n.b.exists() then
         f.result = type_from(env, n.b)
@@ -532,7 +694,8 @@ fn signature(mut f: Fun, outer: Env? = none)
 
 ## Is this the type of a mutable reference: `mut ref T`, or `mut ref T?`
 fn is_reference(n: Node) -> bool
-    return (n.kind == Kind.TRef and n.has(ast.MUT)) or ((n.kind == Kind.TOpt or n.kind == Kind.TRes) and is_reference(n.a))
+    return (n.kind == Kind.TRef and n.has(ast.MUT))
+        or ((n.kind == Kind.TOpt or n.kind == Kind.TRes) and is_reference(n.a))
 
 ## How many arguments have to be given.
 fn required(f: Fun) -> int

@@ -42,10 +42,24 @@ fn _pack(out: mut ref Vec(uint8), value: any)
         else if n < 0 and n >= -32 then
             out.push((n + 256) as uint8)
         else if n >= 0 then
-            let size = if n < 0x100 then 0 else if n < 0x10000 then 1 else if n < 0x100000000 then 2 else 3
+            let size = if n < 0x100 then
+                0
+            else if n < 0x10000 then
+                1
+            else if n < 0x100000000 then
+                2
+            else
+                3
             _number(mut ref out, 0xcc + size, n, 1 << size)
         else
-            let size = if n >= -128 then 0 else if n >= -32768 then 1 else if n >= -2147483648 then 2 else 3
+            let size = if n >= -128 then
+                0
+            else if n >= -32768 then
+                1
+            else if n >= -2147483648 then
+                2
+            else
+                3
             _number(mut ref out, 0xd0 + size, n, 1 << size)
     else if T == float64 or T == float32 then
         _number(mut ref out, 0xcb, (value as float64).to_bits().wrap(int), 8)
@@ -69,7 +83,8 @@ fn _pack(out: mut ref Vec(uint8), value: any)
 fn unpack(data: Vec(uint8)) -> any!str
     let mut p = _Unpacker{ data: data, pos: 0 }
     let value = try p.value()
-    if p.pos < data.len() then return Err(f"invalid msgpack: {data.len() - p.pos} bytes follow the value")
+    if p.pos < data.len() then
+        return Err(f"invalid msgpack: {data.len() - p.pos} bytes follow the value")
     return Ok(value)
 
 ## Returns a function that reads MessagePack data as a value of a type.
@@ -77,6 +92,7 @@ fn unpack_as(T: type) -> fn(Vec(uint8)) -> any!str
     fn read_data(data: Vec(uint8)) -> any!str
         let value = try unpack(data)
         return serde.read(T, value).map_err(e => f"invalid msgpack: {e}")
+
     return read_data
 
 struct _Unpacker
@@ -85,7 +101,8 @@ struct _Unpacker
 
 impl _Unpacker
     fn take(mut self, n: int) -> Vec(uint8)!str
-        if n > self.data.len() - self.pos then return Err("invalid msgpack: the data ends too early")
+        if n > self.data.len() - self.pos then
+            return Err("invalid msgpack: the data ends too early")
         self.pos += n
         return Ok(self.data[self.pos - n..self.pos])
 

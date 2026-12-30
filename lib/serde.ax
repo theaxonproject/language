@@ -59,7 +59,8 @@ fn simplify(value: any) -> any
         case "tuple" then reflect.values(value)
         case "Range" then value.to_vec()
         case "bool" | "str" | "Vec" | "Map" | "void" then value
-        case "int" | "int8" | "int16" | "int32" | "uint8" | "uint16" | "uint32" | "uint64" | "float64" | "float32" then value
+        case "int" | "int8" | "int16" | "int32" | "uint8" | "uint16" | "uint32" | "uint64" | "float64" | "float32" then
+            value
         case _ then panic(f"a value of type {T.name()} cannot be converted to data")
 
 ## Converts a value to plain data.
@@ -78,7 +79,8 @@ fn to_data(value: any) -> any
 fn _key(key: any) -> str
     let data = simplify(key)
     let T = type_of(data)
-    if T == Vec or T == Map then panic(f"a key of type {type_of(key).name()} cannot be converted to a string")
+    if T == Vec or T == Map then
+        panic(f"a key of type {type_of(key).name()} cannot be converted to a string")
     return data.to_string()
 
 # ---------------------------------------------------------------- reading
@@ -94,7 +96,8 @@ impl _Mismatch
         return _Mismatch{ path: part + dot + self.path, message: self.message }
 
 impl _Mismatch as Printable
-    fn print(self) -> str = if self.path.is_empty() then self.message else f"{self.path}: {self.message}"
+    fn print(self) -> str =
+        if self.path.is_empty() then self.message else f"{self.path}: {self.message}"
 
 ## What data formats call a value of this type.
 fn _describe(data: any) -> str = match type_of(data).name() do
@@ -129,8 +132,10 @@ fn _read(T: type, data: any) -> any!_Mismatch
         case "any" | "trait" then Ok(data)
         case "str" then if type_of(data) == str then Ok(data) else _wrong("a string", data)
         case "int" then if type_of(data) == int then Ok(data) else _read_int(T, data)
-        case "int8" | "int16" | "int32" | "uint8" | "uint16" | "uint32" | "uint64" then _read_int(T, data)
-        case "float64" | "float32" then if _is_int(data) or _is_float(data) then Ok(data as T) else _wrong("a number", data)
+        case "int8" | "int16" | "int32" | "uint8" | "uint16" | "uint32" | "uint64" then
+            _read_int(T, data)
+        case "float64" | "float32" then
+            if _is_int(data) or _is_float(data) then Ok(data as T) else _wrong("a number", data)
         case "bool" then if type_of(data) == bool then Ok(data) else _wrong("a bool", data)
         case "Option" then _read_option(T, data)
         case "Vec" then _read_vec(T, data)
@@ -141,7 +146,8 @@ fn _read(T: type, data: any) -> any!_Mismatch
 
 fn _read_int(T: type, data: any) -> any!_Mismatch
     if not _is_int(data) then return _wrong("an integer", data)
-    return catch_panic(() => data as T).map_err(_ => _Mismatch{ path: "", message: f"{data} is out of range for {T.name()}" })
+    return catch_panic(() => data as T).map_err(_ =>
+        _Mismatch{ path: "", message: f"{data} is out of range for {T.name()}" })
 
 fn _read_option(T: type, data: any) -> any!_Mismatch
     if data is none then return Ok(none)
@@ -171,14 +177,18 @@ fn _read_map(T: type, data: any) -> any!_Mismatch
 fn _read_key(T: type, key: any) -> any!_Mismatch
     if type_of(key) != str or T == str or T.kind() == "any" then return _read(T, key)
     if T == bool or T.name().contains("int") or T.name().contains("float") then
-        return key.parse(T).map_err(_ => _Mismatch{ path: "", message: f"the key `{key}` is not a value of type {T.name()}" })
+        return key.parse(T).map_err(_ =>
+            _Mismatch{ path: "", message: f"the key `{key}` is not a value of type {T.name()}" })
     return _read(T, key)
 
 fn _read_tuple(T: type, data: any) -> any!_Mismatch
     if type_of(data) != Vec then return _wrong("a list", data)
     let args = T.args()
     if data.len() != args.len() then
-        return Err(_Mismatch{ path: "", message: f"expected {args.len()} values, but found {data.len()}" })
+        return Err(_Mismatch{
+            path: "",
+            message: f"expected {args.len()} values, but found {data.len()}",
+        })
     let mut out = []
     for i in 0..args.len() do
         out.push(try _read(args[i], data[i]).map_err(e => e.within(f"[{i}]")))
@@ -203,11 +213,17 @@ fn _from_fields(T: type, data: any) -> any!_Mismatch
     return reflect.make_struct(T, fields).map_err(e => _Mismatch{ path: "", message: e })
 
 fn _read_enum(T: type, data: any) -> any!_Mismatch
-    let (name, payload): (any, any) = if type_of(data) == Map and data.len() == 1 then data.entries()[0] else (data, none)
+    let (name, payload): (any, any) = if type_of(data) == Map and data.len() == 1 then
+        data.entries()[0]
+    else
+        (data, none)
     let names = T.variants().map(v => v.0)
     if type_of(name) != str or not names.contains(name) then
         let expected = names.map(n => f"`{n}`").join(", ")
-        return Err(_Mismatch{ path: "", message: f"expected one of {expected}, but found {if type_of(data) == str then f"`{data}`" else _describe(data)}" })
+        return Err(_Mismatch{
+            path: "",
+            message: f"expected one of {expected}, but found {if type_of(data) == str then f"`{data}`" else _describe(data)}",
+        })
     let fields = T.variants().find(v => v.0 == name).unwrap().1
     let mut values = []
     if fields.len() == 1 and fields[0].0 == "0" then

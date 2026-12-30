@@ -35,6 +35,7 @@ fn parse_as(T: type) -> fn(str) -> any!str
     fn read_text(text: str) -> any!str
         let data = try parse(text)
         return serde.read(T, data).map_err(e => f"invalid json: {e}")
+
     return read_text
 
 ## Writes a value as JSON. With an indentation, every element gets a line of its
@@ -63,8 +64,15 @@ impl _Parser
         let line = before.count("\n") + 1
         let column = self.pos - before.rfind("\n").unwrap_or(-1)
         let c = self.text.char_at(self.pos)
-        let found = if c is none then "the text ends" else if c.unwrap() < " " then "found a control character" else f"found `{c.unwrap()}`"
-        return Err(f"invalid json: expected {expected}, but {found} at line {line}, column {column}")
+        let found = if c is none then
+            "the text ends"
+        else if c.unwrap() < " " then
+            "found a control character"
+        else
+            f"found `{c.unwrap()}`"
+        return Err(
+            f"invalid json: expected {expected}, but {found} at line {line}, column {column}",
+        )
 
     fn skip_space(mut self)
         self.pos = self.text.scan(_SPACE, self.pos, true)
@@ -82,7 +90,8 @@ impl _Parser
         return self.fail("a value")
 
     fn word(mut self, word: str) -> bool
-        if self.text[self.pos..min(self.pos + word.len(), self.text.len())] != word then return false
+        if self.text[self.pos..min(self.pos + word.len(), self.text.len())] != word then
+            return false
         self.pos += word.len()
         return true
 
@@ -153,7 +162,10 @@ impl _Parser
         self.pos += 1
         if c != 117 then return Ok(simple)
         let code = try self.hex4()
-        if code >= 0xd800 and code < 0xdc00 and self.text.byte_at(self.pos) == 92 and self.text.byte_at(self.pos + 1) == 117 then
+        if code >= 0xd800
+                and code < 0xdc00
+                and self.text.byte_at(self.pos) == 92
+                and self.text.byte_at(self.pos + 1) == 117 then
             let back = self.pos
             self.pos += 2
             let low = try self.hex4()
@@ -230,7 +242,10 @@ impl _Writer
             self.out += if value.is_finite() then value.to_string() else "null"
         else
             let data = serde.simplify(value)
-            if type_of(data) == T and T != Option then self.out += if T == void then "null" else data.to_string() else self.write(data)
+            if type_of(data) == T and T != Option then
+                self.out += if T == void then "null" else data.to_string()
+            else
+                self.write(data)
 
     fn list(mut self, items: Vec(any))
         if items.is_empty() then

@@ -116,7 +116,10 @@ impl Instant
 
 # ---------------------------------------------------------------- dates
 
-const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+const MONTHS = [
+    "January", "February", "March", "April", "May", "June", "July", "August", "September",
+    "October", "November", "December",
+]
 const WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 
 fn is_leap_year(year: int) -> bool = year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
@@ -170,12 +173,21 @@ impl DateTime
     fn local() -> DateTime = DateTime.now().to_local()
 
     ## A date in UTC; fails when there is no such date.
-    fn new(year: int, month: int, day: int, hour: int = 0, minute: int = 0, second: int = 0) -> DateTime!str
+    fn new(
+        year: int, month: int, day: int, hour: int = 0, minute: int = 0, second: int = 0,
+    ) -> DateTime!str
         if month < 1 or month > 12 or day < 1 or day > days_in_month(year, month) then
             return Err(f"there is no date {year:04}-{month:02}-{day:02}")
         if hour < 0 or hour > 23 or minute < 0 or minute > 59 or second < 0 or second > 59 then
             return Err(f"there is no time {hour:02}:{minute:02}:{second:02}")
-        return Ok(DateTime{ year: year, month: month, day: day, hour: hour, minute: minute, second: second })
+        return Ok(DateTime{
+            year: year,
+            month: month,
+            day: day,
+            hour: hour,
+            minute: minute,
+            second: second,
+        })
 
     ## From seconds since the start of 1970 (UTC).
     fn from_unix(seconds: int, nanos: int = 0, offset: int = 0) -> DateTime
@@ -183,16 +195,28 @@ impl DateTime
         let days = _floor_div(t, 86400)
         let rest = t - days * 86400
         let (year, month, day) = _civil_from_days(days)
-        return DateTime{ year: year, month: month, day: day, hour: rest / 3600, minute: rest % 3600 / 60, second: rest % 60, nanosecond: nanos, offset: offset }
+        return DateTime{
+            year: year,
+            month: month,
+            day: day,
+            hour: rest / 3600,
+            minute: rest % 3600 / 60,
+            second: rest % 60,
+            nanosecond: nanos,
+            offset: offset,
+        }
 
     ## Seconds since the start of 1970 (UTC).
     fn unix(self) -> int
-        return _days_from_civil(self.year, self.month, self.day) * 86400 + self.hour * 3600 + self.minute * 60 + self.second - self.offset
+        return _days_from_civil(
+            self.year, self.month, self.day,
+        ) * 86400 + self.hour * 3600 + self.minute * 60 + self.second - self.offset
 
     fn unix_millis(self) -> int = self.unix() * 1000 + self.nanosecond / 1000000
 
     ## The same moment with another difference to UTC, in seconds.
-    fn to_offset(self, offset: int) -> DateTime = DateTime.from_unix(self.unix(), self.nanosecond, offset)
+    fn to_offset(self, offset: int) -> DateTime =
+        DateTime.from_unix(self.unix(), self.nanosecond, offset)
 
     fn to_utc(self) -> DateTime = self.to_offset(0)
 
@@ -207,7 +231,9 @@ impl DateTime
 
     ## The time between an earlier moment and this one.
     fn since(self, earlier: DateTime) -> Duration
-        return Duration{ nanos: (self.unix() - earlier.unix()) * 1000000000 + self.nanosecond - earlier.nanosecond }
+        return Duration{
+            nanos: (self.unix() - earlier.unix()) * 1000000000 + self.nanosecond - earlier.nanosecond,
+        }
 
     ## Adds months. The day is limited to the length of the month.
     fn add_months(self, n: int) -> DateTime
@@ -225,7 +251,9 @@ impl DateTime
 
     ## 1 = January 1st.
     fn day_of_year(self) -> int
-        return _days_from_civil(self.year, self.month, self.day) - _days_from_civil(self.year, 1, 1) + 1
+        return _days_from_civil(self.year, self.month, self.day) - _days_from_civil(
+            self.year, 1, 1,
+        ) + 1
 
     ## Such as `2026-05-17T08:30:00Z`.
     fn format_iso8601(self) -> str
@@ -297,18 +325,30 @@ impl DateTime
         let end = time.scan("0123456789:.", inside: true)
         let clock = time[0..end].split(":")
         if clock.len() < 2 or clock.len() > 3 then return Err(bad)
-        let (whole, fraction) = clock.get(2).unwrap_or("0").split_once(".").unwrap_or((clock.get(2).unwrap_or("0"), ""))
+        let (whole, fraction) = clock
+            .get(2)
+            .unwrap_or("0")
+            .split_once(".")
+            .unwrap_or((clock.get(2).unwrap_or("0"), ""))
         let hour = clock[0].parse(int).unwrap_or(-1)
         let minute = clock[1].parse(int).unwrap_or(-1)
         let second = whole.parse(int).unwrap_or(-1)
-        date = try DateTime.new(date.year, date.month, date.day, hour, minute, second) or return Err(bad)
+        date = try DateTime.new(date.year, date.month, date.day, hour, minute, second)
+            or return Err(bad)
         if not fraction.is_empty() then
-            date.nanosecond = (fraction.sub(0, min(9, fraction.len())).pad_end(9, "0")).parse(int).unwrap_or(0)
+            date.nanosecond = (fraction.sub(0, min(9, fraction.len())).pad_end(9, "0"))
+                .parse(int)
+                .unwrap_or(0)
         let zone = time[end..]
         if zone.is_empty() or zone == "Z" or zone == "z" then return Ok(date)
         let digits = zone[1..].replace(":", "")
-        if not (zone.starts_with("+") or zone.starts_with("-")) or digits.len() != 4 or not digits.is_digit() then return Err(bad)
-        let minutes = digits[0..2].parse(int).unwrap_or(0) * 60 + digits[2..].parse(int).unwrap_or(0)
+        if not (zone.starts_with("+") or zone.starts_with("-"))
+                or digits.len() != 4
+                or not digits.is_digit() then
+            return Err(bad)
+        let minutes = digits[0..2].parse(int).unwrap_or(0) * 60 + digits[2..].parse(int).unwrap_or(
+            0,
+        )
         date.offset = if zone.starts_with("-") then -minutes * 60 else minutes * 60
         return Ok(date)
 

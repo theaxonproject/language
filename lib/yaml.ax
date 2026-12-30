@@ -28,6 +28,7 @@ fn parse_as(T: type) -> fn(str) -> any!str
     fn read_text(text: str) -> any!str
         let data = try parse(text)
         return serde.read(T, data).map_err(e => f"invalid yaml: {e}")
+
     return read_text
 
 ## Writes a value as YAML.
@@ -102,7 +103,9 @@ impl _Parser
 
     ## Reads the node that comes next. It must be indented deeper than its
     ## parent; `inline` nodes begin in a line with something else.
-    fn block(mut self, parent: int, is_top: bool = false, inline: bool = false, dash_ok: bool = false) -> any!str
+    fn block(
+        mut self, parent: int, is_top: bool = false, inline: bool = false, dash_ok: bool = false,
+    ) -> any!str
         let mut anchor = ""
         let mut as_text = false
         let mut same_line = inline
@@ -112,7 +115,12 @@ impl _Parser
                 same_line = false
             let col = self.column()
             let is_item = self.at() == 45 and self.is_gap(1)
-            if self.pos >= self.text.len() or self.at_marker() or (not same_line and (col < parent or (col == parent and not (dash_ok and is_item)))) then
+            if self.pos >= self.text.len()
+                    or self.at_marker()
+                    or (
+                        not same_line
+                            and (col < parent or (col == parent and not (dash_ok and is_item)))
+                    ) then
                 return self.keep(anchor, if as_text then "" else none)
             let c = self.at()
             if c == 38 then # &anchor
@@ -129,10 +137,16 @@ impl _Parser
             if is_item then return self.keep(anchor, try self.sequence(col))
             if c == 124 or c == 62 then return self.keep(anchor, try self.literal(parent))
             if c == 63 and self.is_gap(1) then return self.fail("keys with `?` are not supported")
-            if (not same_line or is_top) and self.is_key() then return self.keep(anchor, try self.mapping(col))
+            if (not same_line or is_top) and self.is_key() then
+                return self.keep(anchor, try self.mapping(col))
             let value = try self.scalar(parent, false, as_text)
             if not self.rest_is_empty() then
-                return self.fail(if self.at() == 58 then "a value cannot be a key at the same time" else f"unexpected {self.here()}")
+                return self.fail(
+                    if self.at() == 58 then
+                        "a value cannot be a key at the same time"
+                    else
+                        f"unexpected {self.here()}",
+                )
             return self.keep(anchor, value)
 
     fn keep(mut self, anchor: str, value: any) -> any!str
@@ -157,7 +171,9 @@ impl _Parser
         loop do
             look.pos = look.text.scan(if flow then ":#\n,[]{}" else ":#\n", look.pos)
             let c = look.at()
-            if c == 58 and not look.is_gap(1) and not (flow and look.text.scan(",[]{}", look.pos + 1) == look.pos + 1) then
+            if c == 58
+                    and not look.is_gap(1)
+                    and not (flow and look.text.scan(",[]{}", look.pos + 1) == look.pos + 1) then
                 look.pos += 1
             else if c == 35 and not look.is_gap(-1) then
                 look.pos += 1
@@ -170,14 +186,19 @@ impl _Parser
             self.pos += 1
             self.space()
             # `- a: 1` starts a table whose column is that of `a`
-            if self.is_key() and not self.rest_is_empty() and self.at() != 38 and self.at() != 33 and self.at() != 42 then
+            if self.is_key()
+                    and not self.rest_is_empty()
+                    and self.at() != 38
+                    and self.at() != 33
+                    and self.at() != 42 then
                 items.push(try self.mapping(self.column()))
             else if self.at() == 45 and self.is_gap(1) then
                 items.push(try self.sequence(self.column()))
             else
                 items.push(try self.block(col, inline: true))
             self.skip_blank()
-            if self.pos >= self.text.len() or self.at_marker() or self.column() < col then return Ok(items)
+            if self.pos >= self.text.len() or self.at_marker() or self.column() < col then
+                return Ok(items)
             if self.column() > col then return self.fail("wrong indentation")
             if self.at() != 45 or not self.is_gap(1) then return Ok(items)
 
@@ -187,7 +208,12 @@ impl _Parser
         loop do
             let c = self.at()
             if not self.is_key() then return self.fail("expected a key")
-            let key = if c == 34 or c == 39 then try self.quoted() else if c == 42 then try self.alias() else self.plain_key()
+            let key = if c == 34 or c == 39 then
+                try self.quoted()
+            else if c == 42 then
+                try self.alias()
+            else
+                self.plain_key()
             self.space()
             self.pos += 1 # the colon
             let value = try self.block(col, inline: true, dash_ok: true)
@@ -226,13 +252,16 @@ impl _Parser
         if c == 91 then return self.flow_sequence()
         if c == 123 then return self.flow_mapping()
         if c == 42 then return self.alias()
-        if "%@`|>,]}".find(self.text.char_at(self.pos).unwrap_or("x")).is_some() then return self.fail(f"unexpected {self.here()}")
+        if "%@`|>,]}".find(self.text.char_at(self.pos).unwrap_or("x")).is_some() then
+            return self.fail(f"unexpected {self.here()}")
         let mut out = ""
         let mut breaks = 0
         loop do
             let end = self.plain_end(flow)
             let part = self.text[self.pos..end].trim()
-            out += (if breaks > 1 then "\n".repeat(breaks - 1) else if breaks == 1 then " " else "") + part
+            out += (
+                if breaks > 1 then "\n".repeat(breaks - 1) else if breaks == 1 then " " else ""
+            ) + part
             self.pos = end
             if self.at() != 10 then break
             # the text may go on in the next lines
@@ -240,7 +269,10 @@ impl _Parser
             let next = self.text.scan(" \t\n", self.pos, true)
             breaks = self.text[self.pos..next].count("\n")
             self.pos = next
-            if self.at() == -1 or self.at() == 35 or self.at_marker() or (not flow and (self.column() <= parent or self.is_key())) then
+            if self.at() == -1
+                    or self.at() == 35
+                    or self.at_marker()
+                    or (not flow and (self.column() <= parent or self.is_key())) then
                 self.pos = back
                 break
             if flow and ",]}".find(self.text.char_at(self.pos).unwrap_or("x")).is_some() then break
@@ -259,7 +291,9 @@ impl _Parser
                 case 10 then # line breaks are folded
                     let next = self.text.scan(" \t\n", self.pos, true)
                     let breaks = self.text[self.pos..next].count("\n")
-                    out += part.trim_end(" \t") + (if breaks > 1 then "\n".repeat(breaks - 1) else " ")
+                    out += part.trim_end(
+                        " \t",
+                    ) + (if breaks > 1 then "\n".repeat(breaks - 1) else " ")
                     self.pos = next
                 case 92 then out += part + (try self.escape())
                 case _ then
@@ -283,11 +317,16 @@ impl _Parser
         if size > 0 then
             let digits = self.text[self.pos..min(self.pos + size, self.text.len())]
             let code = digits.parse_radix(16).unwrap_or(-1)
-            if digits.len() != size or code < 0 or code > 0x10ffff or (code >= 0xd800 and code < 0xe000) then return self.fail(f"`\\{c}{digits}` is not a character")
+            if digits.len() != size
+                    or code < 0
+                    or code > 0x10ffff
+                    or (code >= 0xd800 and code < 0xe000) then
+                return self.fail(f"`\\{c}{digits}` is not a character")
             self.pos += size
             return Ok(str.from_code(code))
         return match "0abtnvfre \"/\\N_LP".find(c) do
-            case Some(i) if not c.is_empty() then Ok("\0\x07\x08\t\n\x0b\x0c\r\x1b \"/\\\u{85}\u{a0}\u{2028}\u{2029}".chars()[i])
+            case Some(i) if not c.is_empty() then
+                Ok("\0\x07\x08\t\n\x0b\x0c\r\x1b \"/\\\u{85}\u{a0}\u{2028}\u{2029}".chars()[i])
             case _ then self.fail(f"`\\{c}` is not an escape sequence")
 
     ## Text after `|` or `>`.
@@ -298,7 +337,10 @@ impl _Parser
         self.pos += header.len()
         if not self.rest_is_empty() then return self.fail(f"unexpected {self.here()}")
         let digit = header.trim("+-")
-        let mut indent = if digit.is_empty() then -1 else max(parent, 0) + digit.parse(int).unwrap_or(1)
+        let mut indent = if digit.is_empty() then
+            -1
+        else
+            max(parent, 0) + digit.parse(int).unwrap_or(1)
         let mut lines: Vec(str) = []
         while self.at() == 10 do
             let start = self.pos + 1
@@ -333,7 +375,8 @@ impl _Parser
                     text += " "
         else
             text = lines.join("\n")
-        if header.contains("-") or lines.is_empty() then return Ok(if header.contains("+") then "\n".repeat(blank) else text)
+        if header.contains("-") or lines.is_empty() then
+            return Ok(if header.contains("+") then "\n".repeat(blank) else text)
         return Ok(text + "\n" + if header.contains("+") then "\n".repeat(blank) else "")
 
     fn flow_value(mut self) -> any!str
@@ -344,10 +387,16 @@ impl _Parser
             let c = self.at()
             if c != 38 and c != 33 then break
             let end = self.text.scan(" \t\n,[]{}", self.pos + 1)
-            if c == 38 then anchor = self.text[self.pos + 1..end] else as_text = self.text[self.pos..end] == "!!str"
+            if c == 38 then
+                anchor = self.text[self.pos + 1..end]
+            else
+                as_text = self.text[self.pos..end] == "!!str"
             self.pos = end
         let c = self.at()
-        let value = if c == 44 or c == 93 or c == 125 or (c == 58 and self.is_gap(1)) then none else try self.scalar(-1, true, as_text)
+        let value = if c == 44 or c == 93 or c == 125 or (c == 58 and self.is_gap(1)) then
+            none
+        else
+            try self.scalar(-1, true, as_text)
         return self.keep(anchor, value)
 
     fn flow_sequence(mut self) -> any!str
@@ -404,13 +453,19 @@ fn resolve(text: str) -> any
         case ".nan" | ".NaN" | ".NAN" then return 1e999 - 1e999
         case _ then ()
     let first = text.byte_at(0)
-    if not ((first >= 48 and first <= 57) or first == 45 or first == 43 or first == 46) then return text
+    if not ((first >= 48 and first <= 57) or first == 45 or first == 43 or first == 46) then
+        return text
     let digits = if first == 45 or first == 43 then text[1..] else text
     if digits.is_digit() then return _or_text(text.trim_start("+").parse(int), text)
     if text.starts_with("0x") then return _or_text(text[2..].parse_radix(16), text)
     if text.starts_with("0o") then return _or_text(text[2..].parse_radix(8), text)
     if not _is_float(digits) then return text
-    return _or_text((if digits.starts_with(".") then text.replace(".", "0.", 1) else text).trim_start("+").parse(float), text)
+    return _or_text(
+        (if digits.starts_with(".") then text.replace(".", "0.", 1) else text)
+            .trim_start("+")
+            .parse(float),
+        text,
+    )
 
 fn _or_text(number: any!str, text: str) -> any = number.unwrap_or(text)
 
@@ -440,13 +495,27 @@ fn _scalar(value: any, indent: int) -> str
     return value.to_string()
 
 fn _text(text: str, indent: int) -> str
-    if text.contains("\n") and text.lines().all(l => l.trim_end() == l and json.quote(l).len() == l.replace("\"", "\\\"").replace("\\", "\\").len() + 2) and not text.starts_with(" ") and not text.starts_with("\n") then
+    if text.contains("\n")
+            and text.lines().all(l =>
+                l.trim_end() == l
+                    and json.quote(l).len() == l.replace("\"", "\\\"").replace("\\", "\\").len() + 2)
+            and not text.starts_with(" ")
+            and not text.starts_with("\n") then
         let pad = " ".repeat(indent)
         let body = text.trim_end("\n")
         let kept = text.len() - body.len()
-        if kept <= 1 then return (if kept == 1 then "|" else "|-") + "\n" + body.lines().map(l => if l.is_empty() then l else pad + l).join("\n")
+        if kept <= 1 then
+            return (if kept == 1 then "|" else "|-") + "\n" + body.lines().map(l =>
+                if l.is_empty() then l else pad + l).join("\n")
     let quoted = json.quote(text)
-    let safe = not text.is_empty() and quoted.len() == text.len() + 2 and type_of(resolve(text)) == str and text.trim() == text and "-?:,[]{}#&*!|>'\"%@`".find(text[0..1]).is_none() and not text.contains(": ") and not text.contains(" #") and not text.ends_with(":")
+    let safe = not text.is_empty()
+        and quoted.len() == text.len() + 2
+        and type_of(resolve(text)) == str
+        and text.trim() == text
+        and "-?:,[]{}#&*!|>'\"%@`".find(text[0..1]).is_none()
+        and not text.contains(": ")
+        and not text.contains(" #")
+        and not text.ends_with(":")
     return if safe then text else quoted
 
 fn _write(out: mut ref Vec(str), value: any, indent: int, start: str)
@@ -465,10 +534,14 @@ fn _write(out: mut ref Vec(str), value: any, indent: int, start: str)
         let mut lead = start
         for item in data do
             let simple = serde.simplify(item)
-            let nested = (type_of(simple) == Map or type_of(simple) == Vec) and not simple.is_empty()
+            let nested = (type_of(simple) == Map or type_of(simple) == Vec)
+                and not simple.is_empty()
             let dash = f"{if lead.is_empty() then pad else lead}- "
             lead = ""
-            if nested then _write(mut ref out, simple, indent + 2, dash) else out.push(dash + _inline(simple, indent + 2))
+            if nested then
+                _write(mut ref out, simple, indent + 2, dash)
+            else
+                out.push(dash + _inline(simple, indent + 2))
     else
         out.push(start + _inline(data, indent + 2))
 
@@ -488,4 +561,11 @@ fn _write_item(out: mut ref Vec(str), name: str, item: any, indent: int)
 fn _inline(value: any, indent: int) -> str
     let data = serde.simplify(value)
     let T = type_of(data)
-    return if T == Map then "{}" else if T == Vec then "[]" else if T != type_of(value) then _inline(data, indent) else _scalar(data, indent)
+    return if T == Map then
+        "{}"
+    else if T == Vec then
+        "[]"
+    else if T != type_of(value) then
+        _inline(data, indent)
+    else
+        _scalar(data, indent)

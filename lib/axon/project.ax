@@ -16,7 +16,8 @@ const TARGETS = [
 # ---------------------------------------------------------------- source files
 
 ## Directories that never contain source files of the project itself.
-fn _is_skipped(name: str) -> bool = name.starts_with(".") or name == "target" or name == "node_modules"
+fn _is_skipped(name: str) -> bool =
+    name.starts_with(".") or name == "target" or name == "node_modules"
 
 ## All AXON files among `paths`, where a directory stands for everything below
 ## it. Without any paths, it is the current directory.
@@ -39,12 +40,16 @@ fn _collect(dir: str, out: mut ref Vec(str)) -> void!str
 ## Files with tests: those called `*_test.ax`, and all others that contain
 ## functions with an attribute for tests.
 fn test_files(paths: Vec(str) = []) -> Vec(str)!str
-    return Ok((try source_files(paths)).filter(path => path.ends_with("_test.ax") or _has_tests(path)))
+    return Ok(
+        (try source_files(paths)).filter(path => path.ends_with("_test.ax") or _has_tests(path)),
+    )
 
 fn _has_tests(path: str) -> bool
     for line in io.read_file(path).unwrap_or("").lines() do
         let line = line.trim()
-        if line.starts_with("@") and ["@test", "@property_test", "@bench"].any(a => line == a or line.starts_with(a + "(") or line.starts_with(a + " ")) then
+        if line.starts_with("@")
+                and ["@test", "@property_test", "@bench"].any(a =>
+                    line == a or line.starts_with(a + "(") or line.starts_with(a + " ")) then
             return true
     return false
 
@@ -121,17 +126,22 @@ impl Project
     fn problems(self) -> Vec(str)
         let mut out: Vec(str) = []
         let package = self.get("package")
-        if package is none or type_of(package.unwrap()).kind() != "Map" then return ["the table [package] is missing"]
+        if package is none or type_of(package.unwrap()).kind() != "Map" then
+            return ["the table [package] is missing"]
         match self.get("package.name") do
             case None then out.push("the name of the package is missing")
             case Some(name) if type_of(name) == str and is_package_name(name) then ()
-            case Some(name) then out.push(f"`{name}` is not a name for a package; it should look like \"author/name\"")
+            case Some(name) then
+                out.push(
+                    f"`{name}` is not a name for a package; it should look like \"author/name\"",
+                )
         if self.get("package.version").is_some_and(v => type_of(v) != str or not is_version(v)) then
             out.push(f"`{self.get("package.version").unwrap()}` is not a version; it should look like \"1.2.0\"")
         for table in ["dependencies", "dev_dependencies"] do
             match self.get(table) do
                 case None then ()
-                case Some(entries) if type_of(entries).kind() != "Map" then out.push(f"[{table}] is not a table")
+                case Some(entries) if type_of(entries).kind() != "Map" then
+                    out.push(f"[{table}] is not a table")
                 case Some(entries) then
                     for name in entries.keys() do
                         if not is_package_name(name) then
@@ -139,13 +149,16 @@ impl Project
         return out
 
     ## The part `[profile.debug]` or `[profile.release]`.
-    fn profile(self, name: str, key: str, default: any) -> any = self.get(f"profile.{name}.{key}").unwrap_or(default)
+    fn profile(self, name: str, key: str, default: any) -> any =
+        self.get(f"profile.{name}.{key}").unwrap_or(default)
 
 fn is_package_name(name: str) -> bool
     let parts = name.split("/")
-    return parts.len() <= 2 and parts.all(p => not p.is_empty() and p.chars().all(c => c.is_alpha() or c.is_digit() or c == "_" or c == "-"))
+    return parts.len() <= 2
+        and parts.all(p =>
+            not p.is_empty()
+                and p.chars().all(c => c.is_alpha() or c.is_digit() or c == "_" or c == "-"))
 
 fn is_version(text: str) -> bool
     let numbers = text.split("+")[0].split("-")[0].split(".")
     return numbers.len() == 3 and numbers.all(n => n.is_digit())
-

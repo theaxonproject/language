@@ -42,13 +42,17 @@ fn write(report: Report, output: str, release: bool = false, interpreter: str = 
     for (m, path) in report.modules.zip(inner) do
         _file(mut ref data, path, m.text)
         let mut hints: Vec(uint8) = []
-        for (start, end, code) in m.hints.sort_by((a, b) => if a.0 != b.0 then a.0 - b.0 else a.1 - b.1) do
+        for (start, end, code) in m.hints.sort_by((a, b) =>
+            if a.0 != b.0 then a.0 - b.0 else a.1 - b.1) do
             _number(mut ref hints, start)
             _number(mut ref hints, end)
             _number(mut ref hints, code)
         if not hints.is_empty() then _file(mut ref data, path + "#hints", hints)
     # modules are also looked for in the `src` directory of a project
-    for dir in inner.filter(p => p.starts_with("src/") or p.contains("/src/")).map(p => p[0..p.find("src/").unwrap()]).unique() do
+    for dir in inner
+            .filter(p => p.starts_with("src/") or p.contains("/src/"))
+            .map(p => p[0..p.find("src/").unwrap()])
+            .unique() do
         _file(mut ref data, dir + "axon.toml", "")
     let size = data.len()
     _number(mut ref data, size)
@@ -66,7 +70,10 @@ fn write(report: Report, output: str, release: bool = false, interpreter: str = 
 
 ## The name of the executable for a target: Windows wants it to end with ".exe".
 fn executable_name(path: str, target: str) -> str
-    return if target.contains("windows") and not path.to_lower().ends_with(".exe") then path + ".exe" else path
+    return if target.contains("windows") and not path.to_lower().ends_with(".exe") then
+        path + ".exe"
+    else
+        path
 
 ## The interpreter for a target. Those for other systems are installed with
 ## `axup target add`.
@@ -74,8 +81,11 @@ fn interpreter_for(target: str) -> str!str
     if target == "" or target == runtime.target() then return Ok(runtime.executable())
     if not project.TARGETS.contains(target) then
         return Err(f"there is no target `{target}`; the targets are {project.TARGETS.join(", ")}")
-    let path = io.join(axon_dir(), executable_name(f"targets/{runtime.version()}/{target}/axon", target))
-    if not io.is_file(path) then return Err(f"the target `{target}` is not installed; `axup target add {target}` does that")
+    let path = io.join(
+        axon_dir(), executable_name(f"targets/{runtime.version()}/{target}/axon", target),
+    )
+    if not io.is_file(path) then
+        return Err(f"the target `{target}` is not installed; `axup target add {target}` does that")
     return Ok(path)
 
 ## The directory for everything that the tools install for a user.

@@ -5,7 +5,7 @@
 ##     let listener = try TcpListener.bind("127.0.0.1:7000")
 ##     for stream in listener.incoming() do
 ##         task do serve(stream)
-use io.{ IoError, Reader, Writer, Closer }
+use io.{ Closer, IoError, Reader, Writer }
 use time.{ Duration, monotonic_nanos }
 
 extern fn _resolve(host: str) -> Vec(str)!(str, str)
@@ -53,7 +53,10 @@ fn _deadline(timeout: Duration?) -> int = match timeout do
 
 ## Splits "example.com:80", "127.0.0.1:80", or "[::1]:80" into host and port.
 fn split_address(address: str) -> (str, int)!IoError
-    let bad = IoError{ kind: "invalid_input", message: f"`{address}` is not an address like 127.0.0.1:8080" }
+    let bad = IoError{
+        kind: "invalid_input",
+        message: f"`{address}` is not an address like 127.0.0.1:8080",
+    }
     let colon = try address.rfind(":").ok_or(bad)
     let host = address[0..colon]
     let port = address[colon + 1..].parse(int).unwrap_or(-1)
@@ -61,7 +64,8 @@ fn split_address(address: str) -> (str, int)!IoError
     if host.starts_with("[") and host.ends_with("]") then return Ok((host[1..host.len() - 1], port))
     return if host.contains(":") then Err(bad) else Ok((host, port))
 
-fn _join_address(host: str, port: int) -> str = if host.contains(":") then f"[{host}]:{port}" else f"{host}:{port}"
+fn _join_address(host: str, port: int) -> str =
+    if host.contains(":") then f"[{host}]:{port}" else f"{host}:{port}"
 
 ## The IP addresses of a host.
 fn resolve(host: str) -> Vec(str)!IoError = _resolve(host).map_err(e => _failure(f"find {host}", e))
@@ -82,12 +86,20 @@ impl TcpStream
     fn connect(address: str, timeout: Duration? = none) -> TcpStream!IoError
         let (host, port) = try split_address(address)
         let deadline = _deadline(timeout)
-        let mut failure = IoError{ kind: "host_not_found", message: f"cannot connect to {address}: the host has no address" }
+        let mut failure = IoError{
+            kind: "host_not_found",
+            message: f"cannot connect to {address}: the host has no address",
+        }
         for ip in try resolve(host) do
             match _connect_to(ip, port) do
                 case Ok(handle) then
                     match _finish_connect(handle, deadline) do
-                        case Ok(_) then return Ok(TcpStream{ handle: handle, peer: _join_address(ip, port), timeout: timeout })
+                        case Ok(_) then
+                            return Ok(TcpStream{
+                                handle: handle,
+                                peer: _join_address(ip, port),
+                                timeout: timeout,
+                            })
                         case Err(e) then
                             _close_socket(handle)
                             failure = _failure(f"connect to {address}", e)
@@ -95,7 +107,9 @@ impl TcpStream
         return Err(failure)
 
     ## Connects and starts TLS encryption; see `start_tls`.
-    fn connect_tls(address: str, timeout: Duration? = none, verify: bool = true, ca_file: str? = none) -> TcpStream!IoError
+    fn connect_tls(
+        address: str, timeout: Duration? = none, verify: bool = true, ca_file: str? = none,
+    ) -> TcpStream!IoError
         let stream = try TcpStream.connect(address, timeout)
         match stream.start_tls((try split_address(address)).0, verify, ca_file) do
             case Ok(_) then return Ok(stream)
@@ -108,7 +122,8 @@ impl TcpStream
     ## certificates to trust instead of those of the system.
     fn start_tls(self, host: str, verify: bool = true, ca_file: str? = none) -> void!IoError
         try _tls_client(self.handle, host, verify, ca_file).map_err(e => _failure("use TLS", e))
-        return _tls_handshake(self.handle, _deadline(self.timeout)).map_err(e => _failure(f"open a secure connection to {host}", e))
+        return _tls_handshake(self.handle, _deadline(self.timeout)).map_err(e =>
+            _failure(f"open a secure connection to {host}", e))
 
     ## The version of TLS, such as "TLSv1.3", or `none` without encryption.
     fn tls_version(self) -> str? = _tls_version(self.handle)
@@ -125,7 +140,8 @@ impl TcpStream
 
     ## Reads what has arrived, at most `n` bytes; empty at the end.
     fn receive(self, n: int = 65536) -> Vec(uint8)!IoError
-        return _receive(self.handle, n, _deadline(self.timeout)).map_err(e => _failure(f"read from {self.peer}", e))
+        return _receive(self.handle, n, _deadline(self.timeout)).map_err(e =>
+            _failure(f"read from {self.peer}", e))
 
     ## Tells the other side that no more data follows.
     fn shutdown(self)
@@ -148,13 +164,15 @@ impl TcpStream as Reader
 
 impl TcpStream as Writer
     fn write(self, data: any) -> int!IoError
-        return _transmit(self.handle, data, 0, _deadline(self.timeout)).map_err(e => _failure(f"write to {self.peer}", e))
+        return _transmit(self.handle, data, 0, _deadline(self.timeout)).map_err(e =>
+            _failure(f"write to {self.peer}", e))
 
     fn write_all(self, data: any) -> void!IoError
         let deadline = _deadline(self.timeout)
         let mut done = 0
         while done < data.len() do
-            done += try _transmit(self.handle, data, done, deadline).map_err(e => _failure(f"write to {self.peer}", e))
+            done += try _transmit(self.handle, data, done, deadline).map_err(e =>
+                _failure(f"write to {self.peer}", e))
         return Ok(())
 
 impl TcpStream as Closer
@@ -176,7 +194,8 @@ impl TcpListener
     fn bind(address: str, backlog: int = 1024) -> TcpListener!IoError
         let (host, port) = try split_address(address)
         let ips = if host.is_empty() then ["0.0.0.0"] else try resolve(host)
-        let handle = try _listen_on(ips[0], port, backlog).map_err(e => _failure(f"listen on {address}", e))
+        let handle = try _listen_on(ips[0], port, backlog).map_err(e =>
+            _failure(f"listen on {address}", e))
         return Ok(TcpListener{ handle: handle })
 
     ## Encrypts all connections with a certificate and its key (PEM files).
@@ -188,7 +207,8 @@ impl TcpListener
     ## Waits for the next connection. With TLS, the encryption starts when the
     ## connection is used first, or with `handshake`.
     fn accept(self, timeout: Duration? = none) -> TcpStream!IoError
-        let handle = try _accept_from(self.handle, _deadline(timeout)).map_err(e => _failure("accept a connection", e))
+        let handle = try _accept_from(self.handle, _deadline(timeout)).map_err(e =>
+            _failure("accept a connection", e))
         let peer = match _socket_address(handle, true) do
             case Ok((host, port)) then _join_address(host, port)
             case Err(_) then ""
@@ -235,17 +255,21 @@ impl UdpSocket
     fn bind(address: str) -> UdpSocket!IoError
         let (host, port) = try split_address(address)
         let ips = if host.is_empty() then ["0.0.0.0"] else try resolve(host)
-        return Ok(UdpSocket{ handle: try _bind_udp(ips[0], port).map_err(e => _failure(f"listen on {address}", e)) })
+        return Ok(UdpSocket{
+            handle: try _bind_udp(ips[0], port).map_err(e => _failure(f"listen on {address}", e)),
+        })
 
     ## Sends a message of text or bytes.
     fn send_to(self, data: any, address: str) -> int!IoError
         let (host, port) = try split_address(address)
         let ips = try resolve(host)
-        return _send_to(self.handle, data, ips[0], port).map_err(e => _failure(f"send to {address}", e))
+        return _send_to(self.handle, data, ips[0], port).map_err(e =>
+            _failure(f"send to {address}", e))
 
     ## Waits for a message, and returns it with the address of the sender.
     fn recv_from(self, timeout: Duration? = none) -> (Vec(uint8), str)!IoError
-        let (data, (host, port)) = try _receive_from(self.handle, _deadline(timeout)).map_err(e => _failure("receive a message", e))
+        let (data, (host, port)) = try _receive_from(self.handle, _deadline(timeout)).map_err(e =>
+            _failure("receive a message", e))
         return Ok((data, _join_address(host, port)))
 
     fn local_addr(self) -> str = match _socket_address(self.handle, false) do

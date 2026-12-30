@@ -29,7 +29,9 @@ struct Watcher
 impl Watcher
     ## Files whose names begin with a dot are left out, and so are directories
     ## with one of the names in `ignored`.
-    fn new(paths: Vec(str), interval: Duration = Duration.from_millis(300), ignored: Vec(str) = ["target", "node_modules"]) -> Watcher
+    fn new(paths: Vec(str), interval: Duration = Duration.from_millis(300), ignored: Vec(str) = [
+        "target", "node_modules",
+    ]) -> Watcher
         let mut w = Watcher{ paths: paths, interval: interval, ignored: ignored, known: {} }
         w.known = w._look()
         return w
@@ -59,9 +61,11 @@ impl Watcher
             match self.known.get(path) do
                 case None then changes.push(Change{ kind: ChangeKind.Created, path: path })
                 case Some(before) then
-                    if before != state then changes.push(Change{ kind: ChangeKind.Modified, path: path })
+                    if before != state then
+                        changes.push(Change{ kind: ChangeKind.Modified, path: path })
         for path in self.known.keys() do
-            if not now.contains_key(path) then changes.push(Change{ kind: ChangeKind.Removed, path: path })
+            if not now.contains_key(path) then
+                changes.push(Change{ kind: ChangeKind.Removed, path: path })
         self.known = now
         return changes
 

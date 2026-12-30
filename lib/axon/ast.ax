@@ -155,7 +155,20 @@ let _nothing: Node = _make_nothing()
 
 fn _make_nothing() -> Node
     let missing: any = none
-    let mut n = Node{ kind: Kind.Nothing, op: "", flags: 0, pos: 0, end: 0, name: "", a: missing, b: missing, c: missing, d: missing, list: [], value: none }
+    let mut n = Node{
+        kind: Kind.Nothing,
+        op: "",
+        flags: 0,
+        pos: 0,
+        end: 0,
+        name: "",
+        a: missing,
+        b: missing,
+        c: missing,
+        d: missing,
+        list: [],
+        value: none,
+    }
     n.a = n
     n.b = n
     n.c = n
@@ -183,9 +196,15 @@ impl Diagnostic
     fn render(self, path: str, text: str, color: bool = false) -> str
         return _render(self.code, self.message, self.help, path, text, self.start, self.end, color)
 
-extern fn _parse_text(text: str, node_type: type, kind_type: type, nothing: any, bodies: bool) -> (any, Vec((str, str, str, int, int)))
-extern fn _tokenize(text: str, comments: bool) -> (Vec((str, int, int)), Vec((str, str, str, int, int)))
-extern fn _render(code: str, message: str, help: str, path: str, text: str, start: int, end: int, color: bool) -> str
+extern fn _parse_text(text: str, node_type: type, kind_type: type, nothing: any, bodies: bool) -> (
+    any, Vec((str, str, str, int, int)),
+)
+extern fn _tokenize(text: str, comments: bool) -> (
+    Vec((str, int, int)), Vec((str, str, str, int, int)),
+)
+extern fn _render(
+    code: str, message: str, help: str, path: str, text: str, start: int, end: int, color: bool,
+) -> str
 
 ## What a kind of error is about: "type mismatch" for E110.
 extern fn title(code: str) -> str

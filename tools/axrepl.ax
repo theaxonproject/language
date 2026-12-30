@@ -1,15 +1,15 @@
 ## axrepl - reads statements, runs them, and shows their values.
-use axstd.axon.ast.{ Kind, Node }
 use axstd.axon.ast
+use axstd.axon.ast.{ Kind, Node }
 use axstd.axon.bundle.{ axon_dir }
-use axstd.axon.check.{ Report, Session }
 use axstd.axon.check
+use axstd.axon.check.{ Report, Session }
 use axstd.axon.complete
 use axstd.axon.docs
-use axstd.axon.types.{ Decl, Module, Type }
 use axstd.axon.types
-use axstd.cli.{ style }
+use axstd.axon.types.{ Decl, Module, Type }
 use axstd.cli
+use axstd.cli.{ style }
 use axstd.io
 use axstd.json
 use axstd.readline.{ Editor, Input }
@@ -39,12 +39,19 @@ struct Repl
     interactive: bool
 
 fn main(args: Vec(str)) -> int
-    let app = cli.App.new(name: "axrepl", version: runtime.version(), about: "An interactive AXON session.")
+    let app = cli.App.new(
+        name: "axrepl", version: runtime.version(), about: "An interactive AXON session.",
+    )
         .arg("files", help: "Files to load first", many: true, required: false)
     let matches = app.parse_or_exit()
     let interactive = io.is_terminal(0)
     println(f"AXON {runtime.version()} REPL. Type :help for help, :quit to exit.")
-    let mut repl = Repl{ types: Session.new(), code: runtime.session(), editor: Editor.new(history: if interactive then io.join(axon_dir(), "history") else ""), interactive: interactive }
+    let mut repl = Repl{
+        types: Session.new(),
+        code: runtime.session(),
+        editor: Editor.new(history: if interactive then io.join(axon_dir(), "history") else ""),
+        interactive: interactive,
+    }
     repl.editor.complete = Some(before => repl.complete(before))
     for path in matches.values("files") do repl.load(path)
     loop do
@@ -67,10 +74,12 @@ impl Repl
                 case Input.Interrupted then text = ""
                 case Input.Line(line) then
                     self.editor.remember(line)
-                    if text == "" and (line.trim() == "" or line.trim().starts_with(":")) then return Some(line)
+                    if text == "" and (line.trim() == "" or line.trim().starts_with(":")) then
+                        return Some(line)
                     let is_end = line.trim() == ""
                     text = if text == "" then line else text + "\n" + line
-                    if is_end and _open_brackets(text) <= 0 or not _continues(text) then return Some(text)
+                    if is_end and _open_brackets(text) <= 0 or not _continues(text) then
+                        return Some(text)
 
     ## Runs statements and shows the value of the last one.
     fn run(mut self, text: str, shown: bool = true) -> bool
@@ -80,7 +89,12 @@ impl Repl
             eprint(report.render(cli.has_colors(2)))
             return false
         for m in report.modules do
-            runtime.set_hints(m.path, m.hints.sort_by((a, b) => if a.0 != b.0 then a.0 - b.0 else a.1 - b.1).flat_map(h => [h.0, h.1, h.2]))
+            runtime.set_hints(
+                m.path,
+                m.hints
+                    .sort_by((a, b) => if a.0 != b.0 then a.0 - b.0 else a.1 - b.1)
+                    .flat_map(h => [h.0, h.1, h.2]),
+            )
         let code = match runtime.extend(self.code, text) do
             case Ok(code) then code
             case Err(message) then
@@ -92,7 +106,10 @@ impl Repl
         match runtime.guard(code.unwrap()) do
             case Err(message) then
                 eprintln(style(f"panic: {message}", "red", 2))
-                let trace = runtime.last_trace().lines().take_while(l => l.contains("(<repl>:") or not l.contains("(tools/axrepl.ax"))
+                let trace = runtime
+                    .last_trace()
+                    .lines()
+                    .take_while(l => l.contains("(<repl>:") or not l.contains("(tools/axrepl.ax"))
                 if trace.len() > 1 then eprintln(trace.join("\n"))
                 return false
             case Ok(value) then
@@ -115,11 +132,15 @@ impl Repl
                 self.code = runtime.session()
             case ":type" | ":t" then
                 let report = self.types.check(rest + "\n")
-                if report.is_ok() then println(_type_of(report)) else eprint(report.render(cli.has_colors(2)))
+                if report.is_ok() then
+                    println(_type_of(report))
+                else
+                    eprint(report.render(cli.has_colors(2)))
             case ":doc" | ":d" then self.doc(rest)
             case ":names" then
                 for c in complete.names_in(_module(self.types)) do
-                    if _is_defined_here(self.types, c.name) then println(f"{c.name:<20} {style(c.kind, "dim")}")
+                    if _is_defined_here(self.types, c.name) then
+                        println(f"{c.name:<20} {style(c.kind, "dim")}")
             case ":load" | ":l" then self.load(rest)
             case ":time" then
                 let start = Instant.now()
@@ -152,10 +173,25 @@ impl Repl
         let word = complete.word_before(before)
         let path = before[0..before.len() - word.len()]
         if before.starts_with(":") and not before.contains(" ") then
-            return (before.len(), [":type", ":doc", ":names", ":load", ":time", ":code", ":reset", ":quit", ":help"].filter(c => c.starts_with(before)))
+            return (
+                before.len(),
+                [
+                    ":type", ":doc", ":names", ":load", ":time", ":code", ":reset", ":quit",
+                    ":help",
+                ].filter(c => c.starts_with(before)),
+            )
         if before.trim_start().starts_with("use ") then
-            return (word.len(), complete.module_names(before.trim_start()[4..]).map(c => c.name).filter(n => n.starts_with(word)))
-        let found = if path.ends_with(".") then self.members(path[0..path.len() - 1]) else complete.names_in(_module(self.types)).map(c => c.name).concat(complete.KEYWORDS)
+            return (
+                word.len(),
+                complete
+                    .module_names(before.trim_start()[4..])
+                    .map(c => c.name)
+                    .filter(n => n.starts_with(word)),
+            )
+        let found = if path.ends_with(".") then
+            self.members(path[0..path.len() - 1])
+        else
+            complete.names_in(_module(self.types)).map(c => c.name).concat(complete.KEYWORDS)
         return (word.len(), found.filter(n => n.starts_with(word)).unique().sort())
 
     ## The names that can follow an expression and a dot.
@@ -167,15 +203,19 @@ impl Repl
             let c = before[start - 1..start]
             if c == ")" or c == "]" then depth += 1
             else if c == "(" or c == "[" then depth -= 1
-            else if depth == 0 and not (c.is_alpha() or c.is_digit() or c == "_" or c == "." or c == "\"") then break
+            else if depth == 0
+                    and not (c.is_alpha() or c.is_digit() or c == "_" or c == "." or c == "\"") then
+                break
             if depth < 0 then break
             start -= 1
         let expression = before[start..]
         let m = _module(self.types)
         let parts = expression.split(".")
         match m.lookup(parts[0]) do
-            case Some(Decl.Namespace(module)) if parts.len() == 1 then return complete.members_of_module(module).map(c => c.name)
-            case Some(Decl.Named(t)) if parts.len() == 1 then return complete.members_of_type(types.named(t)).map(c => c.name)
+            case Some(Decl.Namespace(module)) if parts.len() == 1 then
+                return complete.members_of_module(module).map(c => c.name)
+            case Some(Decl.Named(t)) if parts.len() == 1 then
+                return complete.members_of_type(types.named(t)).map(c => c.name)
             case _ then ()
         let mut session = self.types
         let report = session.check(expression + "\n")
@@ -199,7 +239,9 @@ fn _is_defined_here(s: Session, name: str) -> bool
 
 fn _defined(m: Module) -> Vec(str)
     let kinds = [Kind.Fn, Kind.Struct, Kind.Enum, Kind.Trait, Kind.Alias]
-    return m.tree.list.filter(n => kinds.contains(n.kind) and not n.has(ast.LAMBDA)).map(n => n.name)
+    return m.tree.list
+        .filter(n => kinds.contains(n.kind) and not n.has(ast.LAMBDA))
+        .map(n => n.name)
 
 fn _last(report: Report) -> Node?
     return report.modules.find(m => m.path == "<repl>").and_then(m => m.tree.list.last())
@@ -211,7 +253,8 @@ fn _is_expression(report: Report) -> bool = match _last(report) do
 ## The type of the last expression; none if the last statement is something else.
 fn _value_type(report: Report) -> Type?
     let n = try _last(report)
-    let note = try report.notes["<repl>"].find(note => note.start == n.pos and note.end == n.end and note.node is none)
+    let note = try report.notes["<repl>"].find(note =>
+        note.start == n.pos and note.end == n.end and note.node is none)
     return Some(check.settle(note.of))
 
 fn _type_of(report: Report) -> str = match _value_type(report) do
@@ -234,9 +277,11 @@ fn _continues(text: str) -> bool
         case Some(line) then line.trim()
         case None then return true
     # blocks go on until there is an empty line
-    if ["struct ", "enum ", "impl ", "impl[", "trait "].any(w => head.starts_with(w)) then return true
+    if ["struct ", "enum ", "impl ", "impl[", "trait "].any(w => head.starts_with(w)) then
+        return true
     if head.starts_with("fn ") then return not _has_body(head)
-    return lines.any(line => line == "do" or [" do", " then", " else", "=>", " ="].any(end => line.ends_with(end)))
+    return lines.any(line =>
+        line == "do" or [" do", " then", " else", "=>", " ="].any(end => line.ends_with(end)))
 
 ## `fn double(x: int) -> int = 2 * x` is complete.
 fn _has_body(line: str) -> bool

@@ -43,7 +43,7 @@ fn show(value: any) -> str
 
 impl Expectation
     ## Turns the check that follows around: `expect(x).not().to_be(3)`.
-    fn not(self) -> Expectation = Expectation{ value: self.value, negated: not self.negated }
+    fn not (self) -> Expectation = Expectation{ value: self.value, negated: not self.negated }
 
     fn check(self, holds: bool, what: str)
         if holds == self.negated then
@@ -51,7 +51,11 @@ impl Expectation
 
     ## Equality. Texts of many lines are compared line by line.
     fn to_be(self, other: any)
-        if type_of(self.value) == str and type_of(other) == str and self.value != other and not self.negated and other.contains("\n") then
+        if type_of(self.value) == str
+                and type_of(other) == str
+                and self.value != other
+                and not self.negated
+                and other.contains("\n") then
             panic(f"the texts differ (- expected, + found):\n{diff(other, self.value)}")
         self.check(self.value == other, f"to be {show(other)}")
 
@@ -76,35 +80,50 @@ impl Expectation
     ## Checks that a result is an error, whose text contains something, and
     ## returns the error.
     fn to_be_err(self, containing: str = "") -> any
-        self.check(self.value.is_err() and self.value.unwrap_err().to_string().contains(containing), "to be Err" + (if containing.is_empty() then "" else f" with {show(containing)}"))
+        self.check(
+            self.value.is_err() and self.value.unwrap_err().to_string().contains(containing),
+            "to be Err" + (if containing.is_empty() then "" else f" with {show(containing)}"),
+        )
         return if self.negated then none else self.value.unwrap_err()
 
     ## For strings, lists, maps, ranges, and everything else with a method
     ## `contains`.
     fn to_contain(self, item: any)
-        let found = if type_of(self.value).kind() == "Map" then self.value.contains_key(item) else self.value.contains(item)
+        let found = if type_of(self.value).kind() == "Map" then
+            self.value.contains_key(item)
+        else
+            self.value.contains(item)
         self.check(found, f"to contain {show(item)}")
 
-    fn to_start_with(self, prefix: str) = self.check(self.value.starts_with(prefix), f"to start with {show(prefix)}")
+    fn to_start_with(self, prefix: str) =
+        self.check(self.value.starts_with(prefix), f"to start with {show(prefix)}")
 
-    fn to_end_with(self, suffix: str) = self.check(self.value.ends_with(suffix), f"to end with {show(suffix)}")
+    fn to_end_with(self, suffix: str) =
+        self.check(self.value.ends_with(suffix), f"to end with {show(suffix)}")
 
     ## Does a regular expression match somewhere in the text?
     fn to_match(self, pattern: str)
         self.check(Regex.new(pattern).unwrap().is_match(self.value), f"to match {show(pattern)}")
 
     fn to_have_len(self, n: int)
-        self.check(self.value.len() == n, f"to have the length {n}" + (if self.negated then "" else f", not {self.value.len()}"))
+        self.check(
+            self.value.len() == n,
+            f"to have the length {n}" + (if self.negated then "" else f", not {self.value.len()}"),
+        )
 
     fn to_be_empty(self) = self.check(self.value.is_empty(), "to be empty")
 
-    fn to_be_less_than(self, other: any) = self.check(self.value < other, f"to be less than {show(other)}")
+    fn to_be_less_than(self, other: any) =
+        self.check(self.value < other, f"to be less than {show(other)}")
 
-    fn to_be_greater_than(self, other: any) = self.check(self.value > other, f"to be greater than {show(other)}")
+    fn to_be_greater_than(self, other: any) =
+        self.check(self.value > other, f"to be greater than {show(other)}")
 
-    fn to_be_at_least(self, other: any) = self.check(self.value >= other, f"to be at least {show(other)}")
+    fn to_be_at_least(self, other: any) =
+        self.check(self.value >= other, f"to be at least {show(other)}")
 
-    fn to_be_at_most(self, other: any) = self.check(self.value <= other, f"to be at most {show(other)}")
+    fn to_be_at_most(self, other: any) =
+        self.check(self.value <= other, f"to be at most {show(other)}")
 
     ## Equality of numbers, apart from a small error.
     fn to_be_close_to(self, other: float, within: float = 0.000000001)
@@ -115,7 +134,12 @@ impl Expectation
         let result = catch_panic(self.value)
         let message = result.err().unwrap_or("")
         if result.is_ok() != self.negated then
-            panic(if self.negated then f"the function panicked: {message}" else "expected the function to panic")
+            panic(
+                if self.negated then
+                    f"the function panicked: {message}"
+                else
+                    "expected the function to panic",
+            )
         if not self.negated and not message.contains(containing) then
             panic(f"expected a panic with {show(containing)}, but the message was {show(message)}")
         return message
@@ -128,7 +152,10 @@ fn diff(from: str, to: str, context: int = 3) -> str
     let mut start = 0
     while start < a.len() and start < b.len() and a[start] == b[start] do start += 1
     let mut end = 0
-    while end < a.len() - start and end < b.len() - start and a[a.len() - 1 - end] == b[b.len() - 1 - end] do end += 1
+    while end < a.len() - start
+            and end < b.len() - start
+            and a[a.len() - 1 - end] == b[b.len() - 1 - end] do
+        end += 1
     let x = a[start..a.len() - end]
     let y = b[start..b.len() - end]
     let mut out: Vec(str) = a[max(0, start - context)..start].map(line => f"  {line}")
@@ -140,7 +167,10 @@ fn diff(from: str, to: str, context: int = 3) -> str
         let mut table = (0..=x.len()).to_vec().map(_ => [0; y.len() + 1])
         for i in (0..x.len()).rev() do
             for j in (0..y.len()).rev() do
-                table[i][j] = if x[i] == y[j] then table[i + 1][j + 1] + 1 else max(table[i + 1][j], table[i][j + 1])
+                table[i][j] = if x[i] == y[j] then
+                    table[i + 1][j + 1] + 1
+                else
+                    max(table[i + 1][j], table[i][j + 1])
         let mut i = 0
         let mut j = 0
         while i < x.len() or j < y.len() do
@@ -201,7 +231,16 @@ fn collect(module: any, path: str) -> Vec(TestCase)
     let mut found: Vec(TestCase) = []
     let mut main: any? = none
     for (name, function, attributes, line) in runtime.functions(module) do
-        let mut case_ = TestCase{ name: name, path: path, line: line, kind: TestKind.Unit, function: function, skip: none, only: false, timeout: 0 }
+        let mut case_ = TestCase{
+            name: name,
+            path: path,
+            line: line,
+            kind: TestKind.Unit,
+            function: function,
+            skip: none,
+            only: false,
+            timeout: 0,
+        }
         let mut is_test = false
         for (attribute, args) in attributes do
             match attribute do
@@ -220,7 +259,16 @@ fn collect(module: any, path: str) -> Vec(TestCase)
         if name == "main" then main = Some((function, line))
     if found.is_empty() and main is not none then
         let (function, line) = main.unwrap()
-        return [TestCase{ name: "main", path: path, line: line, kind: TestKind.Program, function: function, skip: none, only: false, timeout: 0 }]
+        return [TestCase{
+            name: "main",
+            path: path,
+            line: line,
+            kind: TestKind.Program,
+            function: function,
+            skip: none,
+            only: false,
+            timeout: 0,
+        }]
     if found.any(t => t.only) then
         for t in found do
             if not t.only and t.skip is none then t.skip = Some("another test is marked with @only")
@@ -240,7 +288,8 @@ fn _attempt(test: TestCase) -> Outcome
     let result = if test.timeout > 0 then
         match with_timeout(test.timeout, () => runtime.guard(work)) do
             case Some(result) then result
-            case None then return Outcome.Failed(f"the test takes longer than {test.timeout} ms", "")
+            case None then
+                return Outcome.Failed(f"the test takes longer than {test.timeout} ms", "")
     else
         runtime.guard(work)
     return match result do

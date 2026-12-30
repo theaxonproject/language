@@ -1,7 +1,7 @@
 ## axc - runs, checks, tests, and compiles AXON programs.
 use axstd.axon.bundle
-use axstd.axon.check.{ Report }
 use axstd.axon.check
+use axstd.axon.check.{ Report }
 use axstd.axon.project
 use axstd.axon.runner
 use axstd.cli
@@ -11,22 +11,32 @@ use axstd.process
 use axstd.runtime
 
 fn _app() -> cli.App
-    return cli.App.new(name: "axc", version: runtime.version(), about: "Runs, checks, tests, and compiles AXON programs.\n\n`axon FILE [args]` runs a program, too; `axon` alone starts the REPL.")
-        .command(cli.App.new("run", about: "Run a program")
-            .arg("file", help: "The program; - reads it from the standard input")
-            .arg("args", help: "Arguments for the program", many: true, required: false)
-            .flag("release", help: "Integer overflow wraps around instead of being an error"))
-        .command(cli.App.new("eval", about: "Run a program that is given as text")
-            .arg("text", help: "The program, such as 'println(1 + 2)'")
-            .arg("args", help: "Arguments for the program", many: true, required: false))
+    return cli.App.new(
+        name: "axc",
+        version: runtime.version(),
+        about: "Runs, checks, tests, and compiles AXON programs.\n\n`axon FILE [args]` runs a program, too; `axon` alone starts the REPL.",
+    )
+        .command(
+            cli.App.new("run", about: "Run a program")
+                .arg("file", help: "The program; - reads it from the standard input")
+                .arg("args", help: "Arguments for the program", many: true, required: false)
+                .flag("release", help: "Integer overflow wraps around instead of being an error"),
+        )
+        .command(
+            cli.App.new("eval", about: "Run a program that is given as text")
+                .arg("text", help: "The program, such as 'println(1 + 2)'")
+                .arg("args", help: "Arguments for the program", many: true, required: false),
+        )
         .command(cli.App.new("check", about: "Look for mistakes without running anything")
             .arg("paths", help: "Files, or directories with files", many: true))
         .command(test_options(cli.App.new("test", about: "Run the functions marked with @test")))
-        .command(cli.App.new("compile", about: "Make an executable that runs without AXON")
-            .arg("file", help: "The program")
-            .option("output", short: "o", help: "Path of the executable")
-            .option("target", help: "Make it for another system", default: "")
-            .flag("release", help: "Integer overflow wraps around instead of being an error"))
+        .command(
+            cli.App.new("compile", about: "Make an executable that runs without AXON")
+                .arg("file", help: "The program")
+                .option("output", short: "o", help: "Path of the executable")
+                .option("target", help: "Make it for another system", default: "")
+                .flag("release", help: "Integer overflow wraps around instead of being an error"),
+        )
         .command(cli.App.new("disassemble", about: "Show the bytecode of a program")
             .arg("file", help: "The program"))
 
@@ -49,7 +59,9 @@ fn main(args: Vec(str)) -> int
     if args.is_empty() then args = ["--help"]
     # `axon file.ax` is short for `axon run file.ax`
     let commands = _app().commands.map(c => c.name)
-    if not commands.contains(args[0]) and (args[0].ends_with(".ax") or args[0] == "-" or io.is_file(args[0])) then args = ["run"].concat(args)
+    if not commands.contains(args[0])
+            and (args[0].ends_with(".ax") or args[0] == "-" or io.is_file(args[0])) then
+        args = ["run"].concat(args)
     if args[0] == "-e" then args = ["eval"].concat(args.skip(1))
     let matches = match _app().parse_from(args) do
         case Ok(matches) then matches
@@ -61,7 +73,9 @@ fn main(args: Vec(str)) -> int
         case "run" then run(m.value("file").unwrap(), m.values("args"), m.flag("release"))
         case "eval" then
             runtime.provide("<command>", m.value("text").unwrap() + "\n")
-            run("<command>", m.values("args"), false, { "<command>": m.value("text").unwrap() + "\n" })
+            run("<command>", m.values("args"), false, {
+                "<command>": m.value("text").unwrap() + "\n",
+            })
         case "check" then check_files(m.values("paths"))
         case "test" then test_files(m)
         case "compile" then compile(m)
@@ -103,7 +117,8 @@ fn check_files(paths: Vec(str)) -> int
 
 fn test_files(m: cli.Matches) -> int
     let files = match project.test_files(m.values("paths")) do
-        case _ if m.contains("paths") and m.values("paths").all(p => io.is_file(p)) then m.values("paths")
+        case _ if m.contains("paths") and m.values("paths").all(p => io.is_file(p)) then
+            m.values("paths")
         case Ok(files) then files
         case Err(message) then
             eprintln(f"axc: {message}")
@@ -135,7 +150,8 @@ fn compile(m: cli.Matches) -> int
     if output == path then
         eprintln("axc: the program would be overwritten; use `-o` to choose another name")
         return 2
-    match bundle.interpreter_for(target).and_then(i => bundle.write(report, output, m.flag("release"), i)) do
+    match bundle.interpreter_for(target).and_then(i =>
+        bundle.write(report, output, m.flag("release"), i)) do
         case Ok(size) then
             println(f"wrote {output} ({bundle.size_text(size)})")
             return 0

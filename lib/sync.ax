@@ -132,7 +132,8 @@ impl[T] RwLock(T)
             self.depth += 1
             _hold(() => self._end_write())
             return self.value
-        while self.writer != 0 or (self.writers_waiting > 0 and not self.readers.contains_key(me)) do
+        while self.writer != 0
+                or (self.writers_waiting > 0 and not self.readers.contains_key(me)) do
             self._wait()
         self.readers[me] = self.readers.get_or(me, 0) + 1
         _hold(() => self._end_read(me))
@@ -145,7 +146,11 @@ impl[T] RwLock(T)
         if self.writer != me then
             self.writers_waiting += 1
             defer self.writers_waiting -= 1
-            while self.writer != 0 or not (self.readers.is_empty() or (self.readers.len() == 1 and self.readers.contains_key(me))) do
+            while self.writer != 0
+                    or not (
+                        self.readers.is_empty()
+                            or (self.readers.len() == 1 and self.readers.contains_key(me))
+                    ) do
                 self._wait()
             self.writer = me
         self.depth += 1
