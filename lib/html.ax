@@ -1,8 +1,7 @@
 ## Texts in HTML.
 ##
 ##     html.escape("1 < 2")        # "1 &lt; 2"
-##     html.unescape("&eacute;")   # "&eacute;": only the most common names are known
-##     html.unescape("&#233;&gt;") # "é>"
+##     html.unescape("&eacute;&gt;") # "é>"
 
 ## Replaces the characters that have a meaning in HTML, also inside attributes.
 fn escape(text: str) -> str
@@ -20,18 +19,31 @@ const _NAMES = {
     "gt": ">",
     "quot": "\"",
     "apos": "'",
-    "nbsp": "\u{A0}",
-    "copy": "©",
-    "reg": "®",
     "hellip": "…",
     "ndash": "–",
     "mdash": "—",
-    "laquo": "«",
-    "raquo": "»",
-    "times": "×",
-    "middot": "·",
+    "lsquo": "‘",
+    "rsquo": "’",
+    "ldquo": "“",
+    "rdquo": "”",
+    "bull": "•",
     "euro": "€",
+    "trade": "™",
+    "larr": "←",
+    "rarr": "→",
 }
+
+# the names of U+00A0 to U+00FF
+const _LATIN = """
+nbsp iexcl cent pound curren yen brvbar sect uml copy ordf laquo not shy reg macr
+deg plusmn sup2 sup3 acute micro para middot cedil sup1 ordm raquo frac14 frac12
+frac34 iquest Agrave Aacute Acirc Atilde Auml Aring AElig Ccedil Egrave Eacute Ecirc
+Euml Igrave Iacute Icirc Iuml ETH Ntilde Ograve Oacute Ocirc Otilde Ouml times
+Oslash Ugrave Uacute Ucirc Uuml Yacute THORN szlig agrave aacute acirc atilde auml
+aring aelig ccedil egrave eacute ecirc euml igrave iacute icirc iuml eth ntilde
+ograve oacute ocirc otilde ouml divide oslash ugrave uacute ucirc uuml yacute thorn
+yuml
+""".split()
 
 ## The characters that references such as `&lt;` and `&#8364;` stand for.
 ## Unknown ones stay as they are.
@@ -46,7 +58,8 @@ fn unescape(text: str) -> str
     return out
 
 fn _character(name: str) -> str?
-    if not name.starts_with("#") then return _NAMES.get(name)
+    if not name.starts_with("#") then
+        return _NAMES.get(name).or(_LATIN.index_of(name).map(i => str.from_code(0xA0 + i)))
     let digits = name[1..]
     let code = if digits.to_lower().starts_with("x") then
         digits[1..].parse_radix(16).ok()
