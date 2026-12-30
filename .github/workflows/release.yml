@@ -1,88 +1,104 @@
 name: Release
 
-# Pushing a tag such as v1.1.0 runs the full test suite on every platform,
-# stages the per-target distributions, and publishes a GitHub Release with
-# downloadable archives for Linux (gnu/musl, x86_64/aarch64), macOS
-# (x86_64/aarch64), and Windows (x86_64).
+# A tag such as v2.0.0 builds AXON for every system, tests each build, and
+# publishes the archives with their checksums. `axup` and packaging/install.sh
+# download them from there.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  test:
-    name: test (${{ matrix.os }})
+  linux:
+    name: linux (${{ matrix.arch }})
     strategy:
-      fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        include:
+          # an old system, so that the programs run on newer ones as well
+          - { arch: x86_64, os: ubuntu-22.04 }
+          - { arch: aarch64, os: ubuntu-22.04-arm }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: python -m unittest discover -s tests -v
-
-  package-unix:
-    needs: test
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Stage Unix distributions
-        run: |
-          version="${GITHUB_REF_NAME#v}"
-          if [ -z "$version" ] || [ "$version" = "$GITHUB_REF_NAME" ] && [ "${GITHUB_REF_TYPE}" != "tag" ]; then
-            version="0.0.0-dev"
-          fi
-          mkdir -p out
-          for target in \
-              x86_64-unknown-linux-gnu x86_64-unknown-linux-musl \
-              aarch64-unknown-linux-gnu aarch64-unknown-linux-musl \
-              x86_64-apple-darwin aarch64-apple-darwin; do
-            ./packaging/stage-dist.sh "$version" "$target"
-            tar -czf "out/axon-$version-$target.tar.gz" -C dist "$target"
-          done
+      - run: sudo apt-get update && sudo apt-get install -y rpm
+      - run: make -j4 test && make dist deb rpm
       - uses: actions/upload-artifact@v4
         with:
-          name: dist-unix
-          path: out/*.tar.gz
+          name: linux-${{ matrix.arch }}
+          path: |
+            build/*.tar.gz
+            build/*.deb
+            build/*.rpm
 
-  package-windows:
-    needs: test
+  alpine:
+    name: alpine (${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, os: ubuntu-latest }
+          - { arch: aarch64, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker run --rm -v "$PWD:/axon" -w /axon alpine:3.20 sh -c "apk add --no-cache build-base git openssl && make -j4 test && make dist"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: alpine-${{ matrix.arch }}
+          path: build/*.tar.gz
+
+  macos:
+    name: macos (${{ matrix.arch }})
+    strategy:
+      matrix:
+        arch: [arm64, x86_64]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: make -j4 dist pkg CC="clang -arch ${{ matrix.arch }}" HOSTCC=clang
+      - run: make test CC="clang -arch ${{ matrix.arch }}" HOSTCC=clang
+        if: matrix.arch == 'arm64'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}
+          path: |
+            build/*.tar.gz
+            build/*.pkg
+
+  windows:
     runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - uses: msys2/setup-msys2@v2
         with:
-          dotnet-version: "8.0.x"
-      - name: Stage Windows distribution
-        shell: pwsh
-        run: |
-          $version = "$env:GITHUB_REF_NAME".TrimStart("v")
-          if (-not $version -or "$env:GITHUB_REF_TYPE" -ne "tag") { $version = "0.0.0-dev" }
-          ./packaging/windows/stage-dist.ps1 -Version $version -Target x86_64-pc-windows-msvc
-          New-Item -ItemType Directory -Force -Path out | Out-Null
-          Compress-Archive -Path "dist/x86_64-pc-windows-msvc" -DestinationPath "out/axon-$version-x86_64-pc-windows-msvc.zip"
+          msystem: UCRT64
+          install: make mingw-w64-ucrt-x86_64-gcc
+      - run: make -j4 test CC=gcc && make dist CC=gcc
       - uses: actions/upload-artifact@v4
         with:
-          name: dist-windows
-          path: out/*.zip
+          name: windows
+          path: build/*.tar.gz
 
   release:
-    needs: [package-unix, package-windows]
+    needs: [linux, alpine, macos, windows]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: artifacts/*
-          generate_release_notes: true
+      - name: The tag and the source have to name the same version
+        run: grep -q "define AXON_VERSION \"${GITHUB_REF_NAME#v}\"" src/axon.h
+      - run: cd artifacts && sha256sum * > SHA256SUMS && cat SHA256SUMS
+      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes artifacts/*
+        env:
+          GH_TOKEN: ${{ github.token }}

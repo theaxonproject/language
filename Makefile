@@ -5,6 +5,8 @@
 #     make install         copy everything below PREFIX (/usr/local)
 #     make uninstall       remove it again
 #     make dist            an archive for others, build/axon-<version>-<target>.tar.gz
+#     make deb, make rpm   packages for Linux distributions, also in build/
+#     make pkg             an installer for macOS
 #
 # The build has two stages. The first one makes an interpreter that reads its
 # library from lib/. This interpreter runs tools/embed.ax, which turns lib/ and
@@ -47,7 +49,7 @@ LIBRARY := $(shell find lib tools -name '*.ax')
 OBJECTS := $(SOURCES:src/%.c=$(BUILD)/obj/%.o)
 STAGE1 := $(BUILD)/stage1/axon
 
-.PHONY: all test install uninstall dist clean
+.PHONY: all test install uninstall dist deb rpm pkg clean
 all: $(BUILD)/bin/axon$(EXE)
 
 $(BUILD)/obj/%.o: src/%.c $(HEADERS)
@@ -98,6 +100,27 @@ dist: all
 	rm -rf $(BUILD)/dist/$(NAME)
 	$(MAKE) --no-print-directory install DESTDIR= PREFIX=$(BUILD)/dist/$(NAME)
 	AXON_HOME=. $(STAGE1) --unchecked packaging/dist.ax $(BUILD)/dist/$(NAME) $(BUILD)/$(NAME).tar.gz
+
+DEB_ARCH = $(if $(findstring aarch64,$(TARGET)),arm64,amd64)
+
+deb: all
+	rm -rf $(BUILD)/deb
+	$(MAKE) --no-print-directory install DESTDIR=$(BUILD)/deb PREFIX=/usr
+	AXON_HOME=. $(STAGE1) --unchecked packaging/deb.ax $(BUILD)/deb $(DEB_ARCH) $(BUILD)
+
+rpm: all
+	rpmbuild -bb --quiet --build-in-place --target $(firstword $(subst -, ,$(TARGET))) \
+	    --define "_topdir $(abspath $(BUILD))/rpm" --define "_rpmdir $(abspath $(BUILD))" \
+	    --define "_rpmfilename axon-$(VERSION)-$(TARGET).rpm" \
+	    --define "axon_version $(VERSION)" --define "axon_build $(BUILD)" packaging/axon.spec
+	@echo "built $(BUILD)/$(NAME).rpm"
+
+# Set INSTALLER_IDENTITY to the name of a certificate to sign the installer.
+pkg: all
+	rm -rf $(BUILD)/pkg
+	$(MAKE) --no-print-directory install DESTDIR=$(BUILD)/pkg PREFIX=/usr/local
+	pkgbuild --root $(BUILD)/pkg --identifier org.axonproject.axon --version $(VERSION) \
+	    --install-location / $(if $(INSTALLER_IDENTITY),--sign "$(INSTALLER_IDENTITY)") $(BUILD)/$(NAME).pkg
 
 clean:
 	rm -rf $(BUILD)

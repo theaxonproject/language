@@ -1,0 +1,93 @@
+## Makes a package for Debian, Ubuntu, and other systems with `dpkg`;
+## `make deb` runs it:
+##
+##     axon --unchecked packaging/deb.ax build/deb amd64 build
+##
+## The first directory has everything that the package installs. A .deb file is
+## an archive of three members: the version of the format, the description, and
+## the files.
+use axstd.crypto
+use axstd.gzip
+use axstd.io
+use axstd.process
+use axstd.regex.{ Regex }
+use axstd.runtime
+use axstd.tar
+use axstd.tar.{ Entry, EntryKind }
+
+fn main(args: Vec(str)) -> void!str
+    if args.len() != 3 then
+        eprintln("usage: axon --unchecked packaging/deb.ax DIR ARCHITECTURE OUTPUT-DIR")
+        process.exit(2)
+    let (root, architecture) = (args[0], args[1])
+    let files = try _entries(root)
+    let size = files.map(e => e.data.len()).sum() / 1024 + 1
+    let library = _c_library(try io.read_bytes(io.join(root, "usr/bin/axon")))
+    let control = f"""Package: axon
+Version: {runtime.version()}
+Section: devel
+Priority: optional
+Architecture: {architecture}
+Installed-Size: {size}
+Depends: {library}
+Recommends: libssl3t64 | libssl3 | libssl1.1, ca-certificates
+Maintainer: Marcel R. <m5rcel@european-commission-europa.eu>
+Homepage: https://m5rcel.neocities.org/axon
+Description: AXON programming language
+ The interpreter for AXON, a language with static types that reads like Python,
+ with its standard library, type checker, formatter, linter, build tool, package
+ manager, and language server. OpenSSL is only needed for encrypted connections.
+"""
+    let sums = files
+        .filter(e => e.kind == EntryKind.File)
+        .map(e => f"{crypto.md5(e.data).map(b => b.to_radix(16).pad_start(2, "0")).join()}  {e.name.strip_prefix("./").unwrap()}\n") # axlint: allow W062
+        .join()
+    let about = [Entry.file("./control", control), Entry.file("./md5sums", sums)]
+    let output = io.join(args[2], f"axon_{runtime.version()}_{architecture}.deb")
+    let mut deb = "!<arch>\n".bytes()
+    for (name, data) in [
+        ("debian-binary", "2.0\n".bytes()),
+        ("control.tar.gz", gzip.compress(tar.pack(about), 9)),
+        ("data.tar.gz", gzip.compress(tar.pack(files), 9)),
+    ] do
+        # name, time, owner, group, mode, and size of a member
+        deb.extend(f"{name:<16}{0:<12}{0:<6}{0:<6}{"100644":<8}{data.len():<10}`\n".bytes())
+        deb.extend(data)
+        if data.len() % 2 == 1 then deb.push(10)
+    try io.write_file(output, deb)
+    println(f"built {output}")
+    return Ok(())
+
+## The files below a directory, with all directories on the way.
+fn _entries(root: str) -> Vec(Entry)!io.IoError
+    let mut entries: Vec(Entry) = []
+    let mut dirs: Map(str, bool) = {}
+    for path in try io.walk(root) do
+        let name = "." + path[root.len()..]
+        let parts = name.split("/")
+        for n in 1..parts.len() do
+            let dir = parts.take(n).join("/")
+            if dirs.contains_key(dir) then continue
+            dirs[dir] = true
+            entries.push(Entry{ name: dir, kind: EntryKind.Dir, mode: 0o755 })
+        if io.is_symlink(path) then
+            entries.push(Entry{
+                name: name,
+                kind: EntryKind.Symlink,
+                target: try io.read_link(path),
+            })
+        else
+            let mode = if name.starts_with("./usr/bin/") then 0o755 else 0o644
+            entries.push(Entry.file(name, try io.read_bytes(path), mode))
+    return Ok(entries)
+
+## The version of the C library that an executable needs.
+fn _c_library(executable: Vec(uint8)) -> str
+    let versions = Regex
+        .new("GLIBC_2\\.([0-9]+)")
+        .unwrap()
+        .find_all(str.from_utf8_lossy(executable))
+        .map(m => m.group(1).parse(int).unwrap())
+    return match versions.max() do
+        case Some(n) then f"libc6 (>= 2.{n})"
+        case None then "libc6"
