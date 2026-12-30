@@ -90,6 +90,7 @@ impl Program
                     _note_import(m, sub)
                     _bind(m, name, Decl.Namespace(sub))
                 else if let Some(other) = from then
+                    m.missing.push(name)
                     m.report(
                         "E200",
                         item,
@@ -97,6 +98,9 @@ impl Program
                         similar(item.name, other.names.keys()),
                     )
                 else
+                    m.missing.extend(
+                        use_node.a.list.map(i => if i.a.exists() then i.a.name else i.name),
+                    )
                     m.report(
                         "E200",
                         use_node,
@@ -119,6 +123,7 @@ impl Program
                 if let Some(d) = other.names.get(last.name) then
                     _bind(m, name, d)
                 else
+                    m.missing.push(name)
                     m.report(
                         "E200",
                         last,
@@ -126,6 +131,7 @@ impl Program
                         similar(last.name, other.names.keys()),
                     )
                 return
+        m.missing.push(name)
         m.report("E200", use_node, f"cannot find a module named `{whole}`", _module_help(whole))
 
 fn _module_help(name: str) -> str

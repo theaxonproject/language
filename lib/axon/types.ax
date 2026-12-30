@@ -188,6 +188,8 @@ struct Module
     is_std: bool
     names: Map(str, Decl) = {}
     imports: Vec(Module) = []
+    ## Names of imports that do not exist: they are reported only once.
+    missing: Vec(str) = []
     found: Vec(Diagnostic) = []
     ## Conversions for the compiler: start, end, kind.
     hints: Vec((int, int, int)) = []
@@ -199,6 +201,9 @@ struct Module
 
 impl Module
     fn report(mut self, code: str, at: Node, message: str, help: str = "")
+        if (code == "E100" or code == "E102")
+                and self.missing.any(name => ast.name_range(self.text, at, name) is not none) then
+            return
         for d in self.found do
             if d.start == at.pos and d.end == at.end and d.code == code then return
         self.found.push(Diagnostic{

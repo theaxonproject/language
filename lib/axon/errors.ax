@@ -102,7 +102,7 @@ const ALL = [
     Explanation{
         code: "E121",
         about: "A function without a return type cannot return a value. Declare the type after `->`.",
-        bad: "fn twice(x: int)\n    return 2 * x\n\nfn main() = println(twice(2))\n",
+        bad: "fn twice(x: int)\n    return 2 * x\n\nfn main() = twice(2)\n",
         good: "fn twice(x: int) -> int\n    return 2 * x\n\nfn main() = println(twice(2))\n",
     },
     Explanation{
