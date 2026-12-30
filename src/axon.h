@@ -300,7 +300,7 @@ struct Handle {
     int64_t fd;
     void *ptr;
 };
-enum { HANDLE_CLOSED, HANDLE_FILE, HANDLE_SOCKET, HANDLE_TLS, HANDLE_PROCESS, HANDLE_LIB };
+enum { HANDLE_CLOSED, HANDLE_FILE, HANDLE_SOCKET, HANDLE_TLS, HANDLE_TLS_CONTEXT, HANDLE_PROCESS, HANDLE_LIB };
 
 /* ------------------------------------------------------------------ */
 /* Types, functions, modules                                           */
@@ -992,6 +992,7 @@ void handle_close(Handle *h);
 Value error_value(const char *kind, const char *fmt, ...) PRINTF_LIKE(2, 3); /* Err((kind, message)) */
 Value os_error(int code);
 bool data_bytes(Value v, const char **data, int64_t *len); /* of a str or Vec(uint8) */
+bool must_wait(int fd, int events);
 bool random_fill(void *out, size_t n);
 void out_write(int stream, const char *data, size_t len); /* 1 = stdout, 2 = stderr */
 void out_flush(void);

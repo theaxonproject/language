@@ -20,7 +20,9 @@ extern fn _accept_from(h: Handle, deadline: int) -> Handle!(str, str)
 
 extern fn _tls_client(h: Handle, host: str, verify: bool, ca_file: str?) -> void!(str, str)
 
-extern fn _tls_server(h: Handle, cert_file: str, key_file: str) -> void!(str, str)
+extern fn _tls_context(cert_file: str, key_file: str) -> Handle!(str, str)
+
+extern fn _tls_server(h: Handle, context: Handle) -> void!(str, str)
 
 extern fn _tls_handshake(h: Handle, deadline: int) -> void!(str, str)
 
@@ -185,8 +187,8 @@ impl TcpStream as Printable
 ## Waits for connections.
 struct TcpListener
     handle: Handle
-    cert_file: str = ""
-    key_file: str = ""
+    ## The certificate for encrypted connections.
+    tls: Handle?
 
 impl TcpListener
     ## Listens on an address such as "127.0.0.1:8080", or "0.0.0.0:8080" for all
@@ -196,13 +198,13 @@ impl TcpListener
         let ips = if host.is_empty() then ["0.0.0.0"] else try resolve(host)
         let handle = try _listen_on(ips[0], port, backlog).map_err(e =>
             _failure(f"listen on {address}", e))
-        return Ok(TcpListener{ handle: handle })
+        return Ok(TcpListener{ handle: handle, tls: none })
 
     ## Encrypts all connections with a certificate and its key (PEM files).
-    fn use_tls(mut self, cert_file: str, key_file: str) -> TcpListener
-        self.cert_file = cert_file
-        self.key_file = key_file
-        return self
+    fn use_tls(mut self, cert_file: str, key_file: str) -> void!IoError
+        self.tls = Some(try _tls_context(cert_file, key_file).map_err(e =>
+            _failure(f"use {cert_file}", e)))
+        return Ok(())
 
     ## Waits for the next connection. With TLS, the encryption starts when the
     ## connection is used first, or with `handshake`.
@@ -212,8 +214,8 @@ impl TcpListener
         let peer = match _socket_address(handle, true) do
             case Ok((host, port)) then _join_address(host, port)
             case Err(_) then ""
-        if not self.cert_file.is_empty() then
-            if let Err(e) = _tls_server(handle, self.cert_file, self.key_file) then
+        if let Some(context) = self.tls then
+            if let Err(e) = _tls_server(handle, context) then
                 _close_socket(handle)
                 return Err(_failure("use TLS", e))
         return Ok(TcpStream{ handle: handle, peer: peer })

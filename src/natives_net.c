@@ -422,17 +422,16 @@ N(net_tls_client) {
     RETURN(v_ok(v_void()));
 }
 
-/* net.tls_server(h, certificate_file, key_file) -> void!E */
-N(net_tls_server) {
+/* net.tls_context(certificate_file, key_file) -> handle!E: what the connections
+ * to a server have in common */
+N(net_tls_context) {
     UNUSED;
-    Handle *h = args[0].handle;
-    NEED_SOCKET(h);
     if (!tls_load()) RETURN(tls_missing());
     ssl.ERR_clear_error();
     void *ctx = ssl.SSL_CTX_new(ssl.TLS_server_method());
     if (!ctx) RETURN(tls_error("cannot use TLS"));
     ssl.SSL_CTX_ctrl(ctx, 123, 0x0303, NULL);
-    char *cert = str_cstr(args[1].s), *key = str_cstr(args[2].s);
+    char *cert = str_cstr(args[0].s), *key = str_cstr(args[1].s);
     bool ok = ssl.SSL_CTX_use_certificate_chain_file(ctx, cert) == 1 && ssl.SSL_CTX_use_PrivateKey_file(ctx, key, 1 /* PEM */) == 1;
     free(cert);
     free(key);
@@ -441,10 +440,19 @@ N(net_tls_server) {
         ssl.SSL_CTX_free(ctx);
         RETURN(e);
     }
-    void *s = ssl.SSL_new(ctx);
+    RETURN(v_ok(v_obj(handle_new(HANDLE_TLS_CONTEXT, -1, ctx))));
+}
+
+/* net.tls_server(h, context) -> void!E */
+N(net_tls_server) {
+    UNUSED;
+    Handle *h = args[0].handle, *context = args[1].handle;
+    NEED_SOCKET(h);
+    if (context->h.aux != HANDLE_TLS_CONTEXT) RETURN(error_value("closed", "the server is closed"));
+    void *s = ssl.SSL_new(context->ptr);
     ssl.SSL_set_fd(s, (int)h->fd);
     ssl.SSL_set_accept_state(s);
-    attach_tls(h, ctx, s);
+    attach_tls(h, NULL, s);
     RETURN(v_ok(v_void()));
 }
 
@@ -490,6 +498,10 @@ N(net_tls_version) {
 }
 
 void net_close(Handle *h) {
+    if (h->h.aux == HANDLE_TLS_CONTEXT) {
+        ssl.SSL_CTX_free(h->ptr);
+        return;
+    }
     if (h->h.aux == HANDLE_TLS) {
         Tls *t = h->ptr;
         ssl.SSL_shutdown(t->ssl);
@@ -667,6 +679,7 @@ static const NativeDef defs[] = {
     {"net.listen_on", net_listen},
     {"net.accept_from", net_accept},
     {"net.tls_client", net_tls_client},
+    {"net.tls_context", net_tls_context},
     {"net.tls_server", net_tls_server},
     {"net.tls_handshake", net_tls_handshake},
     {"net.tls_version", net_tls_version},

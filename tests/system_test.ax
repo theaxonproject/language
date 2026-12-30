@@ -81,6 +81,13 @@ fn encrypted_connections()
     if let Err(e) = server.start() then
         if e.to_string().contains("OpenSSL") then return # it is loaded when it is needed
         panic(e.to_string())
+    assert(
+        HttpServer.new(router)
+            .tls("missing.pem", "missing.pem")
+            .bind("127.0.0.1:0")
+            .start()
+            .is_err(),
+    )
     let port = server.local_addr().split(":").last().unwrap()
     let base = f"https://localhost:{port}/"
     # nobody has signed the certificate

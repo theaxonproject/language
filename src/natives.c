@@ -189,10 +189,7 @@ static bool in_eof;
 /* Reads more input. NR_BLOCK when the task has to wait for it. */
 static int fill_input(void) {
     char chunk[16384];
-#ifndef _WIN32
-    struct pollfd p = {0, POLLIN, 0};
-    if (vm.tasks->all_next && poll(&p, 1, 0) == 0) return task_wait(0, WAIT_READ, -1);
-#endif
+    if (vm.tasks->all_next && must_wait(0, WAIT_READ)) return NR_BLOCK;
     long n;
     do n = (long)read(0, chunk, sizeof chunk);
     while (n < 0 && errno == EINTR && !vm.interrupted);

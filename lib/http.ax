@@ -607,7 +607,10 @@ impl HttpServer
             case Err(e) then
                 if let Some(f) = self.report then f(e)
                 return Err(e)
-        if not self.cert_file.is_empty() then listener.use_tls(self.cert_file, self.key_file)
+        if not self.cert_file.is_empty() then
+            if let Err(e) = listener.use_tls(self.cert_file, self.key_file) then
+                listener.close()
+                return Err(e)
         self.listener = Some(listener)
         return Ok(listener)
 

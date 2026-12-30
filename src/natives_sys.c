@@ -145,7 +145,7 @@ void handle_close(Handle *h) {
     case HANDLE_FILE:
         if (h->fd > 2) close((int)h->fd);
         break;
-    case HANDLE_SOCKET: case HANDLE_TLS: net_close(h); break;
+    case HANDLE_SOCKET: case HANDLE_TLS: case HANDLE_TLS_CONTEXT: net_close(h); break;
     case HANDLE_PROCESS: {
         Child *c = h->ptr;
 #ifdef _WIN32
@@ -194,8 +194,9 @@ N(io_open) {
 
 static Value closed_error(void) { return error_value("closed", "the file is closed"); }
 
-/* Must the task wait before it can use a descriptor? True for empty pipes. */
-static bool must_wait(int fd, int events) {
+/* Must the task wait before it can use a descriptor? True for empty pipes, and
+ * on other systems than Windows also for terminals. */
+bool must_wait(int fd, int events) {
 #ifdef _WIN32
     DWORD available;
     if (!(events & WAIT_READ)) return false;
@@ -384,13 +385,56 @@ N(io_write_file) {
     RETURN(v_ok(v_void()));
 }
 
+#ifdef _WIN32
+/* Links have to be recognized: whoever removes a directory with everything in
+ * it must not remove what they point to. */
+static bool is_link(const wchar_t *path) {
+    WIN32_FIND_DATAW found;
+    HANDLE h = FindFirstFileW(path, &found);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    FindClose(h);
+    return (found.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+           (found.dwReserved0 == IO_REPARSE_TAG_SYMLINK || found.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT);
+}
+
+static bool remove_file(const wchar_t *path) {
+    DWORD attributes = GetFileAttributesW(path);
+    if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) && is_link(path))
+        return RemoveDirectoryW(path);
+    return DeleteFileW(path);
+}
+
+static bool make_link(const wchar_t *path, const wchar_t *target) {
+    /* the target is relative to the directory of the link */
+    wchar_t full[4096];
+    size_t dir = 0, n = wcslen(target);
+    if (target[0] != '/' && target[0] != '\\' && !(target[0] && target[1] == ':'))
+        for (size_t i = 0; path[i]; i++)
+            if (path[i] == '/' || path[i] == '\\') dir = i + 1;
+    if (dir + n >= COUNT_OF(full)) {
+        SetLastError(ERROR_FILENAME_EXCED_RANGE);
+        return false;
+    }
+    memcpy(full, path, dir * sizeof *full);
+    memcpy(full + dir, target, (n + 1) * sizeof *full);
+    DWORD attributes = GetFileAttributesW(full);
+    bool is_dir = attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY);
+    /* 2 = also without special rights, if the system allows it */
+    if (!CreateSymbolicLinkW(path, target, (is_dir ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0) | 2)) return false;
+    if (is_link(path)) return true;
+    SetLastError(ERROR_NOT_SUPPORTED); /* Wine only pretends to make links */
+    return false;
+}
+#endif
+
 /* io.stat(path, follow) -> (kind, size, modified, mode)!E */
 N(io_stat) {
     UNUSED;
 #ifdef _WIN32
     struct _stat64 st;
     if (_wstat64(wpath(args[0].s), &st) != 0) RETURN(os_error(errno));
-    const char *kind = (st.st_mode & _S_IFMT) == _S_IFDIR ? "dir" : (st.st_mode & _S_IFMT) == _S_IFREG ? "file" : "other";
+    const char *kind = !args[1].i && is_link(wpath(args[0].s))  ? "symlink"
+                       : (st.st_mode & _S_IFMT) == _S_IFDIR ? "dir" : (st.st_mode & _S_IFMT) == _S_IFREG ? "file" : "other";
     double modified = (double)st.st_mtime;
 #else
     struct stat st;
@@ -444,13 +488,13 @@ N(io_list_dir) {
 #endif
 
 N(io_make_dir) { CHECKED(CreateDirectoryW(wpath(args[0].s), NULL), mkdir(cpath(args[0].s), 0777)); }
-N(io_remove_file) { CHECKED(DeleteFileW(wpath(args[0].s)), unlink(cpath(args[0].s))); }
+N(io_remove_file) { CHECKED(remove_file(wpath(args[0].s)), unlink(cpath(args[0].s))); }
 N(io_remove_dir) { CHECKED(RemoveDirectoryW(wpath(args[0].s)), rmdir(cpath(args[0].s))); }
 N(io_rename) {
     CHECKED(MoveFileExW(wpath(args[0].s), wpath(args[1].s), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED),
             rename(cpath(args[0].s), cpath(args[1].s)));
 }
-N(io_symlink) { CHECKED(CreateSymbolicLinkW(wpath(args[1].s), wpath(args[0].s), 2), symlink(cpath(args[0].s), cpath(args[1].s))); }
+N(io_symlink) { CHECKED(make_link(wpath(args[1].s), wpath(args[0].s)), symlink(cpath(args[0].s), cpath(args[1].s))); }
 N(io_chmod) { CHECKED(true, chmod(cpath(args[0].s), (mode_t)args[1].i)); }
 
 N(io_read_link) {
@@ -469,10 +513,21 @@ N(io_read_link) {
 N(io_real_path) {
     UNUSED;
 #ifdef _WIN32
-    wchar_t buf[4096];
-    if (!GetFullPathNameW(wpath(args[0].s), 4096, buf, NULL)) RETURN(windows_error());
-    if (GetFileAttributesW(buf) == INVALID_FILE_ATTRIBUTES) RETURN(windows_error());
-    Str *s = from_wide(buf);
+    wchar_t buf[4096], *start = buf;
+    HANDLE h = CreateFileW(wpath(args[0].s), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) RETURN(windows_error());
+    DWORD n = GetFinalPathNameByHandleW(h, buf, COUNT_OF(buf), FILE_NAME_NORMALIZED);
+    CloseHandle(h);
+    if (n == 0 || n >= COUNT_OF(buf)) {
+        if (!GetFullPathNameW(wpath(args[0].s), COUNT_OF(buf), buf, NULL)) RETURN(windows_error());
+    } else if (wcsncmp(buf, L"\\\\?\\UNC\\", 8) == 0) {
+        start = buf + 6; /* \\?\UNC\server\share is \\server\share */
+        start[0] = '\\';
+    } else if (wcsncmp(buf, L"\\\\?\\", 4) == 0) {
+        start = buf + 4;
+    }
+    Str *s = from_wide(start);
     char *p = str_cstr(s);
     for (char *c = p; *c; c++)
         if (*c == '\\') *c = '/';

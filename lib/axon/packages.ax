@@ -156,8 +156,10 @@ impl Sources
         match r.kind() do
             case "path" then
                 let target = try io.real_path(r.address())
-                if io.symlink(target, dir).is_ok() then return Ok(())
                 # not all systems allow links
+                if io.symlink(target, dir).is_ok() then
+                    if io.is_file(io.join(dir, "axon.toml")) then return Ok(())
+                    try io.remove_file(dir)
                 for path in try io.walk(target) do
                     let rest = path.strip_prefix(target).unwrap().trim_start("/\\")
                     if rest != "axon.toml" and not rest.starts_with("src") or io.is_dir(path) then

@@ -1,5 +1,6 @@
 ## Installs toolchains from a server on this computer. The archives contain this
 ## very interpreter, or programs that only know their version.
+use axstd.axon.bundle
 use axstd.axon.toolchains.{ CHECKSUMS, Release, Toolchains, TOOLS }
 use axstd.crypto
 use axstd.gzip
@@ -33,8 +34,9 @@ impl Server
     ## Puts a release on the server.
     fn publish(self, place: str, version: str, axon: Vec(uint8), target: str = runtime.target())
         let top = f"axon-{version}-{target}"
+        let name = bundle.executable_name("axon", target)
         let archive = gzip.compress(tar.pack([
-            Entry.file(f"{top}/bin/axon", axon, mode: 0o755),
+            Entry.file(f"{top}/bin/{name}", axon, mode: 0o755),
             Entry.file(f"{top}/share/axon/LICENSE", "MIT"),
         ]))
         self.files[f"/{place}/{top}.tar.gz"] = archive

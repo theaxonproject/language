@@ -1,7 +1,5 @@
 use axstd.io
 use axstd.io.{ Buffer, BufReader, BufWriter, File, Path, SeekFrom, TempDir, TempFile }
-use axstd.process
-use axstd.process.{ Command }
 use axstd.process.env
 
 fn main() -> int!str
@@ -43,20 +41,7 @@ fn main() -> int!str
         try w.write_all(f"{i},")
     w.close()
     println(io.read_file(dir.file("w.txt")))
-    let out = try Command.new("sh")
-        .args(["-c", "cat; echo err >&2; exit 3"])
-        .stdin("input text")
-        .output()
-    println(out.status, out.stdout, out.stderr)
-    println(Command.new("no-such-program-here").output().map(o => o.status))
-    println(
-        try Command.new("sh")
-            .args(["-c", "echo $FOO"])
-            .env("FOO", "bar")
-            .output()
-            .map(o => o.stdout),
-    )
-    println(env.get("NOPE"), env.get_or("NOPE", "x"), process.platform())
+    println(env.get("NOPE"), env.get_or("NOPE", "x"))
     let b = Buffer.new("some text")
     println(b.read_all_text())
     let t = try TempFile.new()

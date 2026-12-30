@@ -951,13 +951,26 @@ Decl *lookup_decl(Module *m, const Str *name) {
 /* Finding and loading modules                                         */
 /* ------------------------------------------------------------------ */
 
+/* `C:` at the beginning of a path */
+static bool has_drive(const char *path) {
+#ifdef _WIN32
+    return path[0] && path[1] == ':';
+#else
+    (void)path;
+    return false;
+#endif
+}
+
+static bool is_absolute(const char *path) {
+    return path[0] == '/' || path[0] == '\\' || has_drive(path);
+}
+
 /* Joins two paths and removes `.` and `..` components. Always uses `/`. */
 char *path_join(const char *a, const char *b) {
     size_t la = strlen(a), lb = strlen(b);
     char *out = xmalloc(la + lb + 2);
     size_t n = 0;
-    bool absolute = b[0] == '/' || b[0] == '\\' || (b[0] && b[1] == ':');
-    if (!absolute && la) {
+    if (!is_absolute(b) && la) {
         memcpy(out, a, la);
         n = la;
         out[n++] = '/';
@@ -968,8 +981,8 @@ char *path_join(const char *a, const char *b) {
     size_t root = 0, w;
     for (size_t i = 0; i < n; i++)
         if (out[i] == '\\') out[i] = '/';
-    if (n > 1 && out[1] == ':') root = 2;
-    while (out[root] == '/' && root < 2) root++;
+    if (has_drive(out)) root = out[2] == '/' ? 3 : 2;
+    else while (out[root] == '/' && root < 2) root++;
     w = root;
     for (size_t i = root; i < n;) {
         size_t e = i;
@@ -1053,7 +1066,7 @@ static char *try_path(const char *dir, const char *file) {
  * has copied into the project, or those that `axpkg install` has unpacked. */
 static char *find_local(const char *from, const char *file) {
     char *dir = dir_name(from), *found = try_path(dir, file);
-    char *base = dir[0] == '/' || strchr(dir, ':') ? xstrdup(dir) : path_join(".", dir);
+    char *base = is_absolute(dir) ? xstrdup(dir) : path_join(".", dir);
     free(dir);
     const char *slash = strchr(file, '/');
     for (int depth = 0; !found && depth < 32; depth++) {

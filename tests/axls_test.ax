@@ -4,6 +4,7 @@ use axstd.io
 use axstd.io.{ BufReader, TempDir }
 use axstd.process.{ Child, Command }
 use axstd.runtime
+use axstd.url
 
 @shared
 struct Editor
@@ -38,7 +39,9 @@ impl Editor
         e.tell("initialized", {})
         return e
 
-    fn uri(self, name: str) -> str = f"file://{self.dir.path}/{name}"
+    fn uri(self, name: str) -> str
+        let path = self.dir.path.replace(":", "%3A")
+        return "file://" + (if path.starts_with("/") then "" else "/") + path + "/" + name
 
     fn tell(self, method: str, params: any)
         rpc.write(self.server.stdin.unwrap(), {
@@ -155,7 +158,9 @@ fn finds_declarations()
     # in the standard library
     let p = e.ask("textDocument/definition", e.at("src/main.ax", 8, 6))
     assert(p["uri"].ends_with("/core.ax"), p["uri"])
-    let text = io.read_file(p["uri"].strip_prefix("file://").unwrap()).unwrap()
+    let text = io
+        .read_file(e.dir.file("axon") + url.decode(p["uri"]).split("/axon").last().unwrap())
+        .unwrap()
     assert(text.lines()[p["range"]["start"]["line"]].contains("fn println"))
     let r = e.ask("textDocument/references", e.at("src/main.ax", 3, 5))
     # behind the fox: it counts as two units of UTF-16

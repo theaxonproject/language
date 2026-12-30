@@ -8,13 +8,14 @@ use axstd.ed25519
 use axstd.gzip
 use axstd.http.{ HttpClient, HttpServer, Response, Router }
 use axstd.io
-use axstd.io.{ TempDir }
+use axstd.io.{ BufReader, TempDir }
 use axstd.json
 use axstd.markdown
 use axstd.net.{ TcpListener, TcpStream, UdpSocket }
 use axstd.process
 use axstd.process.{ Command }
 use axstd.random.{ Rng }
+use axstd.runtime
 use axstd.semver.{ Requirement, Version }
 use axstd.tar
 use axstd.tar.{ Entry, EntryKind }
@@ -357,14 +358,19 @@ fn other_programs()
         "bar\n",
     )
     assert(Command.new("no-such-program-here").output().is_err())
-    # a conversation
-    let child = Command.new("cat").spawn().unwrap()
-    child.stdin.unwrap().write_all("one\n").unwrap()
-    let mut buf = Vec.zeros(10)
-    let n = child.stdout.unwrap().read(mut ref buf).unwrap()
-    assert_eq((str.from_utf8(buf[0..n]), child.try_wait()), (Ok("one\n"), none))
+
+@test
+fn conversations_with_programs()
+    # the program can do something else while it waits for the next line
+    let program = "task do\n    loop do sleep(1)\nwhile let Some(l) = read_line() do println(l.to_upper())"
+    let child = Command.new(runtime.executable()).args(["axc", "-e", program]).spawn().unwrap()
+    let mut out = BufReader.new(child.stdout.unwrap())
+    for text in ["one", "two"] do
+        child.stdin.unwrap().write_all(text + "\n").unwrap()
+        assert_eq(out.read_line(), Ok(Some(text.to_upper())))
+    assert_eq(child.try_wait(), none)
     child.stdin.unwrap().close()
-    assert_eq(child.wait(), 0)
+    assert_eq((out.read_line(), child.wait()), (Ok(none), 0))
 
 # ---------------------------------------------------------------- command lines
 
