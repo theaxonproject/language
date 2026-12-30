@@ -1,0 +1,81 @@
+Ok({title: TOML é, count: 1000, hex: 255, f: 314.0, neg: -7, yes: true, date: 1979-05-27T07:32:00Z, day: 1979-05-27T00:00:00Z, time: 07:32:00, arr: [1, 2, 3], lit: C:\path, multi: Roses
+are red, a: {b: {c: 5}}, quoted key: 1, owner: {name: Tom, address: {city: X}}, servers: {alpha: {ip: 10.0.0.1, point: {x: 1, y: {z: 2}}}}, products: [{name: Hammer}, {name: Nail, size: {w: 1}, tags: [{t: 1}, {t: 2}]}]})
+title = "TOML é"
+count = 1000
+hex = 255
+f = 314.0
+neg = -7
+yes = true
+date = 1979-05-27T07:32:00Z
+day = 1979-05-27T00:00:00Z
+time = "07:32:00"
+arr = [1, 2, 3]
+lit = "C:\\path"
+multi = "Roses\nare red"
+"quoted key" = 1
+
+[a.b]
+c = 5
+
+[owner]
+name = "Tom"
+
+[owner.address]
+city = "X"
+
+[servers.alpha]
+ip = "10.0.0.1"
+
+[servers.alpha.point]
+x = 1
+
+[servers.alpha.point.y]
+z = 2
+
+[[products]]
+name = "Hammer"
+
+[[products]]
+name = "Nail"
+
+[products.size]
+w = 1
+
+[[products.tags]]
+t = 1
+
+[[products.tags]]
+t = 2
+
+true
+Err(invalid toml: expected `=` after the key `a` in line 1)
+Err(invalid toml: expected a value in line 1)
+Err(invalid toml: `a` is defined twice in line 2)
+Err(invalid toml: `a` is defined twice in line 2)
+Err(invalid toml: `01` is not a value in line 1)
+Err(invalid toml: a string without `"` at its end in line 1)
+Err(invalid toml: expected `,` or `]` in an array in line 1)
+Err(invalid toml: `a` is defined twice in line 2)
+Err(invalid toml: `x.y` is defined twice in line 3)
+Err(invalid toml: expected `,` or `}` in an inline table in line 1)
+Err(invalid toml: `1 2` is not a value in line 1)
+Err(invalid toml: `1__0` is not a value in line 1)
+Err(invalid toml: `nope` is not a value in line 1)
+Err(invalid toml: `a` is defined twice in line 2)
+Err(invalid toml: `1.` is not a value in line 1)
+Err(invalid toml: `.5` is not a value in line 1)
+Ok([[a, b], [1, x,"y"
+z], [, ]])
+Ok([{name: Ada, age: 36}, {name: Bob, age: 5}])
+Ok([Person{ name: Ada, age: 36, email: Some(a@b.c) }, Person{ name: Bob, age: 5, email: none }])
+name,age,email
+Ada,36,a@b.c
+Bob,5,
+ 1,"a,b"
+"q""",
+
+Err(invalid csv: row 2, age: `x` is not a value of type int) Err(invalid csv: row 2 has 1 fields instead of 2)
+55 Ok({a: [1, -5, 300, -300, 70000, -70000, 5000000000, 1.5, true, none], b: text, c: {d: []}}) true
+Ok(Person{ name: x, age: 5, email: none }) Err(invalid msgpack: the type code 0xc1 is not supported) Err(invalid msgpack: the data ends too early)
+Ok([98, 121, 116, 101, 115]) 42 Ok([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19])
+Ok(1.5) Ok(18446744073709551615)

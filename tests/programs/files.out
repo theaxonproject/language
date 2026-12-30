@@ -1,0 +1,26 @@
+Ok(alpha
+beta
+gamma)
+Ok([alpha, beta, gamma]) true false
+not_found
+23
+Ok(Some(alpha)) Ok(Some(beta))
+> gamma
+> more!
+beta
+gamma
+more!
+
+[/a.txt, /p/copy.txt, /p/q/r/z.txt]
+Ok([copy.txt, q]) Ok((file, 23))
+src/lib main.tar.gz main.tar gz src/lib/main.tar.txt [src, lib, main.tar.gz] a/c
+Ok(0,1,2,3,4,)
+3 input text err
+
+Err(cannot start no-such-program-here: No such file or directory)
+bar
+
+none x linux
+Ok(some text)
+Ok(temp)
+false

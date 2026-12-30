@@ -540,6 +540,8 @@ fn _named_type(env: Env, n: Node) -> Type
                 return ANY
             let help = if n.a.exists() then
                 ""
+            else if n.name.len() == 1 then
+                f"declare type parameters first: `fn name[{n.name}](...)`, `impl[{n.name}] Type({n.name})`"
             else
                 similar(n.name, env.names.keys().concat(m.known()))
             m.report(

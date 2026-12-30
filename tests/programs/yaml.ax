@@ -1,0 +1,65 @@
+use axstd.json
+use axstd.yaml
+
+struct Job
+    name: str
+    steps: Vec(str) = []
+    env: Map(str, str) = {}
+
+fn show(text: str)
+    match yaml.parse(text) do
+        case Ok(v) then println(json.stringify(v))
+        case Err(e) then println(e)
+
+fn main()
+    show("a: 1\nb:\n  - x\n  - y: 2\n    z: 3\n  -\n    q: 1\nc: {k: v, l: [1, 2, three]}\nd: \"q\\n\\u00e9\"\ne: 'it''s'\nf: ~\ng: true # comment\nh: 1.5\n")
+    show("- 1\n- - 2\n  - 3\n- a: b\n  c: d\n-\n- e\n")
+    show("text: |\n  line 1\n    line 2\n\n  line 3\nfold: >\n  some\n  folded\n\n  text\nstrip: |-\n  x\nkeep: |+\n  y\n\nend: 1\n")
+    show("base: &b\n  x: 1\n  y: 2\nderived:\n  <<: *b\n  y: 3\nref: *b\n")
+    show("key: some long\n  text over\n\n  lines\nother: http://example.com:80/x#y\ntime: 12:30\n")
+    show("list:\n- a\n- b\nmap:\n  k: v\n")
+    show("---\na: 1\n...\n")
+    println(yaml.parse_all("a: 1\n---\nb: 2\n---\n- 3\n"))
+    show("a:\n  b:\n    c: d\n  e: f\n")
+    show("[a, b: c, {d: e}, \"f, g\"]")
+    show("{a: 1,\n b: [1,\n 2],\n c: }")
+    show("0x1F")
+    show("- 0o17\n- -5\n- +3\n- .5\n- 1e3\n- .inf\n- 1_000\n- 2024-01-01\n- 1.2.3\n- 'true'\n- !!str 5\n")
+    show("\"quoted key\": 1\n? x\n: y")
+    show("a: b: c")
+    show("a: 1\n b: 2")
+    show("a: 1\na: 2")
+    show("a: [1, 2")
+    show("a: \"x")
+    show("a: *nope")
+    show("")
+    show("# only a comment\n")
+    show("just text")
+    show("- a\nb: 1")
+    println(
+        yaml.parse_as(Job)("name: build\nsteps:\n  - make\n  - make test\nenv:\n  CC: gcc\n"),
+        yaml.parse_as(Job)("name: [1]"),
+    )
+    let v = {
+        "name": "x",
+        "n": 5,
+        "s5": "5",
+        "empty": "",
+        "list": [1, [2, 3], { "a": 1, "b": [] }, []],
+        "m": { "k": { "z": none } },
+        "multi": "a\nb\n",
+        "multi2": "a\n b",
+        "colon": "a: b",
+        "t": "true",
+        "f": 1.5,
+        "e": {},
+        "o": Some(3),
+    }
+    let text = yaml.stringify(v)
+    println(text)
+    println(json.stringify(yaml.parse(text).unwrap()) == json.stringify(v))
+    println(
+        yaml.stringify([1, "a"]),
+        yaml.stringify("x"),
+        yaml.stringify(Job{ name: "n", steps: ["s"] }),
+    )

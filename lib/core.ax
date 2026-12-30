@@ -35,6 +35,12 @@ extern fn assert(cond: bool, msg: any = "assertion failed")
 ## Panics when two values differ, and shows both of them.
 extern fn assert_eq[T](a: T, b: T, msg: any = none)
 
+## Panics when two values are equal.
+fn assert_ne[T](a: T, b: T, msg: any = none)
+    if a == b then
+        let text = f"assert_ne failed: both values are {a}"
+        panic(if msg is none then text else f"{text}: {msg}")
+
 ## Marks code that has not been written yet.
 fn todo(msg: any = "not yet implemented") -> never = panic(msg)
 

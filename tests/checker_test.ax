@@ -1,5 +1,8 @@
 ## The type checker: what it has to find, and what it must not complain about.
 use axon.check.{ check_text }
+use axstd.io
+use axstd.io.{ TempDir }
+use support.{ tool }
 
 ## The codes of all messages for a program.
 fn codes(text: str) -> Vec(str) = check_text(text.dedent()).found().map(f => f.1.code)
@@ -658,5 +661,15 @@ fn no_complaints_about_rich_code()
 
 @test
 fn the_standard_library_is_correct()
-    # in a process of its own: the library has to be loaded in another way
-    ()
+    # in a process of its own, without the checker: the library is loaded in another way
+    let program = """use axon.check.{ check_library }
+fn main()
+    let r = check_library()
+    print(r.render())
+    println(r.modules.len())
+"""
+    let dir = TempDir.new().unwrap()
+    io.write_file(dir.file("main.ax"), program).unwrap()
+    let out = tool("--unchecked", ["main.ax"], dir: dir.path)
+    assert(out.stdout.trim().parse(int).unwrap_or(0) > 50, out.stdout + out.stderr)
+    dir.close()

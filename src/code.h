@@ -64,6 +64,7 @@ enum { F_NONE, F_A, F_AB, F_ABC, F_ABI, F_AI, F_AK, F_ABK, F_ABF, F_AFC, F_J, F_
     X(MKREFI, F_ABC)    /* R[a] = a reference to R[b][R[c]] */                                        \
     X(MKREFF, F_ABF)    /* R[a] = a reference to R[b].C[c] */                                         \
     X(DEREF, F_AB) X(SETREF, F_AB) /* *R[a] = R[b] */                                                 \
+    X(UNREF, F_AB)      /* R[a] = the object that R[b] refers to, if it is one */                     \
     X(WRAP, F_AB)       /* R[a] = Some/Ok/Err(R[b]), x = W_* */                                       \
     X(UNWRAP, F_AB)     /* R[a] = R[b] without its outer layer */                                     \
     X(OPTIONAL, F_AB)   /* R[a] = R[b], in Some unless it is an Option already */                     \

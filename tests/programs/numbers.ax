@@ -1,0 +1,14 @@
+fn main()
+    let a: uint64 = 18446744073709551615_u64
+    println(a.max(3), a.min(3), a.wrapping_add(5), a.clamp(1, 10), type_of(a.min(3)))
+    let b: uint8 = 200
+    println(
+        b.wrapping_add(100), b.checked_add(100), b.max(7), type_of(b.max(7)), b.gcd(8), b.pow(1),
+    )
+    println((2.5).max(1), (0.5).max(1), 3.max(9), (2.5).min(7), 10.clamp(1, 5))
+    let f: float32 = 1.5
+    println(f.max(2), type_of(f.max(2)))
+    println(catch_panic(() => b.max([300][0])))
+    println(int.MAX.wrapping_add(1), (-7).abs(), 12.gcd(18), 2.pow(10))
+    let w = 9
+    println(f"[{2.5:.{1}f}] [{"x":>{w}}] [{3.14159:{w}.2f}]")

@@ -194,6 +194,7 @@ enum {
     NF_CELL = 8192,   /* compiler: a variable that lives in a cell */
     NF_SHORT = 16384, /* N_NAMED written without a value: `Point{ x }` */
     NF_LOCKS = 32768, /* compiler: a block that calls lock(), read() or write() */
+    NF_WRITTEN = 2048, /* compiler: a variable `p` for which there is a `*p = ...`; only calls use 2048 otherwise */
 };
 
 struct Node {

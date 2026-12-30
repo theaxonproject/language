@@ -38,6 +38,7 @@ fn compress(data: any, level: int = 6) -> Vec(uint8)
 ## Unpacks a gzip file, which may consist of several parts. With a `limit`,
 ## more data than this many bytes is an error.
 fn decompress(data: Vec(uint8), limit: int = 0) -> Vec(uint8)!str
+    if data.is_empty() then return Err("this is not a gzip file")
     let mut out: Vec(uint8) = []
     let mut at = 0
     while at < data.len() do

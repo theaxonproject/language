@@ -1,0 +1,48 @@
+## What several test files need.
+use axstd.io
+use axstd.io.{ TempDir }
+use axstd.process.{ Command, Output }
+use axstd.runtime
+
+## The directory with the examples, next to this one.
+fn examples() -> str = root("examples")
+
+## The path of something in the repository, wherever the tests are started.
+fn root(name: str) -> str
+    for above in [".", "..", "../.."] do
+        let path = io.join(above, name)
+        if io.exists(path) and io.exists(io.join(above, "lib/core.ax")) then
+            return io.real_path(path).unwrap()
+    panic(f"`{name}` was not found; the tests are started in the directory of the repository")
+
+## Runs a tool, such as `tool("axc", ["check", "x.ax"])`.
+fn tool(
+    name: str, args: Vec(str), dir: str = ".", stdin: str = "", env: Map(str, str) = {},
+) -> Output
+    let mut c = Command.new(runtime.executable()).arg(name).args(args).current_dir(dir).stdin(stdin)
+    for (key, value) in env do c.env(key, value)
+    return c.output().unwrap()
+
+## Runs the text of a program.
+fn run(source: str, args: Vec(str) = [], stdin: str = "", options: Vec(str) = []) -> Output
+    let dir = TempDir.new().unwrap()
+    defer dir.close()
+    io.write_file(dir.file("main.ax"), source).unwrap()
+    return tool(
+        "axc",
+        ["run"].concat(options).concat(["main.ax"]).concat(args),
+        dir: dir.path,
+        stdin: stdin,
+    )
+
+## What a program prints that does not fail.
+fn output(source: str, args: Vec(str) = [], stdin: str = "") -> str
+    let out = run(source, args, stdin)
+    if not out.success() then
+        panic(f"the program failed with {out.status}:\n{out.stdout}{out.stderr}")
+    return out.stdout
+
+## The message of the panic that a call ends with.
+fn panic_of(f: fn() -> any) -> str = match catch_panic(f) do
+    case Ok(value) then panic(f"there was no panic, but the value {value}")
+    case Err(message) then message

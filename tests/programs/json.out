@@ -1,0 +1,57 @@
+Ok({host: aé😀
+, port: 8080, tags: [x, y], color: {Rgb: [1, 2, 3]}, weights: {a: 1, b: 2.5}})
+Ok(Server{ host: aé😀
+, port: 8080, tags: [x, y], color: Some(Rgb(1, 2, 3)), weights: {a: 1.0, b: 2.5} })
+{"host":"aé😀\n","port":8080,"tags":["x","y"],"color":{"Rgb":[1,2,3]},"weights":{"a":1.0,"b":2.5}}
+{
+  "host": "aé😀\n",
+  "port": 8080,
+  "tags": [
+    "x",
+    "y"
+  ],
+  "color": {
+    "Rgb": [
+      1,
+      2,
+      3
+    ]
+  },
+  "weights": {
+    "a": 1.0,
+    "b": 2.5
+  }
+}
+Ok(Server{ host: h, port: 80, tags: [], color: none, weights: {} })
+Err(invalid json: missing field `host`)
+Err(invalid json: port: 70000 is out of range for uint16)
+Err(invalid json: tags[1]: expected a string, but found an integer)
+Err(invalid json: color: expected one of `Red`, `Rgb`, `Named`, `One`, but found `Blue`)
+Ok(Server{ host: h, port: 80, tags: [], color: Some(Named(n, 1.0)), weights: {} })
+Ok([Red, One(x), Named(n, 0.5)])
+["Red",{"Rgb":[1,2,3]},{"Named":{"name":"n","alpha":0.5}},{"One":"x"}]
+[1,"a",null,3,1.5,true,"3.5C"] Ok(Temp{ celsius: 4.25 })
+[1,2] Ok(Set[1, 2]) Ok((1, x))
+{"1":"a","2":"b"} Ok({1: a})
+Err(invalid json: expected a value, but the text ends at line 1, column 1)
+Err(invalid json: expected a string as key, but the text ends at line 1, column 2)
+Err(invalid json: expected a value, but found `]` at line 1, column 4)
+Err(invalid json: expected `:`, but found `1` at line 1, column 6)
+Err(invalid json: expected a number, but found `1` at line 1, column 2)
+Err(invalid json: expected a digit, but the text ends at line 1, column 3)
+Err(invalid json: expected a value, but found `t` at line 1, column 1)
+Err(invalid json: expected `"` at the end of a string, but the text ends at line 1, column 5)
+Err(invalid json: expected an escape sequence, but found `x` at line 1, column 3)
+Err(invalid json: expected the end of the text, but found `2` at line 1, column 5)
+Err(invalid json: expected a string as key, but found `'` at line 1, column 2)
+Err(invalid json: expected a number, but the text ends at line 1, column 2)
+Err(invalid json: expected `"` at the end of a string, but found a control character at line 1, column 3)
+Err(invalid json: expected a value, but found `n` at line 1, column 1)
+Err(invalid json: expected a digit, but the text ends at line 1, column 3)
+Err(invalid json: expected a value, but found `é` at line 1, column 2)
+Ok([1000.0, 0, -0.5, 0.01, 12345678901234567890, 1.2345678901234568e+20])
+"tab\t \"q\" \\ \u0001 é" [] {} [
+ [],
+ {}
+]
+Ok(8080) 101

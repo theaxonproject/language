@@ -1,0 +1,60 @@
+{"a":1,"b":["x",{"y":2,"z":3},{"q":1}],"c":{"k":"v","l":[1,2,"three"]},"d":"q\né","e":"it's","f":null,"g":true,"h":1.5}
+[1,[2,3],{"a":"b","c":"d"},null,"e"]
+{"text":"line 1\n  line 2\n\nline 3\n","fold":"some folded\ntext\n","strip":"x","keep":"y\n\n","end":1}
+{"base":{"x":1,"y":2},"derived":{"y":3,"x":1},"ref":{"x":1,"y":2}}
+{"key":"some long text over\nlines","other":"http://example.com:80/x#y","time":"12:30"}
+{"list":["a","b"],"map":{"k":"v"}}
+{"a":1}
+Ok([{a: 1}, {b: 2}, [3]])
+{"a":{"b":{"c":"d"},"e":"f"}}
+["a",{"b":"c"},{"d":"e"},"f, g"]
+{"a":1,"b":[1,2],"c":null}
+31
+[15,-5,3,0.5,1000.0,null,"1_000","2024-01-01","1.2.3","true","5"]
+invalid yaml: expected a key in line 2
+invalid yaml: a value cannot be a key at the same time in line 1
+invalid yaml: wrong indentation in line 2
+invalid yaml: the key `a` occurs twice in line 2
+invalid yaml: expected `,` or `]`, not end in line 1
+invalid yaml: a string without closing quote in line 1
+invalid yaml: there is no anchor `nope` in line 1
+null
+null
+"just text"
+invalid yaml: unexpected `b` in line 2
+Ok(Job{ name: build, steps: [make, make test], env: {CC: gcc} }) Err(invalid yaml: name: expected a string, but found a list)
+name: x
+n: 5
+s5: "5"
+empty: ""
+list:
+  - 1
+  - - 2
+    - 3
+  - a: 1
+    b: []
+  - []
+m:
+  k:
+    z: null
+multi: |
+  a
+  b
+multi2: |-
+  a
+   b
+colon: "a: b"
+t: "true"
+f: 1.5
+e: {}
+o: 3
+
+true
+- 1
+- a
+ x
+ name: n
+steps:
+  - s
+env: {}
+

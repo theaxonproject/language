@@ -850,8 +850,7 @@ static Value make_ref(int kind, Value base, Value key) {
     if (kind == REF_CELL) v = base.cell->v;
     else if (kind == REF_FIELD) v = base.st->f[key.i];
     else v = value_index(base, key);
-    /* objects are references already */
-    if (v.tag == T_REF || (KIND(v) >= T_VEC && KIND(v) <= T_ENUM && !LAYERS(v) && v.tag != T_TUPLE && v.tag != T_ENUM)) return v;
+    if (v.tag == T_REF) return v; /* passed on */
     Ref *r = gc_new(sizeof(Ref), T_REF);
     r->h.flags = (uint8_t)kind;
     r->base = base;
@@ -1463,6 +1462,13 @@ dispatch:
         Value v = B;
         if (v.tag == T_STRUCT && v.st->type->transparent) A = v.st->f[0];
         else A = ref_get(v);
+        NEXT();
+    }
+    CASE(UNREF) {
+        if (B.tag == T_REF) {
+            Value v = ref_get(B);
+            if (KIND(v) >= T_VEC && KIND(v) <= T_ENUM && !LAYERS(v) && v.tag != T_TUPLE && v.tag != T_ENUM) A = v;
+        }
         NEXT();
     }
     CASE(SETREF) SAVE(); ref_set(A, B); NEXT();

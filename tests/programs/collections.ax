@@ -1,0 +1,36 @@
+use axstd.collections.{ Counter, Deque, Heap, LinkedList, OrderedMap, OrderedSet, Set }
+
+fn main()
+    let a = Set.new([1, 2, 3])
+    let b = Set.from([3, 4])
+    println(a | b, a & b, a - b, a ^ b, a == Set.new([3, 2, 1]), a.contains(2))
+    let mut s: Set(str) = Set.new()
+    println(s.insert("x"), s.insert("x"), s.len(), s)
+    for x in a do
+        print(x, "")
+    println()
+    let mut q = Deque.new([1, 2, 3])
+    q.push_front(0)
+    for i in 4..20 do
+        q.push_back(i)
+    println(q.pop_front(), q.pop_back(), q.len(), q[3], q)
+    let mut h = Heap.new([5, 3, 8, 1])
+    h.push(2)
+    println(h.pop(), h.pop(), h.pop(), h.len(), h)
+    let mut big = Heap.max_first([5, 3, 8, 1])
+    println(big.pop(), big.peek())
+    let mut l = LinkedList.new([1, 2, 3, 4])
+    l.push_front(0)
+    println(
+        l,
+        l.remove_if(x => x % 2 == 0),
+        l,
+        l.pop_back(),
+        l.pop_front(),
+        l.pop_front(),
+        l.pop_front(),
+    )
+    let c = Counter.new("mississippi".chars())
+    println(c.most_common(2), c.get("s"), c.total())
+    let m = OrderedMap(str, int).new()
+    println(m, OrderedSet.new([1, 1, 2]))

@@ -578,9 +578,10 @@ int chan_select(Value *ops, int n, Value *out, bool otherwise) {
             if (chan_send(op[1].chan, op[2])) return i;
             open = true;
         } else if (op[0].i == 2) {
-            if (!IS_INT(op[1])) vm_panic("a timeout must be a number of milliseconds");
+            if (!IS_INT(op[1]) && !IS_FLOAT(op[1])) vm_panic("a timeout must be a number of milliseconds");
+            double ns = (IS_FLOAT(op[1]) ? op[1].f : (double)op[1].i) * 1e6;
             op[0].i = 3;
-            op[1] = v_int(mono_now() + op[1].i * 1000000);
+            op[1] = v_int(mono_now() + (ns < 0 ? 0 : ns < 4e18 ? (int64_t)ns : INT64_MAX / 2));
         }
     }
     if (otherwise) return n;

@@ -1,0 +1,32 @@
+enum Status
+    Ok
+    Err(int)
+    Map
+    Range(int, int)
+    Vec
+
+fn text(s: Status) -> str
+    return match s do
+        case Ok then "fine"
+        case Err(n) then f"error {n}"
+        case Map then "map"
+        case Range(a, b) then f"{a}-{b}"
+        case Vec then "vec"
+
+fn result(r: int!str) -> str
+    return match r do
+        case Ok(x) then f"ok {x}"
+        case Err(e) then f"err {e}"
+
+fn main()
+    let m: Map(str, int) = { "a": 1 }
+    println(
+        text(Status.Ok),
+        text(Status.Err(3)),
+        text(Status.Map),
+        text(Status.Range(1, 2)),
+        text(Status.Vec),
+    )
+    println(result(Ok(1)), result(Err("x")), m)
+    let xs: Vec(int) = [1]
+    println(xs)

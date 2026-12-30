@@ -1,0 +1,65 @@
+use axstd.cli
+use axstd.cli.{ App }
+use axstd.log.{ Logger, LogLevel }
+use axstd.str
+
+fn main() -> int!str
+    let app = App.new(name: "greet", version: "1.0.0", about: "Says hello")
+        .arg("name", help: "Whom to greet")
+        .arg("rest", help: "More", many: true, required: false)
+        .option("times", short: "n", help: "How often", default: "1")
+        .option("mode", help: "How", values: ["a", "b"])
+        .option("inc", short: "I", many: true)
+        .flag("loud", short: "l", help: "In capital letters")
+        .flag("verbose", short: "v")
+    println(app.help())
+    let m = try app.parse_from([
+        "bob", "-n5", "-lvv", "x", "y", "-I", "a", "-Ib", "--mode=a", "--", "-z",
+    ])
+    println(
+        m.value("name"),
+        m.value("times"),
+        m.values("rest"),
+        m.flag("loud"),
+        m.count("verbose"),
+        m.values("inc"),
+        m.get("mode"),
+        m.value_as("times", int),
+    )
+    for args in [
+        [],
+        ["a", "--nope"],
+        ["a", "--lod"],
+        ["a", "--mode", "c"],
+        ["a", "--times"],
+        ["a", "-n", "1", "-n", "2"],
+        ["a", "--loud=1"],
+    ] do
+        println(app.parse_from(args).unwrap_err().lines()[0])
+    let git = App.new(name: "git", version: "2")
+        .command(App.new("commit", about: "Record").option("message", short: "m", required: true))
+        .command(App.new("push", about: "Send"))
+    println(git.help())
+    let g = try git.parse_from(["commit", "-m", "hi"])
+    let (name, sub) = g.command.unwrap()
+    println(name, sub.value("message"))
+    println(git.parse_from(["comit"]).unwrap_err())
+    println(git.parse_from(["commit"]).unwrap_err())
+    println(cli.style("x", "red"), "kitten".distance("sitting"))
+    let mut out = []
+    let log = Logger.new("shop")
+        .set_level(LogLevel.INFO)
+        .set_sink(r => out.push(r.to_string()[20..]))
+    log.debug("no")
+    log.info("yes")
+    log.with("user", 5).with("t", "a b").warn("w")
+    println(out)
+    println(
+        "the quick brown fox jumps".wrap(10),
+        "customerName HTTPServer x2Y".to_snake_case(),
+        "a_bc-de".to_pascal_case(),
+        "Foo bar".to_camel_case(),
+        "FooBar".to_kebab_case(),
+    )
+    println("    a\n      b\n    c".dedent(), "a\nb".indent("> "))
+    return Ok(0)

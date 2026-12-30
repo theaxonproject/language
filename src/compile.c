@@ -299,6 +299,18 @@ static void use_name(Captures *c, const Str *name, bool by_reference) {
 
 static void find_captures(Captures *c, Node *n);
 
+/* `*name = ...`, also as a part of a tuple */
+static void find_writes(Captures *c, const Node *target) {
+    if (target->kind == N_TUPLE)
+        for (int i = 0; i < target->n; i++) find_writes(c, target->list[i]);
+    if (target->kind != N_DEREF || target->a->kind != N_NAME) return;
+    for (int i = c->n - 1; i >= 0; i--) {
+        if (c->v[i].name != target->a->name) continue;
+        c->v[i].decl->flags |= NF_WRITTEN;
+        return;
+    }
+}
+
 static void captures_of_function(Captures *c, Node *fn) {
     int scope = c->n;
     Node *outer = c->block;
@@ -394,6 +406,7 @@ static void find_captures(Captures *c, Node *n) {
         break;
     }
     case N_CAST: case N_IS: find_captures(c, n->a); break;
+    case N_ASSIGN: find_writes(c, n->a); /* fallthrough */
     default:
         find_captures(c, n->a);
         find_captures(c, n->b);
@@ -2569,6 +2582,10 @@ static void function(Fn *f, Node *n) {
             patch(f, &given);
         }
         declare(f, param->name, r, param->flags & NF_MUT, false);
+        /* Without `*p = ...` it makes no difference whether `p` refers to a
+         * variable with an object or is that object, which is faster. */
+        if (param->a && is_reference(param->a) && !(param->flags & (NF_WRITTEN | NF_CELL)))
+            emit(f, OP_UNREF, 0, r, r, 0);
     }
     for (int i = 0; i < n->n; i++) {
         if (!(n->list[i]->flags & NF_CELL)) continue;

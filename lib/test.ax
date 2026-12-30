@@ -207,6 +207,7 @@ struct TestCase
     only: bool
     ## The time limit in milliseconds; 0 = none.
     timeout: int
+    panics: str?
 
 enum Outcome
     Passed
@@ -240,6 +241,7 @@ fn collect(module: any, path: str) -> Vec(TestCase)
             skip: none,
             only: false,
             timeout: 0,
+            panics: none,
         }
         let mut is_test = false
         for (attribute, args) in attributes do
@@ -254,6 +256,7 @@ fn collect(module: any, path: str) -> Vec(TestCase)
                 case "skip" then case_.skip = Some(args.first().unwrap_or("").to_string())
                 case "only" then case_.only = true
                 case "timeout" then case_.timeout = args.first().unwrap_or(0) as int
+                case "should_panic" then case_.panics = Some(args.first().unwrap_or("").to_string())
                 case _ then ()
         if is_test then found.push(case_)
         if name == "main" then main = Some((function, line))
@@ -268,6 +271,7 @@ fn collect(module: any, path: str) -> Vec(TestCase)
             skip: none,
             only: false,
             timeout: 0,
+            panics: none,
         }]
     if found.any(t => t.only) then
         for t in found do
@@ -292,6 +296,12 @@ fn _attempt(test: TestCase) -> Outcome
                 return Outcome.Failed(f"the test takes longer than {test.timeout} ms", "")
     else
         runtime.guard(work)
+    if let Some(expected) = test.panics then
+        return match result do
+            case Err(message) if message.contains(expected) then Outcome.Passed
+            case Err(message) then
+                Outcome.Failed(f"it panicked with \"{message}\" instead of \"{expected}\"", "")
+            case Ok(_) then Outcome.Failed("the test should panic, but it did not", "")
     return match result do
         case Err(message) then Outcome.Failed(message, _own_part(runtime.last_trace()))
         case Ok(Err(error)) then Outcome.Failed(f"returned Err({error})", "")
