@@ -570,7 +570,8 @@ struct Proposal
     import: str = ""
 
 const _ATTRIBUTES = [
-    "bench", "derive", "ignore", "property_test", "shared", "should_panic", "test", "transparent",
+    "bench", "derive", "only", "property_test", "shared", "should_panic", "skip", "test", "timeout",
+    "transparent",
 ]
 
 ## What could be meant by the word that ends at a position.

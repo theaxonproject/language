@@ -543,7 +543,7 @@ impl Checker
         self.finish_global(n, n.a)
 
     fn finish_global(mut self, n: Node, pattern: Node)
-        if pattern.kind == Kind.PBind then
+        if self.vars.contains_key(pattern.name) then
             if let Some(Decl.Variable(g)) = self.module.names.get(pattern.name) then
                 if same(g.node, n) then
                     g.of = settle(self.vars[pattern.name].of)
@@ -2615,7 +2615,7 @@ impl Checker
                 self.fail(
                     "E123",
                     _head(n),
-                    f"function `{f.label()}` can reach its end without returning a `{show(r)}`",
+                    f"function `{f.label()}` can reach its end without returning a value of type `{show(r)}`",
                     "add a `return` at the end, or make every branch return",
                 )
         if f.result is none then f.result = settle(result)
@@ -2872,6 +2872,7 @@ fn check_modules(mut modules: Vec(Module), record: bool = false) -> Report
 
 impl Checker
     fn check_module(mut self)
+        modules.core() # has the methods of the built-in types
         let m = self.module
         for n in m.tree.list do
             match n.kind do

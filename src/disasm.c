@@ -1,4 +1,4 @@
-/* disasm.c - shows bytecode as text (`axc disasm`). */
+/* disasm.c - shows bytecode as text (`axc disassemble`). */
 #include "axon.h"
 #include "code.h"
 

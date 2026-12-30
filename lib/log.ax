@@ -94,7 +94,7 @@ impl Logger
     fn use_file(mut self, path: str) -> Logger = self.set_sink(r => io.append_file(path, f"{r}\n"))
 
     ## A logger that adds a field to all of its messages.
-    fn with (self, name: str, value: any) -> Logger
+    fn with(self, name: str, value: any) -> Logger
         let mut fields = self.fields.clone()
         fields.insert(name, value)
         return Logger{ name: self.name, level: self.level, fields: fields, sink: self.sink }

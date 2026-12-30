@@ -217,7 +217,8 @@ impl Server
             return Err(f"`{name}` is not a name for a user")
         self.turn.lock()
         defer self.turn.unlock()
-        let token = crypto.random_token(32)
+        # with a prefix, it never looks like an option, and is recognized in texts
+        let token = "axon_" + crypto.random_token(32)
         let mut users = self._read("users.json", {})
         let old = users.get(name).unwrap_or({ "key": "" })
         users[name] = {
@@ -296,7 +297,7 @@ impl Server
                     if mine == 0 then break
                 if points > 0 then found.push((-points, index["name"], index))
         let results = found.sort_by_key(f => (f.0, f.1)).take(50).map(f =>
-            { "name": f.1, "latest": f.2 ["latest"], "description": f.2 ["description"] })
+            { "name": f.1, "latest": f.2["latest"], "description": f.2["description"] })
         return Response.json({ "results": results })
 
     fn _publish(mut self, req: Request) -> Response
@@ -390,11 +391,11 @@ fn _summarize(index: mut ref Map(str, any))
     let parsed = index["releases"].map(r => (Version.parse(r["version"]).unwrap(), r))
     let ordered = parsed.sort_by((a, b) => a.0.compare(b.0))
     index["releases"] = ordered.map(p => p.1)
-    index["versions"] = ordered.map(p => p.1 ["version"])
-    let usable = ordered.filter(p => not p.1 ["yanked"])
+    index["versions"] = ordered.map(p => p.1["version"])
+    let usable = ordered.filter(p => not p.1["yanked"])
     let latest = usable
         .filter(p => not p.0.is_prerelease())
         .last()
         .or(usable.last())
         .or(ordered.last())
-    index["latest"] = latest.unwrap().1 ["version"]
+    index["latest"] = latest.unwrap().1["version"]

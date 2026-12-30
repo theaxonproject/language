@@ -48,6 +48,9 @@ fn references() = _check("references")
 fn regex() = _check("regex")
 
 @test
+fn script() = _check("script")
+
+@test
 fn tasks() = _check("tasks")
 
 @test

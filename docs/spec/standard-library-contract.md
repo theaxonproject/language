@@ -1,163 +1,217 @@
-# AXON Standard Library Contract
+# AXON Standard Library
 
-The standard library is named `axstd` and is imported through top-level module
-aliases such as `Core`, `Io`, `Http`, and `Json`.
+The library is written in AXON, in [lib/](../../lib), and is part of the program
+`axon`. This page gives an overview. Every function is described where it is
+defined; `axbuild doc --std` makes web pages from that, the REPL shows it with
+`:doc json.parse`, and editors show it, too.
 
-Every public symbol must have doc comments, examples, error conditions, and
-cross-links in generated documentation. APIs that allocate, block, or perform
-I/O must say so explicitly.
+Its modules are called `axstd.name`; the short `use json` works as well.
 
-## Module Set
+| Module | Contents |
+|---|---|
+| **Basics** | |
+| `core` | what every program can use without `use`: `println`, `assert`, `Vec`, `Map`, `str`, … |
+| `collections` | `Set`, `Deque`, `Heap`, `LinkedList`, `Counter` |
+| `math` | `sin`, `sqrt`, `gcd`, `factorial`, `mean`, `PI`, … |
+| `random` | random numbers, choices, and orders |
+| `str` | `StringBuilder` for long texts |
+| `regex` | regular expressions whose time grows only in proportion to the text |
+| `time` | `Duration`, `Instant`, `DateTime` with reading and writing of dates |
+| **System** | |
+| `io` | files, directories, paths, standard streams, buffers, temporary files |
+| `process` | arguments, environment, other programs |
+| `watch` | finding out when files change |
+| `ffi`, `runtime`, `reflect` | functions in C, the interpreter itself, types at run time |
+| **Network** | |
+| `net` | TCP, TLS, UDP |
+| `http` | client, server, and router |
+| `url` | addresses and their parts |
+| **Data** | |
+| `json`, `toml`, `yaml`, `csv`, `msgpack` | reading and writing these formats |
+| `serde` | the rules for converting structs and enums, and how to change them |
+| `html`, `markdown` | texts for web pages |
+| `gzip`, `tar` | compressed data and archives |
+| `crypto`, `ed25519` | checksums, HMAC, PBKDF2, random bytes, Base64, signatures |
+| `semver` | versions and requirements |
+| **Tasks** | |
+| `task` | `join_all`, `parallel_map`, `with_timeout` |
+| `sync` | `Mutex`, `RwLock`, `Semaphore`, `WaitGroup`, `Lazy`, `AtomicInt`, `Arc` |
+| `concurrency` | all of these in one module |
+| **Programs** | |
+| `cli` | arguments, options, help texts, colors, questions |
+| `readline` | lines from a terminal with editing and history |
+| `log` | messages with levels |
+| `test`, `proptest` | expectations, and tests with random data |
 
-AXON 1.0 includes:
+## Rules
 
-- `axstd.core`
-- `axstd.str`
-- `axstd.collections`
-- `axstd.io`
-- `axstd.net`
-- `axstd.http`
-- `axstd.json`
-- `axstd.watch`
-- `axstd.process`
-- `axstd.time`
-- `axstd.math`
-- `axstd.crypto`
-- `axstd.regex`
-- `axstd.cli`
-- `axstd.log`
-- `axstd.test`
-- `axstd.serde`
-- `axstd.proptest`
+- What can fail for reasons outside of the program returns `T!E`. Files and the
+  network use `IoError`, whose `kind` tells what happened, such as `"not_found"`;
+  most others use a text. What can be missing is `T?`. Panics are for mistakes in
+  the calling program.
+- Functions that change something say so with `mut self` or `mut ref`; all others
+  return new values: `v.sort()` returns a sorted list and leaves `v` as it is.
+- Waiting stops only the task that waits.
+- Texts are UTF-8, and `Vec(uint8)` is data. Functions that write accept both.
 
-## Error Policy
+## Files
 
-Stdlib fallibility is represented with `T!E`. Panics are reserved for violated
-preconditions that would indicate a programming error, such as indexing through
-an explicitly unchecked API with an invalid index in debug builds.
-
-## Naming Policy
-
-Types use `PascalCase`, functions and methods use `snake_case`, and constants
-use `SCREAMING_SNAKE_CASE`.
-
-## Core Required Surface
+`io` has functions for whole files, and `File` for parts of them.
 
 ```axon
-fn panic(msg: str) -> never
-fn assert(cond: bool, msg: str)
-fn assert_eq(T)(a: T, b: T) where T: Eq + Debug
-fn print(args: ...any)
-fn println(args: ...any)
-fn eprint(args: ...any)
-fn eprintln(args: ...any)
-fn read_line() -> Option(str)
-fn type_name(T)() -> str
-fn size_of(T)() -> uint
-fn todo(msg: str) -> never
-fn unreachable() -> never
-fn unimplemented() -> never
+use axstd.io
+use axstd.io.{ BufReader, File, Path }
+
+fn main() -> void!io.IoError
+    try io.write_file("poem.txt", "roses\nviolets\n")
+    try io.append_file("poem.txt", "sugar\n")
+    with file = File.open("poem.txt") do
+        for line in BufReader.new(file).lines() do println(line)
+    println(try io.list_dir("."), Path.new("a/poem.txt").stem())
+    if let Err(e) = io.read_file("missing.txt") then println(e.kind)
+    try io.remove_file("poem.txt")
+    return Ok(())
 ```
 
-`read_line()` flushes stdout, then blocks for one line from standard input.
-It allocates a string and returns `Some(text)` without the LF or CRLF line
-ending. A blank line is `Some("")`; EOF before any characters is `None`.
-An unterminated final line is returned before EOF. I/O failure panics.
-Both native programs and the interpreter implement this function.
-
-```axon
-print("Name: ")
-if let Some(name) = read_line() then
-    println(f"Hello, {name}")
+```output
+roses
+violets
+sugar
+[main.ax, poem.txt] poem
+not_found
 ```
 
-## Collection Required Types
+## Data formats
 
-The collections module must provide:
-
-- `Vec(T)`
-- `Map(K, V)`
-- `OrderedMap(K, V)`
-- `Set(T)`
-- `OrderedSet(T)`
-- `Deque(T)`
-- `Heap(T)`
-- `LinkedList(T)`
-
-`Vec(T)` must include `push`, `pop`, `insert`, `remove`, `get`, `get_mut`,
-`len`, `is_empty`, `clear`, `contains`, `iter`, `map`, `filter`, `fold`, `sort`,
-`sort_by`, `reverse`, `dedup`, `extend`, `slice`, `first`, `last`, `windows`,
-and `chunks`.
-
-The 1.2 implementation provides all of these, in both the interpreter and
-native executables, plus `any`, `all`, `count`, `find`, `position`,
-`for_each`, `index_of`, `take`, `skip`, `enumerate`, `zip`, `min`, `max`,
-`sum`, `join`, and `clone`. Methods that take a closure (`map`, `filter`,
-`fold`, `sort_by`, ...) accept `x => ...`, `(a, b) => ...`, or a named
-function. `sort` and `sort_by` are stable. Mutating methods require a
-`let mut` binding.
-
-`Map(K, V)` provides `get`, `insert`, `remove`, `contains_key`, `keys`,
-`values`, `entries`, `clear`, `len`, and `is_empty`, preserves insertion order,
-and iterates as `(key, value)` tuples: `for (k, v) in map do`.
-
-`Option(T)` provides `is_some`, `is_none`, `unwrap`, `expect`, `unwrap_or`,
-`unwrap_or_else`, `map`, `and_then`, `filter`, `or`, and `ok_or`.
-`Result(T, E)` provides `is_ok`, `is_err`, `unwrap`, `expect`, `unwrap_err`,
-`unwrap_or`, `unwrap_or_else`, `ok`, `err`, `map`, `map_err`, and `and_then`.
-
-`str` provides `len` (bytes), `is_empty`, `chars`, `bytes`, `lines`,
-`split`, `split_once`, `trim`, `trim_start`, `trim_end`, `to_upper`,
-`to_lower`, `contains`, `starts_with`, `ends_with`, `strip_prefix`,
-`strip_suffix`, `find`, `replace`, `repeat`, `compare`, `slice`, and
-`parse(T)`.
-
-## Process Required Surface
+All formats work in the same way: `parse` returns maps, lists, and simple values,
+`parse_as(T)` structs and enums, and `stringify` turns them back into text.
 
 ```axon
-fn Process.args() -> Vec(str)          ## program arguments, without the program name
-fn Process.env(name: str) -> str?      ## an environment variable
-fn Process.exit(code: int) -> never    ## flush stdout and exit with `code`
+use axstd.json
+use axstd.toml
+
+@derive(Json)
+struct Server
+    name: str
+    port: uint16 = 80
+    tags: Vec(str) = []
+
+fn main() -> void!str
+    let s: Server = try json.parse_as(Server)("{\"name\": \"web\", \"tags\": [\"a\"]}")
+    println(s.port, json.stringify(s))
+    let settings = try toml.parse("[server]\nname = \"db\"\n")
+    println(settings["server"]["name"])
+    println(json.parse_as(Server)("{\"port\": 80}"))
+    println(json.parse("{\"a\": }"))
+    return Ok(())
 ```
 
-## I/O Required Types
+```output
+80 {"name":"web","port":80,"tags":["a"]}
+db
+Err(invalid json: missing field `name`)
+Err(invalid json: expected a value, but found `}` at line 1, column 7)
+```
 
-The I/O module must provide `File`, `Dir`, `Path`, `Stdin`, `Stdout`, `Stderr`,
-`BufReader(T)`, `BufWriter(T)`, `TempDir`, `TempFile`, and the traits `Reader`,
-`Writer`, `Seeker`, and `Closer`.
-
-## Networking and HTTP
-
-Networking APIs are async under the task scheduler while exposing direct-looking
-AXON calls. Blocking the OS thread is forbidden in scheduler-managed tasks.
-
-HTTP includes `HttpClient`, `Request`, `Response`, `Headers`, `StatusCode`,
-`HttpServer`, `Router`, and middleware. TLS is part of the standard
-distribution.
-
-## Serialization
-
-`axstd.serde` defines `Serialize` and `Deserialize` traits. JSON, TOML, YAML,
-CSV, and MessagePack are required formats. `@derive(Serialize, Deserialize)` and
-`@derive(Json)` generate implementations during semantic analysis.
-
-## Testing
-
-`axstd.test` provides `@test`, `@bench`, `expect`, `@skip`, `@only`, and
-`@timeout`. Examples in documentation are compiled and run as tests.
-
-The 1.2 toolchain implements `@test` and `@skip`: `axc test [paths]` and
-`axbuild test` run every `@test` function. A test passes when it returns
-normally (or returns `Ok`) and fails on a panic, a failed assertion, or an
-`Err` result.
+## Network
 
 ```axon
+use axstd.http.{ HttpClient, HttpServer, Request, Response, Router }
+
+fn main() -> void!any
+    let router = Router.new()
+        .get("/hello/:name", req => Response.text(f"Hello, {req.param("name")}!"))
+        .post("/sum", req =>
+            let numbers = try req.json()
+            { "sum": numbers.sum() })
+    let server = try HttpServer.new(router).bind("127.0.0.1:0").start()
+    let address = f"http://{server.local_addr()}"
+
+    let client = HttpClient.new()
+    println((try client.get(address + "/hello/Zoe")).body)
+    let answer = try client.send(Request.new("POST", address + "/sum").with_json([1, 2, 3]))
+    println(answer.status, try answer.json())
+    println((try client.get(address + "/nothing")).status)
+    server.stop()
+    return Ok(())
+```
+
+```output
+Hello, Zoe!
+200 {sum: 6}
+404
+```
+
+Encrypted connections use the OpenSSL library (version 1.1 or 3) of the system,
+and its list of trusted authorities. Without it, only addresses that start with
+`https://` do not work.
+
+## Programs
+
+```axon
+use axstd.process.{ Command }
+
+fn main() -> void!any
+    let program = if Process.platform() == "windows" then
+        Command.shell("echo hello")
+    else
+        Command.new("echo").arg("hello")
+    let out = try program.output()
+    println(out.status, out.stdout.trim())
+    return Ok(())
+```
+
+```output
+0 hello
+```
+
+`Command.new` starts a program with exactly these arguments, without a shell, so
+spaces and quotes in them are harmless. `Command.shell` is for lines that need
+one. `spawn` returns while the program is running, with pipes to talk to it.
+
+## Command lines
+
+```axon
+use axstd.cli.{ App }
+
+let app = App.new(name: "greet", version: "1.0", about: "Says hello")
+    .arg("name", help: "Whom to greet")
+    .option("times", short: "n", help: "How often", default: "1")
+    .flag("loud", short: "l", help: "In capital letters")
+
+let m = app.parse_from(["Zoe", "-n", "2", "--loud"]).unwrap()
+for _i in 0..m.value_as("times", int).unwrap() do
+    let text = f"Hello, {m.value("name").unwrap()}!"
+    println(if m.flag("loud") then text.to_upper() else text)
+if let Err(message) = app.parse_from(["--lout"]) then println(message.lines()[0])
+```
+
+```output
+HELLO, ZOE!
+HELLO, ZOE!
+there is no option `--lout`; did you mean `--loud`?
+```
+
+## Tests
+
+`assert_eq(a, b)` shows both values if they are different. `expect` reads like a
+sentence and explains more. Property tests look for an example that breaks a
+rule, and make it as simple as possible.
+
+```axon
+use axstd.proptest
+use axstd.test.{ expect }
+
 @test
-fn parses_numbers() -> int!str
-    let n = try "42".parse(int)
-    assert_eq(n, 42)
-    return Ok(n)
-```
+fn words()
+    expect("a b c".split()).to_have_len(3)
+    expect("hello").not().to_contain("z")
+    expect(() => [1][5]).to_panic("out of range")
 
-`axstd.proptest` provides `@property_test`, shrinking, custom generators through
-`Generate`, and stateful model testing.
+@property_test
+fn reversing_twice_changes_nothing(items: Vec(int))
+    assert_eq(items.reverse().reverse(), items)
+
+fn main()
+    println(proptest.check((n: int) => assert(n < 100)))
+```

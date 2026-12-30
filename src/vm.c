@@ -849,6 +849,7 @@ static Value make_ref(int kind, Value base, Value key) {
     Value v;
     if (kind == REF_CELL) v = base.cell->v;
     else if (kind == REF_FIELD) v = base.st->f[key.i];
+    else if (kind == REF_GLOBAL) v = decl_value(base.decl);
     else v = value_index(base, key);
     if (v.tag == T_REF) return v; /* passed on */
     Ref *r = gc_new(sizeof(Ref), T_REF);
@@ -1449,6 +1450,7 @@ dispatch:
     }
     CASE(MKREF) SAVE(); A = make_ref(REF_CELL, B, v_void()); NEXT();
     CASE(MKREFU) SAVE(); A = make_ref(REF_CELL, fr->cl->up[I.b], v_void()); NEXT();
+    CASE(MKREFG) SAVE(); A = make_ref(REF_GLOBAL, K[I.imm], v_void()); NEXT();
     CASE(MKREFI) SAVE(); A = make_ref(REF_INDEX, B, C); NEXT();
     CASE(MKREFF) {
         SAVE();

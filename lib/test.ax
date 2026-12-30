@@ -43,7 +43,7 @@ fn show(value: any) -> str
 
 impl Expectation
     ## Turns the check that follows around: `expect(x).not().to_be(3)`.
-    fn not (self) -> Expectation = Expectation{ value: self.value, negated: not self.negated }
+    fn not(self) -> Expectation = Expectation{ value: self.value, negated: not self.negated }
 
     fn check(self, holds: bool, what: str)
         if holds == self.negated then

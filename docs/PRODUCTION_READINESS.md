@@ -1,106 +1,66 @@
-# AXON Production Readiness
+# State of AXON
 
-AXON 1.2 ships a working compiler toolchain. This document defines what the
-implementation guarantees and the gates release artifacts must satisfy.
+What works, how that is tested, and what the limits are.
 
-## Implementation
+## What is tested
 
-The compiler in `tools/axonc/` is a real, staged pipeline:
+`make test` runs over 200 tests, all written in AXON:
 
-- **Lexer** (`lexer.py`): character-level scanner with significant indentation
-  (`INDENT`/`DEDENT` tokens), full literal/operator/keyword coverage, source
-  spans, and line-continuation rules (brackets, trailing `\`, leading-`.`
-  method chains).
-- **Parser** (`parser.py`): recursive-descent parser producing a typed AST
-  (`ast.py`), using precedence climbing for expressions.
-- **Semantic analyzer** (`checker.py`): name resolution (unknown-symbol
-  detection), duplicate-definition detection, struct-field validation, with
-  stable error codes and precise spans.
-- **Type checker** (`typecheck.py`): bidirectional local type inference that
-  reports type mismatches, arity errors, unknown fields and methods,
-  non-exhaustive matches, invalid and missing returns, mutation of immutable
-  bindings, `catch` fall-through, stray loop control, and missing trait
-  methods before any code runs.
-- **Interpreter** (`interp.py` + `stdlib.py`): a tree-walking evaluator that
-  executes the full implemented language surface, used by `axc run --interpret`, `axbuild
-  run/test`, and the REPL.
-- **Native backend** (`cbackend.py` + `runtime.c`): lowers the statically-typed
-  core of the AST to portable C11 and invokes the host C compiler to produce a
-  genuine machine-code executable with no interpreter dependency.
+- the language: every kind of statement, pattern, and type, and what programs print,
+- the type checker: what it has to find, and what it must not complain about; and
+  the standard library and all tools have to pass it themselves,
+- the standard library, for example compression together with the program `gzip`, signatures
+  against published examples, and HTTP, TCP, and TLS with real connections,
+- the tools from the outside, as programs: projects are created, built, and run,
+  packages are published to a registry and installed from it, and an editor talks to
+  the language server,
+- all examples, and all programs in the documentation with what they print.
 
-## Toolchain surface
+[ci.yml](../.github/workflows/ci.yml) runs them for each change on Linux (x86-64 and
+ARM64, with gcc and clang), Alpine Linux, macOS, and Windows, and once more with the
+checks of the compiler for wrong memory accesses and undefined behavior.
 
-- `axc check`, `axc run` (native execution), `axc run --interpret` (explicit
-  interpreter execution), `axc compile` (native, with portable fallback),
-  `axc test` (runs `@test` functions).
-- `axbuild new/check/build/run/test/fmt/lint/clean/doc/cross`.
-- `axfmt` (idempotent formatter), `axlint` (style + semantic diagnostics).
-- `axpkg`, `axup`, `axls` (JSON-RPC language server), `axrepl`.
+For version 2.0, the tests were also run while the memory was collected at every
+opportunity, which reveals values that the collector does not know about.
 
-## Native vs portable artifacts
+## What can be relied on
 
-`axc run [--release] FILE [args...]` compiles to a temporary native executable,
-runs it with the caller's working directory and standard streams, propagates
-its exit status, and cleans up the executable. All semantic and compilation
-errors stop execution. Unsupported native features report E800 and suggest
-`axc run --interpret FILE [args...]`; there is no automatic fallback in `run`.
-Options precede FILE; subsequent arguments are forwarded to the executable.
+- A program in AXON cannot damage memory, whatever it does, as long as it does not call
+  functions in C with wrong declarations. Mistakes at run time are panics with a trace.
+- Codes of errors and warnings keep their meaning.
+- Programs that run with a version keep running with later versions that have the same
+  first number. Names that start with `_`, and the modules in `lib/axon/`, are not
+  included; they can change at any time.
 
-`axc compile` and `axbuild build` first attempt native compilation through the C
-backend. If the program uses a construct the native backend does not yet cover,
-the toolchain emits a portable self-contained artifact (bundling the compiler
-and running through the interpreter) and reports on stderr which path it took.
-This keeps `compile` total while the native backend's coverage grows.
+## Limits
 
-## Release Gates
+- **Speed**: AXON interprets bytecode. Computations take far longer than in compiled
+  languages. The README has numbers.
+- **One processor**: tasks do not compute at the same time. Programs can start other
+  processes for that.
+- **Compiled programs** contain the source code. On macOS, they cannot be signed again
+  after they have been made, which `codesign` would need for passing them on.
+- **Functions in C** cannot take or return structs, and cannot call back into AXON. If a
+  function in C waits, the whole program waits.
+- **TLS** needs the OpenSSL library on the system.
+- **HTTP** means HTTP/1.1; there is no HTTP/2 and no WebSocket.
+- **Dates** know differences from UTC, but no time zones by name except that of the system.
+- **Regular expressions** have no back references and no looking ahead.
+- **Windows**: symbolic links can be made and followed, but `io.read_link` is not
+  available, and the watcher looks for changes in intervals on all systems.
+- **A public registry** for packages does not exist yet. `axpkg` works with your own
+  registries, git repositories, and directories.
 
-1. `python3 -m unittest discover -s tests` passes.
-2. `axc check examples/01..10` passes on staged distributions.
-3. `axfmt --check examples` passes (idempotent).
-4. `axlint examples/01..10` passes.
-5. Staging (`packaging/stage-dist.sh`) includes `tools/axon_tool.py`, the full
-   `tools/axonc/` package, and executable wrappers for every tool.
-6. `axc compile examples/01_hello.ax` produces a binary whose magic bytes are
-   ELF or Mach-O (a real native executable), and it runs outside the source
-   tree.
-7. The native fibonacci and struct/trait examples compile and run.
-8. `axc check examples/12_inventory.ax examples/13_testing.ax` passes and both
-   compile natively with output identical to the interpreter.
-9. `axc test examples/13_testing.ax` passes.
+## Security
 
-## Native backend coverage
+Text from outside is data in all functions of the library: `Command.new` starts
+programs without a shell, `tar.extract` never writes outside of its directory, and
+regular expressions cannot be made to take endless time. `crypto.constant_time_eq`
+compares secrets, and `axlint` points out frequent mistakes (W060 to W065).
 
-Compiled natively today: functions/recursion, generic functions
-(monomorphized), closures and function values, scalar types (`int`/`uint`
-family, `float`, `bool`, `str`), tuples, structs with methods, traits with
-default methods (static dispatch), enums (C-style and tagged unions with
-payloads), `match` lowering (literal/variant/tuple/wildcard/or-patterns,
-bindings, guards, runtime non-exhaustiveness panic), `if let`, `let`/`for`
-destructuring, the `Option`/`Result` ABI with `try`/`?` propagation, inline
-and block `catch` handlers, and the combinator methods, monomorphized `Vec(T)`
-and `Map(str, V)` with their full method sets (including the higher-order
-ones), block-scoped `defer`, optional chaining, pipelines, global constants,
-the string method library, numeric methods and checked casts, file I/O
-(`File.open/read/write/exists`), `Process.args/env/exit`,
-`if`/`for`/`while`/`loop`, `and`/`or`/`not`, overflow-checked
-arithmetic/comparison/bitwise operators, f-strings (with recursive value
-formatting for structs, enums, tuples, options, results, vectors, and maps),
-and core I/O + assert + panic intrinsics. Operands are evaluated left to
-right, as in the interpreter.
+The hash functions, HMAC, PBKDF2, and Ed25519 are implementations of our own that pass the
+published test values. They have not been reviewed by others, and Ed25519, which is
+written in AXON, does not take the same time for all keys: do not sign with it where
+others can measure how long it takes.
 
-Native/interpreter parity is enforced by `tests/test_native_backend.py`, which
-compiles each feature program natively AND runs it under the interpreter,
-asserting byte-identical output.
-
-In progress for the native backend (works in the interpreter today): generic
-structs/enums, closures that capture mutable variables, tasks/channels, and
-the networked/JSON/CLI standard library. Each lands behind the same public
-toolchain contract: stable error codes, stable spans, and identical observable
-behavior between `axc run --interpret` and a compiled binary. See `docs/ROADMAP.md` for
-the full plan.
-
-## Compatibility Policy
-
-Any syntax accepted by `axfmt`, `axlint`, `axc`, and `axbuild` has identical
-meaning across those tools. Diagnostics keep stable error codes (see
-`tools/axonc/errors.py`) and source spans.
+Please report problems with security privately to the maintainers.

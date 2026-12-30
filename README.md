@@ -1,151 +1,155 @@
 # AXON
 
-Fast to write. Fast to run. Fast to ship.
-
-AXON is a statically typed, compiled, general-purpose programming language with a
-native toolchain: a real compiler (lexer → parser → semantic analyzer →
-code generation), a tree-walking interpreter for fast iteration, a native
-backend that emits genuine machine-code executables, a deterministic formatter,
-a linter, a build system, a package-manager front end, a language server, and a
-REPL.
-
-This repository contains the AXON language specification **and** a working
-production toolchain implementation in `tools/axonc/`.
-
-## Architecture
-
-The compiler is a clean, dependency-free pipeline (standard-library Python only):
-
-| Stage | Module | Responsibility |
-| --- | --- | --- |
-| Lexer | `tools/axonc/lexer.py` | Character-level scanner with significant indentation (`INDENT`/`DEDENT`) and source spans |
-| Parser | `tools/axonc/parser.py` | Recursive-descent parser producing a typed AST (`tools/axonc/ast.py`) |
-| Analyzer | `tools/axonc/checker.py` | Name resolution, duplicate detection, struct-field validation, stable error codes |
-| Type checker | `tools/axonc/typecheck.py` | Bidirectional local inference; type mismatches, arity, unknown fields/methods, match exhaustiveness, missing returns, mutability |
-| Interpreter | `tools/axonc/interp.py` | Executes the full language for `axc run --interpret` and the REPL |
-| Native backend | `tools/axonc/cbackend.py` + `runtime.c` | Lowers the compiled core to C11 and invokes the host C compiler to produce a native binary |
-
-`axc compile` prefers the native backend (a real, standalone machine-code
-executable). Programs that use language features the native backend does not yet
-cover fall back to a portable self-contained artifact that runs through the
-interpreter; the toolchain tells you which path was taken.
-
-## Quick Start
-
-```sh
-# pick the distribution for your platform (or call tools/axon_tool.py directly)
-AXC=dist/aarch64-unknown-linux-gnu/bin/axc
-
-# type-check (catches type errors, missing match cases, missing returns, ...)
-$AXC check examples/*.ax
-
-# run the @test functions in a file (or every test in the current project)
-$AXC test examples/13_testing.ax
-
-# compile to a temporary native executable and run it
-$AXC run examples/03_fibonacci.ax
-
-# optimize before running (options go before the source file)
-$AXC run --release examples/03_fibonacci.ax
-
-# explicitly use the interpreter for features outside the native backend
-$AXC run --interpret examples/03_fibonacci.ax
-
-# compile to a native executable (requires a C compiler: cc/gcc/clang)
-$AXC compile examples/03_fibonacci.ax -o fib
-./fib                       # genuine ELF/Mach-O binary, no runtime dependency
-
-# scaffold and build a project
-dist/aarch64-unknown-linux-gnu/bin/axbuild new hello
-cd hello
-../dist/aarch64-unknown-linux-gnu/bin/axbuild run
-```
-
-`axc run [--release] FILE [args...]` requires a host C compiler and executes
-native code. It preserves the current directory, standard input/output/error,
-and the program's exit status, then removes the temporary executable. Arguments
-after `FILE` are passed unchanged to the executable. The native backend does
-not yet implement the `Cli` module; programs using it require `--interpret`.
-Native compilation errors stop execution; `run` never silently falls back to
-the interpreter. Use `axc run --interpret FILE [args...]` explicitly when needed.
-`axbuild run/test` and the REPL continue to use the interpreter.
-
-## Implemented language surface
-
-Natively compiled today: functions and recursion, generic functions
-(monomorphized per call site), closures (`x => ...`, `(a, b) => ...`,
-`fn(x: int) -> int = ...`) and named functions as values, the scalar types
-(`int`/`uint` family, `float`, `bool`, `str`), tuples and `let`/`for`/`match`
-destructuring, structs with methods, traits with default methods (static
-dispatch), enums — both C-style and with payloads (tagged unions), `match`
-with literal/variant/tuple/or-patterns and guards, `if let`, `Option`/`Result`
-with `try`/`?` propagation, `catch` handlers and the combinator set
-(`map`/`and_then`/`map_err`/`unwrap_or_else`/...), `Vec` and `Map(str, V)`
-collections (monomorphized, with higher-order methods such as
-`map`/`filter`/`fold`/`sort_by`/`any`/`find`/`windows`/`chunks`), block-scoped
-`defer`, optional chaining (`?.`), pipelines (`|>`), global constants, the
-string method library, numeric methods and checked casts, file I/O,
-`Process.args/env/exit`, `if`/`for`/`while`/`loop` control flow, inclusive
-and exclusive ranges, f-strings, and the core I/O, assert, and panic
-intrinsics. Integer arithmetic is overflow-checked (panics in debug builds,
-wraps with `--release`). Compiled binaries and `axc run --interpret` produce
-identical output — that parity is enforced by the test suite.
-
-Available through the interpreter (and the portable artifact): the above plus
-generic structs, structured-concurrency syntax, and the networked standard
-library (JSON, HTTP client, CLI, TCP).
-
-### Static checking
-
-`axc check` type-checks a program before anything runs. For example:
-
-```text
-error[E112]: non-exhaustive match
-   = non-exhaustive match: `Blue` not covered
-  --> paint.ax:12:5
-   = help: add the missing cases or a catch-all `case _ then ...` arm
-```
-
-It reports type mismatches (E110), wrong argument counts (E111), unknown
-fields and methods (E103/E104), non-exhaustive matches (E112), invalid and
-missing returns (E121/E123), mutation of immutable bindings (E122), `catch`
-blocks that fall through (E124), stray `break`/`continue` (E125), and missing
-trait methods (E126). `axlint` adds warnings for unused variables (W020) and
-unreachable code (W021).
-
-### Testing
+AXON is a programming language with the comfort of a scripting language and a type
+checker that finds mistakes before a program runs. One small program contains
+everything: the interpreter, the standard library, and all tools.
 
 ```axon
-@test
-fn adds()
-    assert_eq(1 + 1, 2)
+use axstd.json
+
+@derive(Json)
+struct City
+    name: str
+    people: int
+    river: str?
+
+const DATA = """[
+    {"name": "Hamburg", "people": 1910000, "river": "Elbe"},
+    {"name": "Berlin", "people": 3769000, "river": "Spree"},
+    {"name": "Bielefeld", "people": 334000}
+]"""
+
+fn load(text: str) -> Vec(City)!str
+    return json.parse_as(Vec(City))(text)
+
+fn main() -> void!str
+    let cities = try load(DATA)
+    for c in cities.sort_by_key(c => -c.people) do
+        let place = match c.river do
+            case Some(river) then f"on the {river}"
+            case None then "without a large river"
+        println(f"{c.name:<10} {c.people:>10,}  {place}")
+    return Ok(())
 ```
 
-`axc test` (or `axbuild test` in a project) runs every `@test` function and
-reports each result; `@skip` marks a test as ignored.
+```output
+Berlin      3,769,000  on the Spree
+Hamburg     1,910,000  on the Elbe
+Bielefeld     334,000  without a large river
+```
 
-See [docs/PRODUCTION_READINESS.md](docs/PRODUCTION_READINESS.md) for the exact
-release gates and what is in-progress, and
-[docs/spec/language-reference.md](docs/spec/language-reference.md) for the
-normative language definition.
+AXON is built like CPython: **the interpreter is written in C, and everything
+else in AXON itself** — the standard library, the type checker, the formatter, the
+linter, the build tool, the package manager, the language server, and the tests.
 
-## Repository Layout
+## Getting started
 
-- `tools/axonc/` — the AXON compiler (lexer, parser, analyzer, interpreter, C backend)
-- `tools/axon_tool.py` — multi-call toolchain entry point
-- `docs/spec/` — language specification, grammar, and type-system contract
-- `examples/` — canonical AXON programs (`01`–`10`, `12`, and `13` run today; `11` is the aspirational full-stdlib showcase)
-- `tests/` — lexer, parser, checker, interpreter, native-backend, and command tests
-- `dist/` — staged per-target distributions wrapping the shared implementation
-- `packaging/` — installer and package metadata
-
-## Testing
+Building needs a C compiler and `make`, and takes less than a minute:
 
 ```sh
-python3 -m unittest discover -s tests -v
+git clone https://github.com/theaxonproject/language axon
+cd axon
+make
+sudo make install          # or: make install PREFIX=~/.local
 ```
 
-## Version
+Try it:
 
-AXON is versioned as `1.2.0` under the MIT License. See
-[CHANGELOG.md](CHANGELOG.md) for what changed.
+```sh
+axon                                 # an interactive session
+axon examples/01_hello.ax            # run a program
+axc -e 'println((1..=10).sum())'     # run a line
+
+axbuild new hello                    # make a project
+cd hello
+axbuild run
+axbuild test
+```
+
+## What is in it
+
+- **A language** with type inference, options and results instead of null and
+  exceptions, pattern matching that must cover every case, closures, traits, type
+  parameters, tasks, and channels. Types can be left out in most places.
+- **A type checker** whose messages show the place, explain the problem, and
+  suggest what was probably meant.
+- **A standard library** with files, processes, HTTP client and server, TLS, JSON,
+  TOML, YAML, CSV, regular expressions, dates, compression, cryptography, command
+  lines, logging, and tests with random data.
+- **Tools** for everything around it:
+
+| | |
+|---|---|
+| `axc` | runs, checks, tests, and compiles programs to single files |
+| `axrepl` | interactive session with completion and documentation |
+| `axbuild` | projects: new, run, test, build, documentation |
+| `axpkg` | packages: dependencies, lock file, signatures, registries |
+| `axfmt` | formats programs |
+| `axlint` | reviews programs, and repairs some findings |
+| `axls` | language server for editors |
+| `axup` | installs and updates versions of AXON |
+
+## Learning more
+
+- [Language reference](docs/spec/language-reference.md) and
+  [grammar](docs/spec/grammar.ebnf)
+- [Standard library](docs/spec/standard-library-contract.md); `axbuild doc --std`
+  makes web pages with all functions
+- [Tools](docs/spec/toolchain-contract.md)
+- [Examples](docs/spec/canonical-examples.md), from "Hello, World!" to a web
+  service
+- [Errors and warnings](docs/errors.md)
+- [How it works inside](docs/ARCHITECTURE.md), and
+  [why it is like this](docs/spec/design-decisions.md)
+
+## What to expect
+
+**Speed.** AXON is an interpreter: it runs bytecode, and has no compiler to machine
+code. In four small programs, it needed between a fifth and four fifths of the time
+of CPython 3.13 on the same computer (Linux, x86-64):
+
+| | AXON | CPython |
+|---|---:|---:|
+| recursive calls, `fib(32)` | 97 ms | 193 ms |
+| 50 million turns of a loop | 328 ms | 1687 ms |
+| building and walking trees of objects | 73 ms | 229 ms |
+| texts, maps, sorting | 206 ms | 244 ms |
+| start of an empty program | 14 ms | 12 ms |
+
+Where Python uses libraries written in C, it is faster: reading JSON takes AXON
+about five times as long.
+
+**Compiled programs** made with `axc compile` are single files that run without
+AXON being installed. They contain the interpreter and the source code of the
+program, so they are not faster, and others can read the code.
+
+**Tasks** take turns on one processor. They are made for programs that wait for
+many things; computing on several processors needs several processes.
+
+[PRODUCTION_READINESS.md](docs/PRODUCTION_READINESS.md) describes how AXON is
+tested, on which systems, and what its limits are.
+
+## Working on AXON
+
+```text
+src/          the interpreter, in C
+lib/          the standard library, in AXON
+lib/axon/     type checker, formatter, linter, and other parts of the tools
+tools/        the tools themselves
+tests/        the tests
+examples/     programs that show the language
+packaging/    archives and packages for distributions
+docs/         documentation
+```
+
+```sh
+make test                            # all tests, takes a few seconds
+build/bin/axc test tests/core_test.ax
+make dist                            # an archive for others
+```
+
+Changes in `lib/` and `tools/` need a new `make`, since they are part of the
+program. [ARCHITECTURE.md](docs/ARCHITECTURE.md) explains where to find what.
+
+AXON is available under the [MIT License](LICENSE).
+[CHANGELOG.md](CHANGELOG.md) lists what has changed.

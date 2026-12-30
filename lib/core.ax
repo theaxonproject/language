@@ -341,7 +341,7 @@ impl[T] Option(T)
     fn filter(self, f: fn(T) -> bool) -> T? =
         if self is not none and f(self.unwrap()) then self else none
 
-    fn or (self, other: T?) -> T? = if self is none then other else self
+    fn or(self, other: T?) -> T? = if self is none then other else self
 
     fn or_else(self, f: fn() -> T?) -> T? = if self is none then f() else self
 

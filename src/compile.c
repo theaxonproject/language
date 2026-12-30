@@ -1249,6 +1249,7 @@ static void optional_field(Fn *f, Node *n, int dst) {
 
 static void reference(Fn *f, Node *n, int dst) {
     Node *t = n->a;
+    Static s;
     int i;
     if (!(n->flags & NF_MUT)) {
         expr(f, t, dst);
@@ -1269,15 +1270,16 @@ static void reference(Fn *f, Node *n, int dst) {
         int base = operand(f, t->a, t->b), key = operand(f, t->b, NULL);
         emit(f, OP_MKREFI, 0, dst, base, key);
         return;
-    } else if (t->kind == N_FIELD) {
-        Static s;
-        if (!resolve(f, t, &s)) {
-            int base = operand(f, t->a, NULL);
-            emit(f, OP_MKREFF, 0, dst, base, cache(f, t->name));
-            return;
-        }
+    } else if (t->kind == N_FIELD && !resolve(f, t, &s)) {
+        int base = operand(f, t->a, NULL);
+        emit(f, OP_MKREFF, 0, dst, base, cache(f, t->name));
+        return;
     }
-    expr(f, t, dst);
+    if ((t->kind == N_NAME ? resolve_name(f, t->name, &s) : t->kind == N_FIELD) && s.decl && s.decl->kind == D_LET &&
+        s.decl->is_mut)
+        emit_imm(f, OP_MKREFG, 0, dst, konst(f, v_obj(s.decl)));
+    else
+        expr(f, t, dst);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2234,6 +2236,7 @@ static void assign_stmt(Fn *f, Node *n) {
 
 /* Top-level variables of a module are kept in their Decl. */
 static void let_global(Fn *f, Node *n) {
+    f->toplevel = false; /* variables in blocks inside are local */
     int first = f->nvars, r = reg_new(f, 1);
     if (n->c->kind == N_FN && n->a->kind == N_PBIND) closure(f, n->c, r, n->a->name);
     else expr_typed(f, n->c, r, n->b ? eval_type(f, n->b) : NULL);

@@ -61,6 +61,7 @@ enum { F_NONE, F_A, F_AB, F_ABC, F_ABI, F_AI, F_AK, F_ABK, F_ABF, F_AFC, F_J, F_
     X(FMT, F_ABC)       /* R[a] = R[b] formatted by the specification R[c] */                         \
     X(MKREF, F_AB)      /* R[a] = a reference to the cell R[b] */                                     \
     X(MKREFU, F_AB)     /* R[a] = a reference to the cell U[b] */                                     \
+    X(MKREFG, F_AK)     /* R[a] = a reference to the module variable K[imm] */                        \
     X(MKREFI, F_ABC)    /* R[a] = a reference to R[b][R[c]] */                                        \
     X(MKREFF, F_ABF)    /* R[a] = a reference to R[b].C[c] */                                         \
     X(DEREF, F_AB) X(SETREF, F_AB) /* *R[a] = R[b] */                                                 \

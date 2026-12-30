@@ -124,24 +124,24 @@ fn a_rest_api()
     let other = ask("POST", "/auth/login", "", {
         "username": "alice",
         "password": "alice456",
-    }).1 ["token"]
+    }).1["token"]
     let (created, tea) = ask("POST", "/tasks", token, { "title": " tea ", "body": "green" })
     assert_eq((created, tea["title"], tea["owner"], tea["done"]), (201, "tea", "admin", false))
     ask("POST", "/tasks", token, { "title": "milk", "body": "" })
     assert_eq(ask("POST", "/tasks", token, { "title": "", "body": "" }).0, 400)
     let id = tea["id"]
-    assert_eq(ask("GET", f"/tasks/{id}", token, none).1 ["body"], "green")
+    assert_eq(ask("GET", f"/tasks/{id}", token, none).1["body"], "green")
     assert_eq(ask("GET", f"/tasks/{id}", other, none).0, 404) # it belongs to somebody else
-    assert_eq(ask("PATCH", f"/tasks/{id}", token, { "done": true }).1 ["done"], true)
+    assert_eq(ask("PATCH", f"/tasks/{id}", token, { "done": true }).1["done"], true)
     let list = ask("GET", "/tasks?done=true", token, none).1
     assert_eq((list["total"], list["tasks"][0]["title"]), (1, "tea"))
     assert_eq(
-        ask("GET", "/tasks?per_page=1&page=2", token, none).1 ["tasks"].map(t => t["title"]),
+        ask("GET", "/tasks?per_page=1&page=2", token, none).1["tasks"].map(t => t["title"]),
         ["milk"],
     )
     assert_eq(ask("DELETE", f"/tasks/{id}", token, none).0, 204)
     assert_eq(ask("DELETE", f"/tasks/{id}", token, none).0, 404)
-    assert_eq(ask("GET", "/tasks", token, none).1 ["total"], 1)
+    assert_eq(ask("GET", "/tasks", token, none).1["total"], 1)
     assert_eq(ask("GET", "/nope", token, none).0, 404)
     # at some point, it has been too much
     let mut last = 0

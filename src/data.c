@@ -753,6 +753,7 @@ Value ref_get(Value v) {
     switch (r->h.flags) {
     case REF_CELL: return r->base.cell->v;
     case REF_FIELD: return r->base.st->f[r->key.i];
+    case REF_GLOBAL: return r->base.decl->value;
     default: return value_index(r->base, r->key);
     }
 }
@@ -765,6 +766,7 @@ void ref_set(Value target, Value v) {
         switch (r->h.flags) {
         case REF_CELL: r->base.cell->v = v; return;
         case REF_FIELD: r->base.st->f[r->key.i] = v; return;
+        case REF_GLOBAL: r->base.decl->value = v; return;
         default: value_set_index(r->base, r->key, v); return;
         }
     }

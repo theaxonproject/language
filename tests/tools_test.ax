@@ -57,6 +57,12 @@ fn single_expressions()
     assert_eq(tool("axc", ["--version"]).stdout, f"axc {runtime.version()}\n")
 
 @test
+fn programs_without_a_main_function()
+    # the first line uses nothing but a method of a built-in type
+    assert_eq(output("let mut a = [3, 1]\na.push(2)\nprintln(a.sort())\n"), "[1, 2, 3]\n")
+    assert_eq(output("for c in \"ab\".to_upper() do print(c)\n"), "AB")
+
+@test
 fn modules_of_a_program()
     let dir = TempDir.new().unwrap()
     io.create_dir_all(dir.file("shapes")).unwrap()

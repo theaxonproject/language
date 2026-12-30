@@ -278,10 +278,10 @@ struct Cell {
 
 struct Ref {
     Obj h;      /* flags: REF_* */
-    Value base; /* the cell or the container */
+    Value base; /* the cell, the container, or the Decl of a module variable */
     Value key;
 };
-enum { REF_CELL, REF_INDEX, REF_FIELD };
+enum { REF_CELL, REF_INDEX, REF_FIELD, REF_GLOBAL };
 
 struct Closure {
     Obj h; /* aux = captured value count */

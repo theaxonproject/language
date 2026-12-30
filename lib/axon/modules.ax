@@ -336,7 +336,7 @@ fn _variants(mut m: Module, t: TypeDecl, n: Node) -> Vec(Variant)
     return out
 
 fn _declare_variables(mut m: Module, node: Node, pattern: Node)
-    if pattern.kind == Kind.PBind then
+    if pattern.kind == Kind.PBind or (pattern.kind == Kind.PRest and pattern.name != "") then
         _add(
             m,
             pattern,
@@ -346,7 +346,7 @@ fn _declare_variables(mut m: Module, node: Node, pattern: Node)
                 node: node,
                 module: m,
                 owner: none,
-                mutable: node.has(ast.MUT),
+                mutable: node.has(ast.MUT) or pattern.has(ast.MUT),
             }),
         )
     if pattern.kind == Kind.Named then _declare_variables(m, node, pattern.a)

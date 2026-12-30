@@ -24,7 +24,7 @@ fn main()
     println(capture[0])
     println(type_of(type_of("")) == type_of(int))
     let n = 0
-    let g = capture (n) fn(x: int) -> int = x + n
+    let g = capture(n) fn(x: int) -> int = x + n
     println(g(2), t(int))
 
 fn t(T: type) -> bool = type_of(T) == type

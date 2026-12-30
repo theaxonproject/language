@@ -190,7 +190,7 @@ void format_value(SB *b, Value v) {
     case T_TUPLE:
         sb_putc(b, '(');
         format_list(b, v.tup->v, v.o->aux);
-        sb_putc(b, ')');
+        sb_puts(b, v.o->aux == 1 ? ",)" : ")");
         break;
     case T_STRUCT: {
         Type *t = v.st->type;

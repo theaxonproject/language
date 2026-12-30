@@ -1,181 +1,190 @@
-(* AXON 1.0 EBNF. INDENT, DEDENT, and NEWLINE are produced by the lexer. *)
+(* The grammar of AXON, as src/lexer.c and src/parser.c implement it.
 
-module              = { module_item } EOF ;
-module_item         = { annotation NEWLINE } ( use_decl | const_decl | fn_decl
-                    | struct_decl | enum_decl | trait_decl | impl_block
-                    | extern_block ) { NEWLINE } ;
+   NAME, INT, FLOAT, STRING, FSTRING, RAWSTRING, and CHAR are described at the
+   end. NEWLINE ends a line with statements; INDENT and DEDENT stand for the
+   start and the end of lines that are indented by four more spaces. There is
+   no NEWLINE inside of brackets, except in blocks that start there, and none
+   before a line that starts with ".name", "?.name", "|>", "and", or "or".
 
-annotation          = "@" lower_ident [ call_args ] ;
-use_decl            = "use" module_path [ "." "{" import_list "}" ] NEWLINE ;
-module_path         = type_ident { "." type_ident | "." lower_ident } ;
-import_list         = import_item { "," import_item } [ "," ] ;
-import_item         = lower_ident | type_ident | const_ident ;
+   [ x ] is optional, { x } comes any number of times, a | b is a choice. *)
 
-const_decl          = "const" const_ident ":" type "=" expr NEWLINE ;
+module          = { item } EOF ;
 
-fn_decl             = "fn" lower_ident generic_params? fn_params
-                      [ "->" return_type ] fn_body ;
-fn_body             = "=" expr NEWLINE | NEWLINE INDENT stmt_block DEDENT ;
-return_type         = type | named_tuple_type | "void" | "never" ;
-fn_params           = "(" [ fn_param_list ] ")" ;
-fn_param_list       = fn_param { "," fn_param } [ "," ] ;
-fn_param            = [ "mut" ] lower_ident ":" ( "..." type | type )
-                      [ "=" expr ] ;
-generic_params      = "(" type_param { "," type_param } [ "," ] ")" ;
-type_param          = type_ident [ ":" trait_bound ] ;
-trait_bound         = type_path { "+" type_path } ;
+item            = use | attributes declaration | statement ;
+declaration     = function | extern_function | extern_block | constant | struct
+                | enum | trait | impl | alias ;
 
-struct_decl         = "struct" type_ident generic_params? NEWLINE
-                      INDENT { struct_field NEWLINE } DEDENT ;
-struct_field        = { annotation NEWLINE } lower_ident ":" type [ "=" expr ] ;
+attributes      = { "@" NAME [ arguments ] [ NEWLINE ] } ;
 
-enum_decl           = "enum" type_ident generic_params? NEWLINE
-                      INDENT enum_variant { NEWLINE enum_variant } [ NEWLINE ] DEDENT ;
-enum_variant        = type_ident [ enum_payload ] ;
-enum_payload        = tuple_type | record_literal_fields ;
+(* ---------------------------------------------------------- declarations *)
 
-trait_decl          = "trait" type_ident generic_params? NEWLINE
-                      INDENT { trait_item } DEDENT ;
-trait_item          = associated_type_decl | fn_signature [ fn_body ] ;
-associated_type_decl = "type" type_ident [ ":" trait_bound ] NEWLINE ;
-fn_signature        = "fn" lower_ident generic_params? fn_params
-                      [ "->" return_type ] where_clause? ;
+use             = "use" NAME { "." NAME } [ "as" NAME | "." "{" imports "}" ] NEWLINE ;
+imports         = [ import { "," import } [ "," ] ] ;
+import          = NAME [ "as" NAME ] ;
 
-impl_block          = "impl" generic_params? type [ "as" type_path ]
-                      where_clause? NEWLINE INDENT { impl_item } DEDENT ;
-impl_item           = { annotation NEWLINE } fn_decl ;
+constant        = "const" NAME [ ":" type ] "=" value NEWLINE ;
+alias           = "type" NAME [ type_params ] "=" type NEWLINE ;
 
-extern_block        = "extern" string_lit NEWLINE INDENT { extern_item } DEDENT ;
-extern_item         = { annotation NEWLINE } fn_signature NEWLINE ;
+function        = [ "unsafe" ] "fn" NAME [ type_params ] "(" params ")" [ "->" type ]
+                  [ where ] ( "=" value | block ) NEWLINE ;
+signature       = "fn" NAME [ type_params ] "(" params ")" [ "->" type ] [ where ] NEWLINE ;
+extern_function = "extern" signature ;       (* only in the standard library *)
+extern_block    = "extern" STRING NEWLINE INDENT { signature } DEDENT ;
 
-where_clause        = "where" where_bound { "," where_bound } [ "," ] ;
-where_bound         = type_ident ":" trait_bound ;
+params          = [ param { "," param } [ "," ] ] ;
+param           = [ "mut" | "ref" ] "self"
+                | NAME [ ":" [ "..." ] type ] [ "=" expression ] ;
+type_params     = "[" type_param { "," type_param } [ "," ] "]"
+                | "(" type_param { "," type_param } [ "," ] ")" ;
+type_param      = NAME [ ":" bounds ] ;
+bounds          = type { "+" type } ;
+where           = "where" NAME ":" bounds { "," NAME ":" bounds } ;
 
-stmt_block          = { stmt } ;
-stmt                = simple_stmt NEWLINE | compound_stmt ;
-simple_stmt         = let_stmt | assign_stmt | return_stmt | break_stmt
-                    | continue_stmt | defer_stmt | expr_stmt ;
-let_stmt            = "let" [ "mut" ] pattern [ ":" type ] "=" expr ;
-assign_stmt         = assign_target assign_op expr ;
-assign_target       = postfix_expr ;
-assign_op           = "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|="
-                    | "^=" | "<<=" | ">>=" ;
-return_stmt         = "return" [ expr_list ] ;
-break_stmt          = "break" [ expr ] ;
-continue_stmt       = "continue" ;
-defer_stmt          = "defer" expr ;
-expr_stmt           = expr ;
+struct          = "struct" NAME [ type_params ] [ where ] NEWLINE
+                  [ INDENT { attributes NAME ":" type [ "=" expression ] NEWLINE } DEDENT ] ;
+enum            = "enum" NAME [ type_params ] [ where ] NEWLINE
+                  [ INDENT { attributes variant NEWLINE } DEDENT ] ;
+variant         = NAME [ "(" variant_fields ")" | "{" variant_fields "}" ] ;
+variant_fields  = [ [ NAME ":" ] type { "," [ NAME ":" ] type } [ "," ] ] ;
 
-compound_stmt       = if_stmt | match_stmt | loop_stmt | while_stmt | for_stmt
-                    | with_stmt | unsafe_stmt | task_group_stmt ;
-if_stmt             = "if" expr "then" block
-                      { "else" "if" expr "then" block }
-                      [ "else" block ] ;
-match_stmt          = "match" expr NEWLINE INDENT match_case { match_case } DEDENT ;
-match_case          = "case" pattern [ "if" expr ] "then" block ;
-loop_stmt           = "loop" "do" block ;
-while_stmt          = "while" expr "do" block ;
-for_stmt            = "for" pattern [ "," pattern ] "in" expr "do" block ;
-with_stmt           = "with" expr "do" block ;
-unsafe_stmt         = "unsafe" "do" block ;
-task_group_stmt     = "task_group" "do" block ;
-block               = NEWLINE INDENT stmt_block DEDENT | simple_stmt NEWLINE ;
+trait           = "trait" NAME [ type_params ] [ where ] NEWLINE
+                  [ INDENT { member } DEDENT ] ;
+impl            = "impl" [ type_params ] type [ "as" type ] [ where ] NEWLINE
+                  [ INDENT { member } DEDENT ] ;
+member          = attributes ( function | signature | extern_function | constant )
+                | "type" { any token } NEWLINE ;   (* a note for readers *)
 
-expr_list           = expr { "," expr } [ "," ] ;
-expr                = lambda_expr ;
-lambda_expr         = "fn" fn_params [ "->" type ] "=" expr
-                    | capture_clause "fn" fn_params [ "->" type ] "=" expr
-                    | lower_ident "=>" expr
-                    | "(" [ lambda_param { "," lambda_param } ] ")" "=>" expr
-                    | if_expr ;
-lambda_param        = lower_ident [ ":" type ] ;
-capture_clause      = "capture" "(" lower_ident { "," lower_ident } [ "," ] ")" ;
-if_expr             = "if" expr "then" expr "else" expr | match_expr ;
-match_expr          = "match" expr NEWLINE INDENT match_case { match_case } DEDENT
-                    | try_expr ;
-try_expr            = "try" expr [ "catch" lower_ident "then" expr | "or" expr ]
-                    | pipe_expr ;
-pipe_expr           = range_expr { "|>" range_expr } ;
-range_expr          = logical_or_expr [ ( ".." | "..=" ) [ logical_or_expr ] ] ;
-logical_or_expr     = logical_and_expr { "or" logical_and_expr } ;
-logical_and_expr    = comparison_expr { "and" comparison_expr } ;
-comparison_expr     = bit_or_expr { comparison_op bit_or_expr } ;
-comparison_op       = "==" | "!=" | "<" | "<=" | ">" | ">=" | "is" | "is not" ;
-bit_or_expr         = bit_xor_expr { "|" bit_xor_expr } ;
-bit_xor_expr        = bit_and_expr { "^" bit_and_expr } ;
-bit_and_expr        = shift_expr { "&" shift_expr } ;
-shift_expr          = additive_expr { ( "<<" | ">>" ) additive_expr } ;
-additive_expr       = multiplicative_expr { ( "+" | "-" ) multiplicative_expr } ;
-multiplicative_expr = unary_expr { ( "*" | "/" | "%" ) unary_expr } ;
-unary_expr          = ( "not" | "-" | "+" | "~" | "*" | "&" | "&mut" ) unary_expr
-                    | postfix_expr ;
-postfix_expr        = primary_expr { postfix_suffix } ;
-postfix_suffix      = call_args | "." lower_ident [ call_args ] | "." integer_lit
-                    | "?." lower_ident [ call_args ] | index_suffix | slice_suffix ;
-call_args           = "(" [ call_arg_list ] ")" ;
-call_arg_list       = call_arg { "," call_arg } [ "," ] ;
-call_arg            = [ lower_ident ":" ] expr ;
-index_suffix        = "[" expr "]" ;
-slice_suffix        = "[" [ expr ] ( ".." | "..=" ) [ expr ] "]" ;
+(* ------------------------------------------------------------ statements *)
 
-primary_expr        = literal | lower_ident | const_ident | type_path
-                    | tuple_expr | array_expr | map_expr | record_expr
-                    | task_expr | select_expr | "(" expr ")" ;
-task_expr           = "task" "do" block ;
-select_expr         = "select" "do" NEWLINE INDENT select_case { select_case } DEDENT ;
-select_case         = "case" ( lower_ident "=" expr | expr ) "then" block ;
-tuple_expr          = "(" expr "," [ expr_list ] ")" ;
-array_expr          = "[" [ expr_list ] "]" | "[" expr ";" expr "]" ;
-map_expr            = "{" [ map_entry { "," map_entry } [ "," ] ] "}" ;
-map_entry           = expr ":" expr ;
-record_expr         = type_path "{" [ record_field { "," record_field } [ "," ] ] "}" ;
-record_literal_fields = "{" [ record_type_field { "," record_type_field } [ "," ] ] "}" ;
-record_field        = lower_ident ":" expr ;
-record_type_field   = lower_ident ":" type ;
+block           = NEWLINE INDENT { statement } DEDENT ;
 
-pattern             = or_pattern ;
-or_pattern          = guardless_pattern { "|" guardless_pattern } ;
-guardless_pattern   = "_" | literal | lower_ident | const_ident | range_pattern
-                    | tuple_pattern | struct_pattern | enum_pattern ;
-range_pattern       = literal ".." literal ;
-tuple_pattern       = "(" pattern "," [ pattern { "," pattern } [ "," ] ] ")" ;
-struct_pattern      = type_path "{" [ struct_pattern_field
-                      { "," struct_pattern_field } [ "," ] ] "}" ;
-struct_pattern_field = lower_ident [ ":" pattern ] ;
-enum_pattern        = type_path [ "(" [ pattern { "," pattern } [ "," ] ] ")" ] ;
+(* What follows "then", "else", "do", and "=>". The value of a block is that of
+   its last statement. *)
+body            = block | expression | assignment ;
+value           = block | expression ;
 
-type                = result_type ;
-result_type         = optional_type [ "!" type ] ;
-optional_type       = primary_type [ "?" ] ;
-primary_type        = type_path | tuple_type | array_type | slice_type
-                    | ref_type | raw_ptr_type | dyn_type | fn_type ;
-type_path           = type_ident { "." type_ident | "." lower_ident }
-                      [ "(" type { "," type } [ "," ] ")" ] ;
-tuple_type          = "(" type "," type { "," type } [ "," ] ")" ;
-named_tuple_type    = "(" lower_ident ":" type "," lower_ident ":" type
-                      { "," lower_ident ":" type } [ "," ] ")" ;
-array_type          = "[" type ";" expr "]" ;
-slice_type          = "[" type "]" ;
-ref_type            = "ref" type | "mut" "ref" type ;
-raw_ptr_type        = "*" type | "*" "mut" type ;
-dyn_type            = "dyn" type_path ;
-fn_type             = "fn" "(" [ type { "," type } [ "," ] ] ")" "->" type ;
+statement       = ( let | for | while | loop | with | defer | task_group | unsafe
+                | function | assignment | expression ) NEWLINE ;
 
-literal             = integer_lit | float_lit | string_lit | raw_string_lit
-                    | format_string_lit | multiline_string_lit | char_lit
-                    | "true" | "false" | "none" ;
+let             = "let" [ "mut" ] pattern [ ":" type ] "=" value ;
+assignment      = expression assign_op expression ;
+assign_op       = "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^="
+                | "<<=" | ">>=" ;
+for             = "for" pattern { "," pattern } "in" expression "do" body ;
+while           = "while" ( expression | "let" pattern "=" binary ) "do" body ;
+loop            = "loop" "do" body ;
+with            = "with" [ NAME "=" ] expression "do" body ;
+defer           = "defer" ( body | "do" body ) ;
+task_group      = "task_group" "do" body ;
+unsafe          = "unsafe" "do" body ;
 
-lower_ident         = XID_START_LOWER { XID_CONTINUE | "_" } ;
-type_ident          = XID_START_UPPER { XID_CONTINUE | "_" } ;
-const_ident         = UPPER_OR_UNDERSCORE { UPPER_OR_DIGIT_OR_UNDERSCORE } ;
-integer_lit         = DIGIT { DIGIT | "_" }
-                    | "0x" HEX { HEX | "_" }
-                    | "0b" BIT { BIT | "_" }
-                    | "0o" OCT { OCT | "_" } ;
-float_lit           = DIGIT { DIGIT | "_" } "." DIGIT { DIGIT | "_" }
-                      [ EXPONENT ] ;
-string_lit          = '"' { string_char | escape } '"' ;
-raw_string_lit      = 'r"' { raw_char } '"' ;
-format_string_lit   = 'f"' { format_char | "{" expr "}" } '"' ;
-multiline_string_lit = '"""' { any_char } '"""' ;
-char_lit            = "'" ( string_char | escape ) "'" ;
+(* ----------------------------------------------------------- expressions *)
+
+expression      = try | jump | closure | binary ;
+
+try             = "try" and_expr [ "or" expression | "catch" NAME "then" body ] ;
+jump            = "return" [ expression ] | "break" | "continue" ;
+closure         = NAME "=>" body
+                | "(" params ")" "=>" body
+                | [ "capture" "(" [ NAME { "," NAME } [ "," ] ] ")" ]
+                  "fn" "(" params ")" [ "->" type ] ( "=" | "=>" ) body ;
+
+(* All binary operators group to the left. Comparisons and ranges cannot be
+   chained. *)
+binary          = pipe ;
+pipe            = range { "|>" ( expression | "." NAME { postfix } ) } ;
+range           = or_expr [ ".." [ or_expr ] | "..=" or_expr ]
+                | ".." [ or_expr ] | "..=" or_expr ;
+or_expr         = and_expr { "or" and_expr } ;
+and_expr        = not_expr { "and" not_expr } ;
+not_expr        = "not" not_expr | comparison ;
+comparison      = bit_or [ ( "==" | "!=" | "<" | "<=" | ">" | ">=" ) bit_or
+                         | "is" [ "not" ] ( type | "none" ) ] ;
+bit_or          = bit_xor { "|" bit_xor } ;
+bit_xor         = bit_and { "^" bit_and } ;
+bit_and         = shift { "&" shift } ;
+shift           = sum { ( "<<" | ">>" ) sum } ;
+sum             = product { ( "+" | "-" ) product } ;
+product         = unary { ( "*" | "/" | "%" ) unary } ;
+unary           = ( "-" | "+" | "~" | "*" | "ref" | "mut" "ref" | "&" [ "mut" ] ) unary
+                | primary { postfix } ;
+
+postfix         = arguments
+                | "." ( NAME | INT )
+                | "?." NAME
+                | "?"
+                | "[" expression "]"
+                | "{" [ field { "," field } [ "," ] ] "}"     (* after a name *)
+                | "as" type ;
+arguments       = "(" [ argument { "," argument } [ "," ] ] ")" ;
+argument        = [ NAME ":" ] expression ;
+field           = NAME [ ":" expression ] ;
+
+primary         = INT | FLOAT | STRING | FSTRING | RAWSTRING | CHAR
+                | "true" | "false" | "none" | "self" | NAME
+                | "(" expression ")"
+                | "(" [ expression "," [ expression { "," expression } [ "," ] ] ] ")"
+                | "[" [ expression { "," expression } [ "," ] ] "]"
+                | "[" expression ";" expression "]"
+                | "{" [ expression ":" expression { "," expression ":" expression } [ "," ] ] "}"
+                | if | match | select | "task" "do" value ;
+
+if              = "if" ( expression | "let" pattern "=" binary ) "then" body
+                  [ [ NEWLINE ] "else" ( if | body ) ] ;
+match           = "match" expression [ "do" ] NEWLINE INDENT
+                  { "case" pattern [ "if" expression ] "then" body NEWLINE } DEDENT ;
+select          = "select" [ "do" ] NEWLINE INDENT
+                  { "case" ( "_" | [ pattern "=" ] expression ) "then" body NEWLINE } DEDENT ;
+
+(* -------------------------------------------------------------- patterns *)
+
+pattern         = simple_pattern { "|" simple_pattern } ;
+simple_pattern  = "_"
+                | literal [ ( ".." | "..=" ) [ literal ] ]
+                | ( ".." | "..=" ) literal
+                | "none"
+                | [ "mut" ] NAME [ ":" type ]             (* a new variable *)
+                | path [ "(" pattern_fields ")" | "{" pattern_fields "}" ]
+                | "(" [ pattern { "," pattern } [ "," ] ] ")"
+                | "[" [ list_part { "," list_part } [ "," ] ] "]" ;
+list_part       = pattern | ".." [ NAME ] ;
+pattern_fields  = [ pattern_field { "," pattern_field } [ "," ] ] ;
+pattern_field   = ".." | NAME ":" pattern | pattern ;
+literal         = [ "-" ] ( INT | FLOAT ) | STRING | RAWSTRING | CHAR | "true" | "false" ;
+
+(* A path is the name of a variant or a type: it starts with a capital letter,
+   contains a dot, or is the name of a built-in type such as "int". *)
+path            = NAME { "." NAME } ;
+
+(* ----------------------------------------------------------------- types *)
+
+type            = simple_type { "?" | "!" [ simple_type ] } ;
+simple_type     = path [ "(" type { "," type } [ "," ] ")" ]
+                | "(" [ [ NAME ":" ] type { "," [ NAME ":" ] type } [ "," ] ] ")"
+                | "[" type [ ";" expression ] "]"
+                | "fn" "(" [ [ NAME ":" ] type { "," [ NAME ":" ] type } [ "," ] ] ")"
+                  [ "->" type ]
+                | [ "mut" ] "ref" simple_type
+                | "*" [ "mut" | "const" ] simple_type
+                | "dyn" simple_type
+                | "type" ;
+
+(* --------------------------------------------------------------- symbols
+
+   NAME       a letter or "_", then letters, digits, and "_"; letters of all
+              alphabets are allowed. After a dot, before ":", and as the name of
+              a method, words of the language are names, too.
+   INT        digits, "0x" and hexadecimal digits, "0o" and octal digits, or
+              "0b" and binary digits. "_" may stand between digits. The suffixes
+              _i8 _i16 _i32 _i64 _u8 _u16 _u32 _u64 choose a type.
+   FLOAT      digits "." digits [ exponent ], or digits exponent. The exponent is
+              "e" or "E", an optional sign, and digits. Suffixes: _f32 _f64.
+   STRING     '"' text '"' on one line, or '"""' text '"""' on several lines.
+              A backslash starts one of \n \t \r \0 \a \b \f \v \e \\ \" \' \{ \}
+              \xHH \uHHHH \u{H…}, or stands at the end of a line that goes on.
+   RAWSTRING  'r"' text '"': backslashes stay in the text, also before a quote.
+   FSTRING    'f"' text '"', or the same with three quotes. "{" expression
+              [ ":" format ] "}" inserts a value; "{{" and "}}" are braces.
+   CHAR       "'" one character "'"
+   Comments   start with "#" and end with the line, or are between "###" and
+              "###". *)

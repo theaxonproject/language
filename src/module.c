@@ -785,10 +785,10 @@ static void declare_use(Module *m, Node *use) {
 /* ------------------------------------------------------------------ */
 
 static void declare_variables(Module *m, Node *pattern, Node *let) {
-    if (pattern->kind == N_PBIND) {
+    if (pattern->kind == N_PBIND || (pattern->kind == N_PREST && pattern->name)) {
         Decl *d = decl_new(m, D_LET, pattern->name, let, v_unset());
         d->state = DS_PENDING;
-        d->is_mut = let->flags & NF_MUT;
+        d->is_mut = (let->flags | pattern->flags) & NF_MUT;
         if (m->is_std) d->init = closure_new(proto_for(m, d->name, let, NULL, NULL), 0);
         add_name(m, pattern->name, d, pattern);
     }

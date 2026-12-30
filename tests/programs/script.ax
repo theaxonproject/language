@@ -1,0 +1,49 @@
+## A program that consists of statements, without a `main` function.
+
+const LIMIT = 3
+
+let mut count = 1
+let mut names: Vec(str) = []
+
+let kind = match count do
+    case 0 then "none"
+    case _ then
+        let word = "some"
+        let count = word.len() # not the variable of the module
+        f"{word}{count}"
+println(kind, count)
+
+fn increase(n: mut ref int)
+    *n += 1
+
+fn increase_twice(n: mut ref int)
+    increase(mut ref n)
+    increase(mut ref n)
+
+fn add(names: mut ref Vec(str), name: str)
+    names.push(name)
+    if names.len() == LIMIT then *names = names.concat(["enough"])
+
+increase(mut ref count)
+println(count)
+
+for name in ["a", "b", "c"] do
+    let shout = name.to_upper()
+    add(mut ref names, shout)
+    increase_twice(mut ref count)
+println(count, names)
+
+let (mut low, high) = (1, 10)
+while low < high do low *= 2
+if low > high then
+    let too_much = low - high
+    println("too much:", too_much)
+
+let show = (text: str) => println(f"<{text}>")
+show(kind)
+defer println("the end")
+
+let total = [1, 2, 3].fold(0, (a, b) =>
+    let c = a + b
+    c * 2)
+println(total)

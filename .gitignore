@@ -1,20 +1,9 @@
-# Python bytecode caches
-__pycache__/
-*.pyc
-*.pyo
-
-# AXON build output
+# what `make` builds, also with BUILD=build-something
 /build/
 /build-*/
-/target/
-**/target/
 
-# Compiled native binaries from examples (kept out of source control)
-/*.out
-fib
-hello
-
-# OS noise
-.DS_Store
+# what `axbuild` and `axpkg` make in projects
+target/
+.axon/
 
 .DS_Store
