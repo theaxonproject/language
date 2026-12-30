@@ -1,0 +1,244 @@
+## Syntax trees of AXON programs, for the tools.
+##
+## The parser is the one of the interpreter, written in C; what it finds is
+## handed over as a tree of `Node`s. The comments in src/ast.h say what the
+## members of each kind of node mean.
+
+## The kinds of nodes, in the order of src/ast.h.
+enum Kind
+    # expressions
+    Int
+    Float
+    Str
+    Char
+    Bool
+    NONE
+    Fstr
+    Fmt
+    Name
+    Call
+    Named
+    Field
+    OptField
+    TupGet
+    Index
+    Bin
+    And
+    Or
+    Not
+    Neg
+    BitNot
+    Is
+    Ref
+    Deref
+    Range
+    List
+    Repeat
+    Tuple
+    Map
+    Record
+    If
+    IfLet
+    Match
+    Arm
+    Try
+    Cast
+    Task
+    Select
+    Fn
+    Block
+    # statements
+    Let
+    Assign
+    Return
+    Break
+    Continue
+    Defer
+    For
+    While
+    WhileLet
+    Loop
+    Group
+    With
+    # patterns
+    PWild
+    PBind
+    PLit
+    PRange
+    PVariant
+    PStruct
+    PTuple
+    PVec
+    PRest
+    POr
+    # types
+    TName
+    TOpt
+    TRes
+    TRef
+    TPtr
+    TArray
+    TSlice
+    TTuple
+    TFn
+    # declarations
+    Param
+    Generics
+    TParam
+    Attrs
+    Attr
+    Struct
+    FieldDef
+    Enum
+    Variant
+    Trait
+    Impl
+    Const
+    Alias
+    Use
+    Extern
+    Module
+    Error
+    ## Stands for a missing child.
+    Nothing
+
+# Bits of `flags`.
+const MUT = 1
+const INCLUSIVE = 2
+const NEGATED = 4
+const LAMBDA = 8
+const SELF = 16
+const VARIADIC = 32
+const EXPR = 64
+const EXTERN = 128
+const QMARK = 256
+const CATCH = 512
+const PAREN = 1024
+const PIPED = 2048
+const BLOCK = 4096
+const SHORT = 16384
+## A function whose body was left out, see `parse`.
+const OMITTED = 65536
+
+struct Node
+    kind: Kind
+    ## The operator of `Bin` and `Assign`, the suffix of numbers.
+    op: str
+    flags: int
+    ## Where the text of the node starts and ends.
+    pos: int
+    end: int
+    name: str
+    a: Node
+    b: Node
+    c: Node
+    d: Node
+    list: Vec(Node)
+    ## The value of a literal, or the position for `TupGet`.
+    value: any
+
+impl Node
+    fn has(self, flag: int) -> bool = self.flags & flag != 0
+
+    ## Is there a node, or is it only a placeholder?
+    fn exists(self) -> bool = self.kind != Kind.Nothing
+
+    ## All nodes directly below this one, in the order of the text.
+    fn children(self) -> Vec(Node)
+        let mut out: Vec(Node) = []
+        for n in [self.a, self.b, self.c, self.d] do
+            if n.kind != Kind.Nothing then out.push(n)
+        out.extend(self.list)
+        return out.sort_by((x, y) => x.pos - y.pos)
+
+let _nothing: Node = _make_nothing()
+
+fn _make_nothing() -> Node
+    let missing: any = none
+    let mut n = Node{ kind: Kind.Nothing, op: "", flags: 0, pos: 0, end: 0, name: "", a: missing, b: missing, c: missing, d: missing, list: [], value: none }
+    n.a = n
+    n.b = n
+    n.c = n
+    n.d = n
+    return n
+
+## The placeholder for missing nodes.
+fn nothing() -> Node = _nothing
+
+## Something that is wrong in a program, or suspicious.
+struct Diagnostic
+    ## "E..." for errors, "W..." for warnings.
+    code: str
+    message: str
+    ## Advice, or "".
+    help: str
+    ## The range of the text that it is about.
+    start: int
+    end: int
+
+impl Diagnostic
+    fn is_error(self) -> bool = self.code.starts_with("E")
+
+    ## The message with the line of the source, as shown by the tools.
+    fn render(self, path: str, text: str, color: bool = false) -> str
+        return _render(self.code, self.message, self.help, path, text, self.start, self.end, color)
+
+extern fn _parse_text(text: str, node_type: type, kind_type: type, nothing: any, bodies: bool) -> (any, Vec((str, str, str, int, int)))
+extern fn _tokenize(text: str, comments: bool) -> (Vec((str, int, int)), Vec((str, str, str, int, int)))
+extern fn _render(code: str, message: str, help: str, path: str, text: str, start: int, end: int, color: bool) -> str
+
+## What a kind of error is about: "type mismatch" for E110.
+extern fn title(code: str) -> str
+
+## The path of the file that `use name` refers to in the file `from`. With an
+## empty `from`, only the standard library is searched.
+extern fn find_module(name: str, from: str) -> str?
+
+fn _diagnostics(found: Vec((str, str, str, int, int))) -> Vec(Diagnostic)
+    return found.map(d => Diagnostic{ code: d.0, message: d.1, help: d.2, start: d.3, end: d.4 })
+
+## Parses a file. Parts with syntax errors become nodes of the kind `Error`.
+## With `bodies: false`, the bodies of functions that declare their result are
+## left out.
+fn parse(text: str, bodies: bool = true) -> (Node, Vec(Diagnostic))
+    let (tree, found) = _parse_text(text, Node, Kind, _nothing, bodies)
+    return (tree, _diagnostics(found))
+
+## Splits a file into tokens: kind, start, and end. The kinds are "name", "int",
+## "float", "str", "rawstr", "fstr", "char", "newline", "indent", "dedent",
+## "comment", "eof", or the text of keywords and operators.
+fn tokenize(text: str, comments: bool = false) -> (Vec((str, int, int)), Vec(Diagnostic))
+    let (tokens, found) = _tokenize(text, comments)
+    return (tokens, _diagnostics(found))
+
+## Finds the line and the column of a position in a text.
+struct LineIndex
+    starts: Vec(int)
+
+impl LineIndex
+    fn new(text: str) -> LineIndex
+        let mut starts = [0]
+        let mut at = 0
+        loop do
+            at = text.scan("\n", at)
+            if at >= text.len() then break
+            at += 1
+            starts.push(at)
+        return LineIndex{ starts: starts }
+
+    ## The number of the line, starting with 0.
+    fn line(self, pos: int) -> int
+        let mut low = 0
+        let mut high = self.starts.len()
+        while high - low > 1 do
+            let middle = (low + high) / 2
+            if self.starts[middle] <= pos then
+                low = middle
+            else
+                high = middle
+        return low
+
+    ## Line and column in bytes, both starting with 1.
+    fn locate(self, pos: int) -> (int, int)
+        let line = self.line(pos)
+        return (line + 1, pos - self.starts[line] + 1)

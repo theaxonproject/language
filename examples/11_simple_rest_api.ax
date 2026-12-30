@@ -2,6 +2,7 @@ use axstd.collections.{ Map, Vec }
 use axstd.concurrency.{ Arc, Mutex, RwLock }
 use axstd.crypto.{ sha256, hmac_sha256, random_bytes, base64_encode }
 use axstd.http.{ HttpServer, Request, Response, Router, StatusCode }
+use axstd.io.{ IoError }
 use axstd.json
 use axstd.log.{ Logger, LogLevel }
 use axstd.process.env
@@ -84,10 +85,10 @@ struct Store
 
 impl Store
     fn new(config: Config) -> Store
-        let log = Logger.new("axon-tasks")
+        let mut log = Logger.new("axon-tasks")
         log.set_level(LogLevel.INFO)
 
-        let users = Map(str, str).new()
+        let mut users = Map(str, str).new()
         users.insert("admin", hash_password("admin123", config.secret))
         users.insert("alice", hash_password("alice456", config.secret))
 
@@ -203,7 +204,7 @@ impl Store
                 case None then true)
             .collect()
 
-        owned.sort_by(a, b => a.created_at.compare(b.created_at))
+        owned = owned.sort_by((a, b) => a.created_at.compare(b.created_at))
 
         let total = owned.len() as uint32
         let start = ((page - 1) * per_page) as uint
@@ -392,7 +393,7 @@ fn with_rate_limit(store: Arc(Store), req: Request, next: fn(Request) -> Respons
     return next(req)
 
 
-fn main() -> void
+fn main() -> void!IoError
     let config = Config.from_env()
     let addr = f"{config.host}:{config.port}"
 
@@ -419,7 +420,7 @@ fn main() -> void
         .delete("/tasks/:id", fn(req) = with_rate_limit(s5, req, fn(r) = handle_delete_task(s6, r)))
         .fallback(fn(_req) = json_error(StatusCode.NOT_FOUND, "route not found", 404))
 
-    HttpServer.new(router)
+    return HttpServer.new(router)
         .bind(addr)
         .workers(8)
         .keep_alive(Duration.from_secs(30))

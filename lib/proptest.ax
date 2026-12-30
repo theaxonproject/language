@@ -18,6 +18,7 @@ use axstd.random.{ Rng }
 use axstd.reflect
 
 ## Makes random values. Values become more complex as the size grows.
+@shared
 struct Gen
     rng: Rng
     size: int
@@ -27,6 +28,8 @@ trait Generate
     fn generate(g: Gen) -> Self
     ## Simpler values to try when a test failed with this one.
     fn shrink(self) -> Vec(Self) = []
+
+let _SAMPLES: Vec(any) = [0, "a", true, none, 1.5]
 
 impl Gen
     fn new(seed: int, size: int = 30) -> Gen = Gen{ rng: Rng.new(Some(seed)), size: size }
@@ -48,7 +51,7 @@ impl Gen
             case "float" then self._float() as T
             case "bool" then self.chance(0.5)
             case "str" then self.text()
-            case "any" then self.pick([0, "a", true, none, 1.5])
+            case "any" then self.pick(_SAMPLES)
             case "Vec" then self.list(args.first().unwrap_or(int))
             case "Map" then
                 let mut m: Map(any, any) = {}

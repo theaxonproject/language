@@ -1,0 +1,574 @@
+## The type checker: what it has to find, and what it must not complain about.
+use axon.check.{ check_text }
+
+## The codes of all messages for a program.
+fn codes(text: str) -> Vec(str) = check_text(text.dedent()).found().map(f => f.1.code)
+
+fn messages(text: str) -> Vec(str) = check_text(text.dedent()).found().map(f => f.1.message)
+
+fn helps(text: str) -> Vec(str) = check_text(text.dedent()).found().map(f => f.1.help)
+
+## A program whose `main` consists of the given lines.
+fn body(lines: str, header: str = "") -> str
+    return header.dedent() + "\nfn main()\n" + lines.dedent().trim("\n").indent("    ") + "\n"
+
+fn has_codes(expected: Vec(str), lines: str, header: str = "")
+    let report = check_text(body(lines, header))
+    let found = report.found().map(f => f.1.code)
+    if found != expected then panic(f"expected {expected}, but found {found} for:\n{lines.dedent()}\n{report.render()}")
+
+fn is_fine(lines: str, header: str = "") = has_codes([], lines, header)
+
+fn has_message(message: str, lines: str, header: str = "")
+    let found = messages(body(lines, header))
+    if not found.any(m => m.contains(message)) then panic(f"expected the message \"{message}\", but found {found}")
+
+fn has_help(help: str, lines: str, header: str = "")
+    let found = helps(body(lines, header))
+    if not found.any(m => m.contains(help)) then panic(f"expected the help \"{help}\", but found {found}")
+
+# ---------------------------------------------------------------- values and declarations
+
+@test
+fn declared_types()
+    has_codes(["E110"], "let x: int = \"hello\"")
+    has_message("`x` is declared as `int` but initialized with `str`", "let x: int = \"hello\"")
+    is_fine("let x: float64 = 3")
+    has_codes(["E110"], "let x: int = 3.5")
+    has_codes(["E110"], "let x: str = 1")
+    has_codes(["E110"], "let x: Vec(int) = [1, \"a\"]")
+    has_codes(["E110"], "let x: Vec(int) = { \"a\": 1 }")
+    has_codes(["E110"], "let x: Map(str, int) = { \"a\": \"b\" }")
+    has_codes(["E110"], "let x: (int, str) = (1, 2)")
+    has_codes(["E110"], "let x: bool = none")
+    is_fine("let x: any = 1\nlet y: str = x")
+
+@test
+fn numbers_and_their_limits()
+    is_fine("let a: uint8 = 255\nlet b: int8 = -128\nlet c: uint64 = 5\nlet d: float32 = 1")
+    has_codes(["E110"], "let a: uint8 = 256")
+    has_message("the value 300 does not fit in `uint8`", "let a: uint8 = 300")
+    has_codes(["E110"], "let a: int8 = 1\nlet b: uint16 = 2\nprintln(a + b)")
+    is_fine("let a: int8 = 1\nprintln(a + 2, 2 * a, a < 300, a == 1)")
+    is_fine("let a: uint8 = 1\nlet n = 5\nlet b: int = a\nprintln(n + a, b)")
+    is_fine("let x = 1 + 2.5\nlet y: float = x * 2\nprintln(y)")
+
+@test
+fn options()
+    is_fine("let x: int? = 3\nlet y: int? = none\nlet z: int? = Some(4)\nprintln(x, y, z)")
+    is_fine("let x: float? = 3\nprintln(x)")
+    has_codes(["E110"], "let x: int? = \"a\"")
+    has_codes(["E110"], "let x: int? = 3\nlet y: int = x")
+    has_help("the value may be `none`", "let x: int? = 3\nlet y: int = x")
+    has_codes(["E110"], "let x: int? = 3\nprintln(x + 1)")
+    has_help("unwrap it first", "let x: int? = 3\nprintln(x + 1)")
+    has_codes(["E104"], "let x: str? = \"a\"\nprintln(x.trim())")
+    has_help("the value may be `none`", "let x: str? = \"a\"\nprintln(x.trim())")
+    is_fine("let x: str? = \"a\"\nprintln(x?.trim()?.len().unwrap_or(0))")
+
+@test
+fn results()
+    is_fine("let r: int!str = Ok(1)\nlet e: int!str = Err(\"no\")\nprintln(r, e)")
+    has_codes(["E110"], "let r: int!str = Ok(\"x\")")
+    has_codes(["E110"], "let r: int!str = Err(5)")
+    has_codes(["E110"], "let r: int!str = 5")
+    has_help("wrap the value: `Ok(...)`", "let r: int!str = 5")
+    has_codes(["E104"], "let r: str!str = Ok(\"x\")\nr.trim()")
+
+@test
+fn types_of_lists_follow_their_first_use()
+    is_fine("let mut v = []\nv.push(1)\nv.push(2)\nlet n: int = v[0]\nprintln(n)")
+    has_codes(["E110"], "let mut v = []\nv.push(1)\nv.push(\"a\")")
+    is_fine("let mut v: Vec(any) = []\nv.push(1)\nv.push(\"a\")")
+    is_fine("let v = [1, 2.5, 3]\nlet x: float = v[0]\nprintln(x)")
+    has_codes(["E110"], "let v = [1, \"a\"]")
+    has_help("Vec(any)", "let v = [1, \"a\"]")
+    has_codes(["E110"], "let m = { \"a\": 1, \"b\": \"c\" }")
+    is_fine("let mut m = {}\nm.insert(\"a\", [1])\nm[\"b\"] = [2, 3]\nprintln(m[\"a\"].len())")
+    is_fine("let grid = [[0; 3]; 2]\nlet x: int = grid[1][2]\nprintln(x)")
+
+@test
+fn expressions_without_a_value()
+    has_codes(["E110"], "let x = println(1)")
+    has_codes(["E110"], "println(println(1))")
+    has_codes(["E110"], "println(f\"{println(1)}\")")
+    has_message("cannot be", "let f = 3\nf(1)")
+    is_fine("let x = ()\nprintln(x)")
+
+# ---------------------------------------------------------------- operators
+
+@test
+fn arithmetic()
+    has_codes(["E110"], "let s = \"total: \" + 3")
+    has_help("f-string", "let s = \"total: \" + 3")
+    has_help(".repeat(n)", "println(\"-\" * 10)")
+    has_help(".concat(other)", "println([1] + [2])")
+    has_codes(["E110"], "println(true + 1)")
+    has_codes(["E110"], "println(-\"a\")")
+    has_codes(["E110"], "println(~1.5)")
+    is_fine("println(1 & 3 | 4 ^ 1, true ^ false, 1 << 3, 7 % 2, 7.5 % 2)")
+    has_codes(["E110"], "println(1.5 & 1)")
+
+@test
+fn comparisons()
+    has_codes(["E110"], "println(1 == \"a\")")
+    has_message("cannot compare `int` with `str`", "println(1 == \"a\")")
+    has_codes(["E110"], "println(1 < \"a\")")
+    has_message("cannot order", "println([1] < { \"a\": 1 })")
+    has_codes(["E110"], "let x: int? = 1\nprintln(x == 1)")
+    is_fine("let x: int? = 1\nprintln(x == Some(1), x == none, 1 == 1.0, \"a\" < \"b\", (1, 2) < (1, 3), [1] < [2])")
+
+@test
+fn conditions_are_bools()
+    has_codes(["E110"], "if 1 then println(1)")
+    has_codes(["E110"], "let v = [1]\nwhile v do println(1)")
+    has_codes(["E110"], "println(1 and true)")
+    has_codes(["E110"], "println(not \"a\")")
+    has_help("x != 0", "if 1 then println(1)")
+
+@test
+fn operators_of_structs()
+    let header = """
+        struct V
+            x: int
+        impl V
+            fn add(self, other: V) -> V = V{ x: self.x + other.x }
+            fn mul(self, k: int) -> V = V{ x: self.x * k }
+            fn neg(self) -> V = V{ x: -self.x }
+        """
+    is_fine("let v = V{ x: 1 } + V{ x: 2 }\nprintln((v * 3).x, (-v).x, v < v, v == v)", header)
+    has_codes(["E110"], "println(V{ x: 1 } + 1)", header)
+    has_codes(["E110"], "println(V{ x: 1 } - V{ x: 1 })", header)
+    has_help("method `sub`", "println(V{ x: 1 } - V{ x: 1 })", header)
+    has_codes(["E110"], "println(V{ x: 1 } == 1)", header)
+
+@test
+fn casts()
+    is_fine("println(1 as float, 2.5 as int, 1 as str, true as int, 300 as uint16, 5 as any)")
+    has_codes(["E110"], "println(\"5\" as int)")
+    has_help(".parse(int)", "println(\"5\" as int)")
+    has_codes(["E110"], "println([1] as int)")
+
+# ---------------------------------------------------------------- names
+
+@test
+fn unknown_names()
+    has_codes(["E100"], "println(missing)")
+    has_codes(["E100"], "let count = 1\nprintln(cuont)")
+    has_help("did you mean `count`?", "let count = 1\nprintln(cuont)")
+    has_codes(["E102"], "let x: Strnig = 1")
+    has_codes(["E102"], "let x = Point{ x: 1 }")
+    has_codes(["E100"], "if true then\n    let inner = 1\n    println(inner)\nprintln(inner)")
+    has_codes(["E200"], "", "use nothing_like_this")
+    has_codes(["E200"], "", "use axstd.json.{ prase }")
+    has_codes(["E100"], "println(json.prase(\"1\"))", "use axstd.json")
+
+@test
+fn duplicates()
+    has_codes(["E101"], "", "fn f() = 1\nfn f() = 2")
+    has_codes(["E101"], "", "struct P\n    x: int\n    x: int")
+    has_codes(["E101"], "", "enum E\n    A\n    A")
+    has_codes(["E101"], "", "fn f(a: int, a: int) = 1")
+    is_fine("let x = 1\nlet x = \"a\"\nprintln(x.len())")
+
+@test
+fn unknown_members()
+    has_codes(["E104"], "let v = [1, 2]\nprintln(v.lenght())")
+    has_message("`Vec(int)` has no method `lenght`", "let v = [1, 2]\nprintln(v.lenght())")
+    has_help("did you mean `len`?", "let v = [1, 2]\nprintln(v.lenght())")
+    has_codes(["E103"], "let v = [1, 2]\nprintln(v.len)")
+    has_help("call it", "let v = [1, 2]\nprintln(v.len)")
+    let header = "struct P\n    x: int\n"
+    has_codes(["E103"], "let p = P{ x: 1 }\nprintln(p.y)", header)
+    has_codes(["E104"], "let p = P{ x: 1 }\np.go()", header)
+    has_codes(["E103"], "let p = P{ x: 1, y: 2 }", header)
+    has_codes(["E111"], "let p = P{}", header)
+    has_codes(["E110"], "let p = P{ x: \"a\" }", header)
+    has_codes(["E111"], "let p = P{ x: 1, x: 2 }", header)
+    has_codes(["E104"], "println(P.nwe())", header)
+    has_codes(["E103"], "println((1, 2).2)")
+
+# ---------------------------------------------------------------- functions
+
+@test
+fn arguments()
+    let header = "fn add(a: int, b: int) -> int\n    return a + b"
+    has_codes(["E110"], "let y = add(1, \"two\")", header)
+    has_message("argument `b` of `add`: expected `int`, found `str`", "let y = add(1, \"two\")", header)
+    has_codes(["E111"], "let y = add(1)", header)
+    has_message("missing argument `b` in call to `add`", "let y = add(1)", header)
+    has_codes(["E111"], "let y = add(1, 2, 3)", header)
+    has_message("`add` takes 2 arguments but 3 were given", "let y = add(1, 2, 3)", header)
+    has_codes(["E111", "E111"], "let y = add(a: 1, c: 2)", header)
+    has_codes(["E111"], "let y = add(1, a: 2)", header)
+    is_fine("let y = add(b: 1, a: 2)", header)
+
+@test
+fn optional_and_variadic_parameters()
+    let header = """
+        fn greet(name: str, times: int = 1, mark: str = "!") -> str = name.repeat(times) + mark
+        fn total(first: int, rest: ...int) -> int = rest.fold(first, (a, b) => a + b)
+        """
+    is_fine("println(greet(\"a\"), greet(\"a\", 2), greet(\"a\", mark: \"?\"), total(1), total(1, 2, 3))", header)
+    has_codes(["E111"], "println(greet())", header)
+    has_codes(["E110"], "println(total(1, \"a\"))", header)
+    has_codes(["E110"], "", "fn f(x: int = \"a\") = x")
+
+@test
+fn results_of_functions()
+    has_codes(["E110"], "", "fn f() -> int\n    return \"no\"")
+    has_codes(["E121"], "", "fn f()\n    return 3")
+    has_help("-> int", "", "fn f()\n    return 3")
+    has_codes(["E121"], "", "fn f() -> int\n    return")
+    has_codes(["E110"], "", "fn f() -> int = \"a\"")
+    is_fine("let x: int = double(4)\nprintln(x)", "fn double(x: int) = x * 2")
+    has_codes(["E110"], "let x: str = double(4)", "fn double(x: int) = x * 2")
+    is_fine("println(even(4))", "fn even(n: int) -> bool = if n == 0 then true else odd(n - 1)\nfn odd(n: int) -> bool = if n == 0 then false else even(n - 1)")
+
+@test
+fn missing_return()
+    let sign = """
+        fn sign(n: int) -> str
+            if n > 0 then
+                return "+"
+            else if n < 0 then
+                return "-"
+        """
+    has_codes(["E123"], "", sign)
+    is_fine("", sign.dedent().trim_end() + "\n    else\n        return \"0\"\n")
+    is_fine("", "fn spin() -> int\n    loop do\n        println(1)")
+    has_codes(["E123"], "", "fn spin() -> int\n    loop do\n        break")
+    is_fine("", "fn f(x: int?) -> int\n    match x do\n        case Some(n) then return n\n        case none then panic(\"nothing\")")
+    is_fine("", "fn f() -> int\n    while true do\n        println(1)")
+    assert_eq(codes("fn main() -> int\n    println(1)\n"), ["E123"])
+    is_fine("", "fn f() -> void!str\n    println(1)")
+
+@test
+fn closures()
+    is_fine("let v = [3, 1, 2]\nlet w: Vec(str) = v.map(n => f\"{n}\")\nprintln(w, v.filter(n => n > 1).fold(0, (a, n) => a + n))")
+    has_codes(["E110"], "let v = [1]\nlet w: Vec(str) = v.map(n => n + 1)")
+    has_codes(["E104"], "println([1].map(n => n.trim()))")
+    has_codes(["E110"], "println([1].filter(n => n + 1))")
+    has_codes(["E110"], "println([1].map((a, b) => a))")
+    is_fine("let add = fn(a: int, b: int) -> int = a + b\nlet n: int = add(2, 3)\nprintln(n)")
+    has_codes(["E110"], "let add = fn(a: int, b: int) -> int = a + b\nadd(\"a\", 1)")
+    has_codes(["E111"], "let add = fn(a: int, b: int) -> int = a + b\nadd(1)")
+    is_fine("let parse = fn(s: str) -> int!str = Ok(try s.parse(int))\nprintln(parse(\"4\"))")
+    is_fine("[1, 2].for_each(x => println(x))\n[1, 2].for_each(println)")
+    is_fine("let twice = f => x => f(f(x))\nprintln(twice(x => x + 1)(5))")
+
+@test
+fn generic_functions()
+    let header = """
+        fn largest[T](items: Vec(T)) -> T?
+            let mut best: T? = none
+            for it in items do
+                if best.is_none() or it > best.unwrap() then
+                    best = Some(it)
+            return best
+        fn twice[T](f: fn(T) -> T, x: T) -> T = f(f(x))
+        fn pair[A, B](a: A, b: B) -> (A, B) = (a, b)
+        """
+    is_fine("let n: int? = largest([3, 1])\nlet s: str = twice(s => s + \"!\", \"a\")\nlet (a, b) = pair(1, \"x\")\nprintln(n, s, a + 1, b.len())", header)
+    has_codes(["E110"], "let n: str? = largest([3, 1])", header)
+    has_codes(["E110"], "let (a, b) = pair(1, \"x\")\nprintln(a + b)", header)
+    has_codes(["E110"], "", "fn f[T](x: T) -> int = x")
+
+@test
+fn types_as_arguments()
+    is_fine("let n: int = \"4\".parse(int).unwrap()\nlet x = \"4\".parse(float).unwrap_or(0)\nprintln(n, x + 0.5)")
+    has_codes(["E110"], "let n: str = \"4\".parse(int).unwrap()")
+    let header = "fn many(T: type, x: T) -> Vec(T) = [x, x]"
+    is_fine("let v: Vec(int) = many(int, 4)\nprintln(v)", header)
+    has_codes(["E110"], "println(many(int, \"a\"))", header)
+
+# ---------------------------------------------------------------- structs, enums, traits
+
+@test
+fn generic_structs()
+    let header = """
+        struct Stack(T)
+            items: Vec(T) = []
+        impl[T] Stack(T)
+            fn new() -> Stack(T) = Stack{}
+            fn push(mut self, x: T)
+                self.items.push(x)
+            fn pop(mut self) -> T? = self.items.pop()
+        """
+    is_fine("let mut s = Stack.new()\ns.push(1)\nlet x: int? = s.pop()\nprintln(x)", header)
+    has_codes(["E110"], "let mut s = Stack.new()\ns.push(1)\ns.push(\"a\")", header)
+    has_codes(["E110"], "let mut s: Stack(str) = Stack.new()\ns.push(1)", header)
+    is_fine("let mut s = Stack(int).new()\ns.push(1)", header)
+    has_codes(["E110"], "let mut s = Stack(int).new()\ns.push(\"a\")", header)
+
+@test
+fn enums()
+    let header = """
+        enum Shape
+            Circle(radius: float)
+            Rect(float, float)
+            Empty
+        """
+    is_fine("let s = Circle(2)\nlet t: Shape = Shape.Rect(1, 2.5)\nprintln(s, t, Empty, Shape.Circle(radius: 1))", header)
+    has_codes(["E110"], "println(Circle(\"a\"))", header)
+    has_codes(["E111"], "println(Rect(1))", header)
+    has_codes(["E111"], "println(Empty())", header)
+    has_codes(["E104"], "println(Shape.Square)", header)
+    has_codes(["E110"], "match 5 do\n    case Circle(r) then println(r)\n    case _ then ()", header)
+
+@test
+fn traits()
+    let header = """
+        trait Shape
+            fn area(self) -> float
+            fn name(self) -> str = "shape"
+        struct Square
+            side: float
+        impl Square as Shape
+            fn area(self) -> float = self.side * self.side
+        fn describe(s: Shape) -> str = f"{s.name()} {s.area()}"
+        fn biggest[T: Shape](a: T, b: T) -> T = if a.area() > b.area() then a else b
+        """
+    is_fine("let s = Square{ side: 2 }\nprintln(describe(s), s.name(), biggest(s, s).side)", header)
+    has_codes(["E110"], "println(describe(5))", header)
+    has_codes(["E110"], "println(biggest(5, 6))", header)
+    has_codes(["E104"], "", header.dedent() + "fn f(s: Shape) = s.volume()")
+    is_fine("let all: Vec(Shape) = [Square{ side: 1 }]\nprintln(all.map(s => s.area()).sum())", header)
+
+@test
+fn missing_trait_methods()
+    let trait_text = "trait Shape\n    fn area(self) -> float64\n    fn name(self) -> str = \"shape\"\nstruct Sq\n    side: float64\n"
+    has_codes(["E126"], "", trait_text + "impl Sq as Shape\n    fn perimeter(self) -> float64 = self.side * 4.0\n")
+    has_message("`Sq` does not implement `area`, required by trait `Shape`", "", trait_text + "impl Sq as Shape\n    fn perimeter(self) -> float64 = 1.0\n")
+    has_codes(["E126"], "", trait_text + "impl Sq as Shape\n    fn area(self) -> str = \"a\"\n")
+    has_codes(["E126"], "", trait_text + "impl Sq as Shape\n    fn area(self, x: int) -> float64 = 1.0\n")
+    has_codes(["E102"], "", "struct P\nimpl P as Nothing\n    fn f(self) = 1")
+
+@test
+fn iteration()
+    is_fine("for i in 0..3 do println(i + 1)\nfor (k, v) in { \"a\": 1 } do println(k.len() + v)\nfor c in \"abc\" do println(c.to_upper())")
+    has_codes(["E110"], "for i in 5 do println(i)")
+    has_message("`int` is not iterable", "for i in 5 do println(i)")
+    let header = """
+        struct Countdown
+            n: int
+        impl Countdown as Iterator(int)
+            fn next(mut self) -> int?
+                if self.n == 0 then return none
+                self.n -= 1
+                return Some(self.n)
+        """
+    is_fine("for i in Countdown{ n: 3 } do println(i * 2)\nlet v: Vec(int) = Countdown{ n: 3 }.map(x => x + 1).to_vec()\nprintln(v)", header)
+    has_codes(["E110"], "for i in Countdown{ n: 3 } do println(i + \"a\")", header)
+
+# ---------------------------------------------------------------- patterns
+
+let COLOR = "enum Color\n    Red\n    Green\n    Blue\n"
+
+@test
+fn matches_cover_all_values()
+    has_codes(["E112"], "let c = Red\nmatch c do\n    case Red then println(1)\n    case Green then println(2)", COLOR)
+    has_message("`Blue` is not covered", "let c = Red\nmatch c do\n    case Red then println(1)\n    case Green then println(2)", COLOR)
+    is_fine("let c = Red\nmatch c do\n    case Red then println(1)\n    case Green | Blue then println(2)", COLOR)
+    has_codes(["E112"], "let n = 3\nmatch n do\n    case 1 then println(1)")
+    has_codes(["E112"], "let n: int? = Some(3)\nmatch n do\n    case Some(x) if x > 1 then println(x)\n    case None then println(0)")
+    has_codes(["E112"], "match true do\n    case true then println(1)")
+    is_fine("match true do\n    case true then println(1)\n    case false then println(2)")
+
+@test
+fn nested_matches_cover_all_values()
+    let start = "let a: int? = Some(1)\nlet b: int!str = Ok(2)\nlet s = match (a, b) do\n    case (Some(x), Ok(y)) then x + y\n    case (Some(x), Err(_)) then x\n"
+    is_fine(start + "    case (None, _) then 0\nprintln(s)")
+    has_codes(["E112"], start + "println(s)")
+    has_message("`(none, _)`", start + "println(s)")
+    is_fine("match [1, 2] do\n    case [] then println(0)\n    case [x] then println(x)\n    case [x, .., y] then println(x + y)")
+    has_codes(["E112"], "match [1, 2] do\n    case [] then println(0)\n    case [x] then println(x)")
+    has_codes(["E112"], "let x: bool?? = none\nmatch x do\n    case Some(Some(true)) then println(1)\n    case Some(none) then println(2)\n    case none then println(3)")
+
+@test
+fn patterns_have_types()
+    has_codes(["E110"], "match 5 do\n    case \"a\" then println(1)\n    case _ then ()")
+    has_codes(["E110"], "match 5 do\n    case Some(x) then println(x)\n    case _ then ()")
+    has_codes(["E110"], "match (1, 2) do\n    case (a, b, c) then println(a)\n    case _ then ()")
+    is_fine("match Some(\"a\") do\n    case Some(s) then println(s.len())\n    case none then ()")
+    has_codes(["E110"], "match Some(\"a\") do\n    case Some(s) then println(s + 1)\n    case none then ()")
+    has_codes(["E110"], "match (1, \"a\") do\n    case (1, x) | (x, _) then println(x)\n    case _ then ()")
+    has_codes(["E101"], "let (a, a) = (1, 2)")
+    has_codes(["E112"], "let Some(x) = Some(1)")
+    is_fine("if let Some(x) = Some(1) then println(x + 1)\nlet mut v = [1]\nwhile let Some(x) = v.pop() do println(x)")
+
+@test
+fn free_form_data()
+    is_fine("println(json.stringify({ \"a\": [1, \"b\", { \"c\": none }], \"d\": true }))", "use axstd.json")
+    is_fine("let v: Map(str, any) = { \"a\": [1, \"b\"], \"c\": 1.5 }\nprintln(v)")
+    is_fine("println(json.parse_as((int, str))(\"[1, 2]\"))", "use axstd.json")
+
+@test
+fn tasks()
+    is_fine("let t = task do 5\nlet n: int = t.join()\nprintln(n)")
+    has_codes(["E110"], "let t = task do 5\nlet n: str = t.join()")
+    is_fine("let t = task do\n    println(try \"4\".parse(int))\nprintln(t.join().is_ok())")
+    is_fine("""
+        let ch: Channel(int) = Channel.new()
+        task do ch.send(1)
+        let x = select
+            case n = ch.recv() then n
+            case timeout(10) then 0
+        println(x + 1)
+        """)
+    has_codes(["E110"], "let ch: Channel(int) = Channel.new()\nch.send(\"a\")")
+
+@test
+fn values_of_branches()
+    has_codes(["E110"], "let x = if true then 1 else \"a\"")
+    has_message("incompatible types `int` and `str`", "let x = if true then 1 else \"a\"")
+    is_fine("let x: float = if true then 1 else 2.5\nlet y: int? = if true then 1 else none\nprintln(x, y)")
+    has_codes(["E110"], "let x = match 1 do\n    case 1 then 1\n    case _ then \"a\"")
+    is_fine("let x = if true then 1 else panic(\"no\")\nprintln(x + 1)")
+    has_codes(["E110"], "let x = if true then 1")
+
+# ---------------------------------------------------------------- narrowing
+
+@test
+fn tests_with_is_tell_types()
+    is_fine("", "fn f(x: any) -> int\n    if x is int then return x + 1\n    return 0")
+    has_codes(["E104"], "", "fn f(x: any) -> int\n    if x is str then return x.lenght()\n    return 0")
+    has_codes(["E104"], "", "fn f(x: any) -> int\n    if x is not str then return 0\n    return x.lenght()")
+    has_codes(["E104"], "", "fn f(x: any) -> bool = x is str and x.lenght() > 0")
+    is_fine("", "fn f(x: any) -> bool = x is not str or x.len() > 0")
+
+# ---------------------------------------------------------------- mutability
+
+@test
+fn immutable_bindings()
+    has_codes(["E122"], "let n = 1\nn = 2")
+    has_message("cannot assign twice to immutable binding `n`", "let n = 1\nn = 2")
+    is_fine("let mut n = 1\nn = 2\nn += 1")
+    has_codes(["E122"], "let v = [1]\nv.push(2)")
+    has_message("cannot call `push` on immutable binding `v`", "let v = [1]\nv.push(2)")
+    has_help("let mut v", "let v = [1]\nv.push(2)")
+    has_codes(["E122"], "let v = [1]\nv[0] = 2")
+    has_message("cannot assign through immutable binding `v`", "let v = [1]\nv[0] = 2")
+    has_codes(["E122"], "for i in 0..3 do\n    i = 5")
+    has_codes(["E122"], "LIMIT = 5", "const LIMIT = 4")
+    has_codes(["E122"], "let s = \"abc\"\ns[0] = \"x\"")
+    has_codes(["E110"], "let mut n = 1\nn = \"a\"")
+    has_codes(["E110"], "let mut n = 1\nn += 0.5")
+    is_fine("let mut a = [1, 2]\nlet mut i = 0\na[i] = 5\n(a[0], i) = (i, a[0])\nprintln(a, i)")
+
+@test
+fn immutable_self()
+    let text = "struct C\n    n: int\nimpl C\n    fn bump(self)\n        self.n += 1\n"
+    has_codes(["E122"], "", text)
+    has_message("cannot assign to `self` in a method that takes immutable `self`", "", text)
+    is_fine("", text.replace("bump(self)", "bump(mut self)"))
+    has_codes(["E122"], "let c = C{ n: 1 }\nc.bump()", text.replace("bump(self)", "bump(mut self)"))
+    is_fine("let mut c = C{ n: 1 }\nc.bump()", text.replace("bump(self)", "bump(mut self)"))
+
+@test
+fn immutable_parameters()
+    has_codes(["E122"], "", "fn f(v: Vec(int))\n    v.push(1)")
+    is_fine("", "fn f(mut v: Vec(int))\n    v.push(1)")
+    is_fine("", "fn f(v: mut ref Vec(int))\n    v.push(1)")
+    let bump = "fn bump(n: mut ref int)\n    *n += 1"
+    is_fine("let mut n = 1\nbump(mut ref n)", bump)
+    has_codes(["E110"], "let mut n = 1\nbump(n)", bump)
+    has_codes(["E122"], "let n = 1\nbump(mut ref n)", bump)
+    has_codes(["E122"], "", bump.replace("*n", "n"))
+    has_help("write `*n`", "", bump.replace("*n", "n"))
+    is_fine("let mut n = 1\nlet r = mut ref n\n*r += 1")
+
+@test
+fn shared_values_can_be_changed()
+    is_fine("let m = Mutex.new([1])\nlet mut v = m.lock()\nv.push(2)\nlet n = Arc.new(Mutex.new(1))\nn.clone().lock()", "use axstd.sync.{ Arc, Mutex }")
+    is_fine("let mut m = { \"a\": [1] }\nlet v = m.get_mut(\"a\").unwrap()\nv.push(2)")
+    has_codes(["E122"], "let mut m = { \"a\": [1] }\nlet v = m.get(\"a\").unwrap()\nv.push(2)")
+
+# ---------------------------------------------------------------- errors
+
+@test
+fn try_needs_a_function_that_can_fail()
+    let f = "fn f() -> int\n    let n = try \"4\".parse(int)\n    return n"
+    has_codes(["E110"], "", f)
+    is_fine("", f.replace("-> int", "-> int!str").replace("return n", "return Ok(n)"))
+    has_codes(["E110"], "", "fn f()\n    try \"4\".parse(int)")
+    has_help("void!str", "", "fn f()\n    try \"4\".parse(int)")
+    is_fine("", "fn f() -> int?\n    let n = try [1].first()\n    return Some(n)")
+    has_codes(["E110"], "", "fn f() -> int!str\n    let n = try [1].first()\n    return Ok(n)")
+    has_codes(["E110"], "let x = try 5")
+    assert_eq(codes("fn main() -> int\n    let n = try \"4\".parse(int)\n    return n\n"), [])
+
+@test
+fn errors_are_converted()
+    let header = """
+        enum Failure
+            Bad(str)
+            Io(int)
+        """
+    is_fine("", header.dedent() + "fn f() -> int!Failure = Ok(try \"4\".parse(int))")
+    has_codes(["E110"], "", "struct E\nfn g() -> int!E = Err(E{})\nfn f() -> int!int = Ok(try g())")
+    is_fine("", "struct E\nfn g() -> int!E = Err(E{})\nfn f() -> int!str = Ok(try g())")
+
+@test
+fn fallbacks()
+    is_fine("let n: int = try \"4\".parse(int) or 0\nprintln(n)")
+    has_codes(["E110"], "let n = try \"4\".parse(int) or \"a\"")
+    let text = "let n = try \"x\".parse(int) catch e then\n    println(e)\nprintln(n)"
+    has_codes(["E124"], text)
+    has_message("the `catch` block for `n` must exit", text)
+    is_fine(text.replace("println(e)", "println(e)\n    return"))
+    is_fine("let n = try \"x\".parse(int) catch e then e.len()\nprintln(n + 1)")
+
+@test
+fn loop_control()
+    has_codes(["E125"], "break")
+    has_codes(["E125"], "continue")
+    has_codes(["E125"], "for i in 0..3 do\n    let f = () =>\n        break\n        1\n    f()")
+    is_fine("for i in 0..3 do\n    if i == 1 then continue\n    break")
+
+# ---------------------------------------------------------------- whole programs
+
+@test
+fn no_complaints_about_rich_code()
+    is_fine("""
+        let words = "a bb ccc".split(" ")
+        let lens = words.map(w => w.len()).filter(n => n > 1)
+        let total = lens.fold(0, (acc, n) => acc + n)
+        let pairs = words.zip(lens)
+        for (w, n) in pairs do
+            println(f"{w}={n}")
+        let (a, b) = (1, "x")
+        println(largest([3, 1]), twice(x => x + 1, total), a, b)
+        let r: int!str = Ok(1)
+        println(r.map(x => x * 2).unwrap_or(0), r.ok().unwrap_or(0))
+        let mut groups: Map(str, Vec(int)) = {}
+        for i in 0..10 do
+            groups.get_or_insert(if i % 2 == 0 then "even" else "odd", []).push(i)
+        let best = groups.entries().sort_by((x, y) => y.1.sum() - x.1.sum()).first()
+        if let Some((name, values)) = best then println(name.to_upper(), values.len())
+        let tasks = [1, 2, 3].map(n => task do n * 2)
+        println(tasks.map(t => t.join()).sum())
+        println(5 |> inc() |> inc(), Shape.Circle(1.5).area())
+        """, """
+        use Core
+        fn largest[T](items: Vec(T)) -> T?
+            let mut best: T? = none
+            for it in items do
+                if best.is_none() or it > best.unwrap() then
+                    best = Some(it)
+            return best
+        fn twice(f: fn(int) -> int, x: int) -> int = f(f(x))
+        fn inc(x: int) -> int = x + 1
+        enum Shape
+            Circle(radius: float)
+            Square(side: float)
+        impl Shape
+            fn area(self) -> float = match self do
+                case Circle(r) then 3.14 * r * r
+                case Square(s) then s * s
+        """)
+
+@test
+fn the_standard_library_is_correct()
+    # in a process of its own: the library has to be loaded in another way
+    ()

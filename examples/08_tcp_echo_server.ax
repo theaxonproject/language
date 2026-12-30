@@ -1,7 +1,8 @@
 use Core
+use Io.{ IoError }
 use Net.{ TcpListener, TcpStream }
 
-fn handle_client(mut stream: TcpStream)
+fn handle_client(mut stream: TcpStream) -> void!IoError
     let mut buf = [0_u8; 4096]
 
     loop do

@@ -1,0 +1,2138 @@
+## The type checker.
+##
+## It goes through the functions of a program once and works out the type of
+## every expression. What is expected of an expression flows inwards (`want`),
+## what it turned out to be flows outwards. Types that are not declared are
+## inferred within a function; signatures must be written down, except for the
+## result of functions of the form `fn name(...) = expression`.
+##
+## `any` turns the checks off: such values are checked while the program runs.
+
+use axon.ast
+use axon.ast.{ Node, Kind, Diagnostic }
+use axon.modules
+use axon.modules.{ Program, signature, type_from, complete, owner_env, generics_of, alias_type }
+use axon.patterns
+use axon.types
+use axon.types.{ Type, TypeDecl, Tk, Sort, Field, Variant, Member, TraitImpl, Owner, Env, Param, Fun, Global, Decl, Module }
+use axon.types.{ ANY, FREE, NEVER, VOID, BOOL, INT, FLOAT, STR, MODULE, OPTION, RESULT, VEC, MAP, RANGE, CHANNEL, FUNCTION, TYPE }
+use axon.types.{ named, option_of, result_of, vec_of, map_of, range_of, task_of, meta_of, tuple_of, fn_of, fresh, prune, show, subst }
+use axon.types.{ with_params, unify, conversion, implements, trait_args, similar }
+use axstd.runtime
+
+## A variable inside of a function.
+struct Local
+    name: str
+    of: Type
+    ## The type before `is` narrowed it down.
+    declared: Type
+    ## May the variable be assigned to?
+    mutable: bool
+    ## May the value be changed through the variable?
+    open: bool
+    node: Node
+    ## "let", "param", "self", "pattern", "for" or "fn"
+    role: str
+    ## For functions: the declaration.
+    fun: any = none
+    used: bool = false
+
+struct Loop
+    broken: bool = false
+
+## The function, closure or task that is being checked.
+struct Frame
+    ## "" for closures.
+    name: str
+    result: Type
+    is_main: bool = false
+    loops: Vec(Loop) = []
+
+## A variable for a type that got `int` from a value and can still become a
+## floating-point type, like the elements of `[1, 2.5]`.
+struct Soft
+    of: Type
+    nodes: Vec(Node)
+
+## What a name or path stands for before the program runs.
+enum Static
+    Nothing
+    ## Something that does not exist, and that has been reported.
+    Bad
+    Function(Fun, any)
+    OfType(Type)
+    Namespace(Module)
+    Case(Variant, Type)
+    Value(Global)
+
+## A member of a type, with what is needed to find out its type.
+struct Found
+    member: Member
+    receiver: Type
+    ## For members of traits: the arguments of the trait.
+    trait_args: Vec(Type)
+
+## The types of a function for a certain call.
+struct Signature
+    self_type: Type
+    params: Vec(Type)
+    result: Type
+
+## The value of an expression with several branches.
+struct Join
+    target: Type
+    ## Is nothing expected from outside?
+    free: bool
+    what: str
+    result: Type
+    void: bool = false
+
+## Something about a place in the text, for editors.
+struct Note
+    start: int
+    end: int
+    of: Type
+    ## Where the name is declared: a Module and a Node, or none.
+    module: any = none
+    node: any = none
+
+struct Checker
+    module: Module
+    env: Env
+    vars: Map(str, Local) = {}
+    undo: Vec((str, Local?)) = []
+    frame: Frame
+    soft: Vec(Soft) = []
+    ## The variable that is being initialized, for messages.
+    naming: str = ""
+    ## Calls that return a `mut ref`.
+    references: Vec(Node) = []
+    ## Editors ask for the types of all expressions.
+    notes: Vec(Note) = []
+    recording: bool = false
+    ## Variables that nobody uses.
+    unused: Vec(Local) = []
+
+const OPERATORS = ["+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>"]
+const METHODS = ["add", "sub", "mul", "div", "rem", "bit_and", "bit_or", "bit_xor", "shl", "shr"]
+
+fn checker_for(m: Module) -> Checker
+    let vars: Map(str, Local) = {}
+    let env = Env{ module: m, names: {}, self_type: none, vars: vars }
+    return Checker{ module: m, env: env, vars: vars, frame: Frame{ name: "", result: VOID } }
+
+# ---------------------------------------------------------------- members of types
+
+## Looks for a method or constant of a type.
+fn find(t: Type, name: str) -> Found?
+    let t = prune(t)
+    if t.kind == Tk.Param then
+        for b in t.decl.bounds do
+            if let Some(m) = b.decl.members.get(name) then return Some(Found{ member: m, receiver: t, trait_args: b.args })
+    else
+        let mut decl: any = t.decl
+        while decl is not none do
+            if let Some(m) = decl.members.get(name) then return Some(Found{ member: m, receiver: t, trait_args: t.args })
+            for i in decl.traits do
+                if let Some(m) = i.trait_type.members.get(name) then
+                    owner_env(i.owner)
+                    return Some(Found{ member: m, receiver: t, trait_args: types.impl_args(i, t) })
+            decl = decl.fallback
+        if t.decl.transparent then
+            if let Some(found) = find(_first_field(t), name) then return Some(found)
+    return match types.builtin("any").members.get(name) do
+        case Some(m) then Some(Found{ member: m, receiver: t, trait_args: [] })
+        case none then none
+
+fn _first_field(t: Type) -> Type
+    complete(t.decl)
+    return with_params(t.decl.generics, t.args, () => subst(t.decl.fields[0].of))
+
+## The type of a field of a struct.
+fn field_type(t: Type, name: str) -> Type?
+    let t = prune(t)
+    if t.decl.sort == Sort.Struct then
+        complete(t.decl)
+        if let Some(f) = t.decl.fields.find(f => f.name == name) then
+            return Some(if f.of.open then with_params(t.decl.generics, t.args, () => subst(f.of)) else f.of)
+        if t.decl.transparent then return field_type(_first_field(t), name)
+    if t.decl.sort == Sort.Enum then # a named value of a variant
+        complete(t.decl)
+        for v in t.decl.variants do
+            if let Some(f) = v.fields.find(f => f.name == name) then
+                return Some(if f.of.open then with_params(t.decl.generics, t.args, () => subst(f.of)) else f.of)
+    if same(t.decl, RANGE) and (name == "start" or name == "end") then return Some(t.args[0])
+    return none
+
+## The names of all members of a type, for suggestions and for editors.
+fn members_of(t: Type) -> Vec(str)
+    let t = prune(t)
+    let mut out: Vec(str) = []
+    if t.kind == Tk.Param then
+        for b in t.decl.bounds do out.extend(b.decl.members.keys())
+    else
+        complete(t.decl)
+        out.extend(t.decl.fields.map(f => f.name))
+        let mut decl: any = t.decl
+        while decl is not none do
+            out.extend(decl.members.keys())
+            for i in decl.traits do out.extend(i.trait_type.members.keys())
+            decl = decl.fallback
+        if t.decl.transparent then out.extend(members_of(_first_field(t)))
+    out.extend(types.builtin("any").members.keys())
+    return out.unique()
+
+## A type without variables: what is still unknown becomes `any`.
+fn settle(t: Type) -> Type
+    let t = prune(t)
+    if t.kind == Tk.Var then return ANY
+    if not t.open or t.args.is_empty() then return t
+    let args = t.args.map(settle)
+    return Type{ kind: t.kind, decl: t.decl, args: args, open: args.any(a => a.open), required: t.required, variadic: t.variadic }
+
+## The expression that yields the value of a block.
+fn value_node(n: Node) -> Node
+    let mut n = n
+    while n.kind == Kind.Block and not n.list.is_empty() do n = n.list[n.list.len() - 1]
+    return n
+
+fn _has_value(n: Node) -> bool
+    return match n.kind do
+        case Kind.Let | Kind.Assign | Kind.For | Kind.While | Kind.WhileLet | Kind.Loop | Kind.Group | Kind.With then false
+        case Kind.Defer | Kind.Return | Kind.Break | Kind.Continue | Kind.Error then false
+        case Kind.Fn then n.has(ast.LAMBDA)
+        case _ then true
+
+## Expressions that can turn out to have no value.
+fn _is_action(n: Node) -> bool
+    return match n.kind do
+        case Kind.Call | Kind.If | Kind.IfLet | Kind.Match | Kind.Select | Kind.Block | Kind.Try then true
+        case _ then false
+
+fn _plural(n: int, what: str) -> str = if n == 1 then f"1 {what}" else f"{n} {what}s"
+
+fn _were(n: int) -> str = if n == 1 then "was" else "were"
+
+fn _a(name: str) -> str = if "aeiou".contains(name.sub(0, 1).to_lower()) then f"an {name}" else f"a {name}"
+
+# ---------------------------------------------------------------- basics
+
+impl Checker
+    fn fail(mut self, code: str, n: Node, message: str, help: str = "") = self.module.report(code, n, message, help)
+
+    fn bind(mut self, name: str, of: Type, node: Node, role: str, mutable: bool = false, open: bool = false, fun: any = none)
+        self.undo.push((name, self.vars.get(name)))
+        self.vars.insert(name, Local{ name: name, of: of, declared: of, mutable: mutable, open: open or mutable, node: node, role: role, fun: fun })
+        if self.recording then self.notes.push(Note{ start: node.pos, end: node.pos + name.len(), of: of, module: self.module, node: node })
+
+    ## Forgets the variables that were declared since `mark = undo.len()`.
+    fn leave(mut self, mark: int)
+        while self.undo.len() > mark do
+            let (name, old) = self.undo.pop().unwrap()
+            if let Some(v) = self.vars.get(name) then
+                if not v.used and (v.role == "let" or v.role == "for" or v.role == "pattern") and not name.starts_with("_") then self.unused.push(v)
+            match old do
+                case Some(v) then self.vars.insert(name, v)
+                case none then self.vars.remove(name)
+
+    # -- does a value fit? -------------------------------------------------
+
+    ## Tells whether the value of `n` can stand where `want` is expected, and
+    ## notes the conversion that this takes. With `declared` the interpreter
+    ## knows the type itself, and converts without being told.
+    fn fit(mut self, n: Node, have: Type, want: Type, declared: bool = false) -> bool
+        let h = prune(have)
+        if want.kind == Tk.Var then
+            let mut root = want
+            while root.bound and root.link.kind == Tk.Var do root = root.link
+            if not root.bound then
+                if same(h, INT) then self.soft.push(Soft{ of: root, nodes: [n] })
+                return unify(root, h)
+            let w = root.link
+            if same(w, INT) and h.is_number() then
+                if let Some(s) = self.soft.find(s => same(s.of, root)) then
+                    if same(h, INT) then
+                        s.nodes.push(n)
+                        return true
+                    if h.kind == Tk.Float or s.nodes.all(x => value_node(x).kind == Kind.Int) then
+                        types.rebind(root, h)
+                        for x in s.nodes do self.convert(x, conversion(h, INT), h, false)
+                        return true
+            if w.kind == Tk.Meta and h.kind == Tk.Meta and not unify(w, h) then # `if x then Map else Vec`
+                types.rebind(root, meta_of(ANY))
+                return true
+        let code = conversion(want, h)
+        if code < 0 then return false
+        if code > 0 then self.convert(n, code, prune(want), declared)
+        return true
+
+    fn convert(mut self, n: Node, code: int, want: Type, declared: bool)
+        let node = value_node(n)
+        if node.kind == Kind.Int and want.kind == Tk.Int then
+            let (low, high) = _limits(want.decl.name)
+            if node.value < low or node.value > high then
+                self.fail("E110", node, f"the value {node.value} does not fit in `{want.decl.name}`")
+                return
+        if not declared then self.module.hints.push((node.pos, node.end, code))
+
+    fn mismatch(mut self, n: Node, have: Type, want: Type, what: str)
+        let node = value_node(n)
+        let found = if node.kind == Kind.NONE then "none" else show(have)
+        let mut help = _advice(have, want)
+        if prune(have).kind == Tk.Void and node.kind == Kind.If and not node.c.exists() then help = "an `if` without `else` has no value"
+        self.fail("E110", node, (if what == "" then "" else what + ": ") + f"expected `{show(want)}`, found `{found}`", help)
+
+    ## Checks an expression that has to be of a certain type.
+    fn check(mut self, n: Node, want: Type, what: str = "", declared: bool = false) -> Type
+        let have = self.expr(n, want)
+        if not self.fit(n, have, want, declared) then self.mismatch(n, have, want, what)
+        return have
+
+    fn condition(mut self, n: Node)
+        let have = self.expr(n, BOOL)
+        if self.fit(n, have, BOOL, true) then return
+        let t = prune(have)
+        let help = if t.is_number() then "compare it with something: `x != 0`" else if t.is_option() then "ask for `is not none`, or use `if let Some(x) = ...`" else if t.is_result() then "use `.is_ok()`, or `if let Ok(x) = ...`" else if t.kind == Tk.Str or same(t.decl, VEC) or same(t.decl, MAP) then "use `not x.is_empty()`" else ""
+        self.fail("E110", n, f"a condition must be a `bool`, found `{show(have)}`", help)
+
+    # -- names -------------------------------------------------------------
+
+    fn meaning(mut self, d: Decl) -> Static
+        return match d do
+            case Decl.Function(f) then Static.Function(f, none)
+            case Decl.Named(t) then Static.OfType(_open_type(t))
+            case Decl.Alias(a) then Static.OfType(alias_type(a))
+            case Decl.Variable(g) then Static.Value(g)
+            case Decl.Case(w) then if w.ambiguous then Static.Nothing else Static.Case(w.variant, _open_type(w.variant.decl))
+            case Decl.Namespace(m) then Static.Namespace(m)
+
+    ## What a path like `Http.StatusCode.OK` or `Vec(int)` stands for;
+    ## `Nothing` for values that only exist while the program runs.
+    fn static(mut self, n: Node) -> Static
+        match n.kind do
+            case Kind.Name then
+                if self.vars.contains_key(n.name) or self.env.names.contains_key(n.name) then return Static.Nothing
+                if n.name == "Self" and self.env.self_type is not none then return Static.OfType(self.env.self_type)
+                return match self.module.lookup(n.name) do
+                    case Some(d) then self.meaning(d)
+                    case none then Static.Nothing
+            case Kind.Field then
+                match self.static(n.a) do
+                    case Static.Namespace(m) then
+                        if let Some(d) = m.names.get(n.name) then return self.meaning(d)
+                        self.fail("E100", n, f"module `{m.name}` has no member `{n.name}`", similar(n.name, m.names.keys()))
+                        return Static.Bad
+                    case Static.OfType(t) then return self.static_member(t, n)
+                    case Static.Bad then return Static.Bad
+                    case _ then return Static.Nothing
+            case Kind.Call then
+                if n.list.is_empty() or n.has(ast.PIPED) then return Static.Nothing
+                if let Static.OfType(t) = self.static(n.a) then
+                    let mut args: Vec(Type) = []
+                    for a in n.list do
+                        match self.as_type(a) do
+                            case Some(arg) then args.push(arg)
+                            case none then return Static.Nothing
+                    if t.decl.generics.len() < args.len() then
+                        self.fail("E111", n, f"`{t.decl.name}` takes {_plural(t.decl.generics.len(), "type argument")}, but {args.len()} {_were(args.len())} given")
+                        return Static.Bad
+                    return Static.OfType(named(t.decl, args))
+                return Static.Nothing
+            case _ then return Static.Nothing
+
+    ## `Color.Red`, `Point.new`, `int.MAX`
+    fn static_member(mut self, t: Type, n: Node) -> Static
+        let t = prune(t)
+        if let Some(v) = t.decl.variants.find(v => v.name == n.name) then return Static.Case(v, t)
+        if (t.is_option() and n.name == "Some") or (t.is_result() and (n.name == "Ok" or n.name == "Err")) then
+            return self.meaning(modules.core().names[n.name])
+        if t.is_unknown() or (t.is_option() and (n.name == "None" or n.name == "none")) then return Static.Nothing
+        if let Some(m) = t.decl.statics.get(n.name) then return _as_static(Found{ member: m, receiver: t, trait_args: t.args })
+        if let Some(found) = find(t, n.name) then
+            if not TYPE.members.contains_key(n.name) or t.decl.members.contains_key(n.name) then return _as_static(found)
+        if TYPE.members.contains_key(n.name) then return Static.Nothing
+        let names = t.decl.variants.map(v => v.name).concat(members_of(t))
+        self.fail("E104", n, f"type `{t.decl.name}` has no member `{n.name}`", similar(n.name, names))
+        return Static.Bad
+
+    ## The type that an expression denotes, as in `text.parse(int)`.
+    fn as_type(mut self, n: Node) -> Type?
+        match n.kind do
+            case Kind.Name then
+                if let Some(v) = self.vars.get(n.name) then
+                    v.used = true
+                    let t = prune(v.of)
+                    return if t.kind == Tk.Meta then Some(t.args[0]) else none
+                if let Some(t) = self.env.names.get(n.name) then return Some(t)
+            case Kind.Field | Kind.Call then ()
+            case Kind.Try then
+                if not n.has(ast.QMARK) then return none
+                return Some(option_of(try self.as_type(n.a)))
+            case Kind.Bin then
+                if n.op != "!" then return none
+                return Some(result_of(try self.as_type(n.a), type_from(self.env, n.b)))
+            case Kind.List then
+                if n.list.len() != 1 then return none
+                return Some(vec_of(try self.as_type(n.list[0])))
+            case Kind.Tuple then
+                let mut parts: Vec(Type) = []
+                for x in n.list do parts.push(try self.as_type(x))
+                return Some(tuple_of(parts))
+            case _ then return none
+        return match self.static(n) do
+            case Static.OfType(t) then Some(t)
+            case _ then none
+
+    fn unknown(mut self, n: Node) -> Type
+        if self.env.names.contains_key(n.name) then
+            self.fail("E100", n, f"the type parameter `{n.name}` is not available as a value", "pass the type as an argument: `fn name(T: type, ...)`")
+            return ANY
+        if let Some(Decl.Case(_)) = self.module.lookup(n.name) then
+            self.fail("E100", n, f"several enums have a variant named `{n.name}`", "write it with the name of the enum: `Enum.Variant`")
+            return ANY
+        self.fail("E100", n, f"unknown name `{n.name}`", similar(n.name, self.vars.keys().concat(self.module.known())))
+        return ANY
+
+    ## The type of a constant or variable of a module.
+    fn global(mut self, g: Global) -> Type
+        if g.progress == 2 then return g.of
+        if g.progress == 1 then return ANY
+        let mut c = checker_for(g.module)
+        c.recording = self.recording and same(g.module, self.module)
+        c.check_global(g)
+        self.notes.extend(c.notes)
+        return if g.of is none then ANY else g.of
+
+    fn check_global(mut self, mut g: Global)
+        let n = g.node
+        g.progress = 1
+        if n.kind == Kind.Const then
+            if g.owner is not none then self.env = _with_vars(owner_env(g.owner), self.vars)
+            if n.b.exists() then
+                g.of = type_from(self.env, n.b)
+                self.check(n.c, g.of, f"`{n.name}`", true)
+            else
+                g.of = settle(self.expr(n.c, FREE))
+            g.progress = 2
+            return
+        self.let_statement(n)
+        self.finish_global(n, n.a)
+
+    fn finish_global(mut self, n: Node, pattern: Node)
+        if pattern.kind == Kind.PBind then
+            if let Some(Decl.Variable(g)) = self.module.names.get(pattern.name) then
+                if same(g.node, n) then
+                    g.of = settle(self.vars[pattern.name].of)
+                    g.progress = 2
+        if pattern.kind == Kind.Named then self.finish_global(n, pattern.a)
+        for p in pattern.list do self.finish_global(n, p)
+
+    # -- functions as values ----------------------------------------------
+
+    ## The types of a function for one use of it: its type parameters become
+    ## variables, or what the receiver determines.
+    fn instantiate(mut self, f: Fun, found: any) -> Signature
+        signature(f)
+        if f.result is none then self.infer_result(f)
+        let result = if f.result is none then ANY else f.result
+        let owner_type = if f.owner is none then ANY else f.owner.self_type
+        if f.generics.is_empty() then return Signature{ self_type: owner_type, params: f.types, result: result }
+        let mut fill = f.generics.map(_ => fresh())
+        let mut of_trait = false
+        if found is not none and f.owner is not none then
+            let at = f.generics.len() - f.owner.generics.len()
+            of_trait = f.owner.decl.sort == Sort.Trait
+            if of_trait then
+                for (i, a) in found.trait_args.enumerate() do
+                    if at + i < fill.len() - 1 then fill[at + i] = a
+            if owner_type.kind == Tk.Param then fill[fill.len() - 1] = found.receiver
+        let all = with_params(f.generics, fill, () => [owner_type, result].concat(f.types).map(subst))
+        if found is not none and f.owner is not none and not of_trait then unify(all[0], found.receiver)
+        return Signature{ self_type: all[0], params: all.skip(2), result: all[1] }
+
+    ## `fn double(x: int) = x * 2` does not say what it returns.
+    fn infer_result(mut self, f: Fun)
+        if f.body == 0 then
+            let mut c = checker_for(f.module)
+            c.recording = self.recording and same(f.module, self.module)
+            c.check_function(f)
+            self.notes.extend(c.notes)
+
+    fn function_type(mut self, f: Fun, found: any) -> Type
+        let s = self.instantiate(f, found)
+        let mut params = s.params
+        let mut required = modules.required(f)
+        if f.has_self then
+            params = [s.self_type].concat(params)
+            required += 1
+        return fn_of(params, s.result, required, f.params.any(p => p.variadic))
+
+    fn static_type(mut self, s: Static) -> Type
+        match s do
+            case Static.Function(f, found) then return self.function_type(f, found)
+            case Static.OfType(t) then return meta_of(t)
+            case Static.Namespace(_) then return MODULE
+            case Static.Case(v, t) then
+                complete(v.decl)
+                if v.fields.is_empty() then return t
+                let params = with_params(v.decl.generics, t.args, () => v.fields.map(f => subst(f.of)))
+                return fn_of(params, t, params.len())
+            case Static.Value(g) then return self.global(g)
+            case _ then return ANY
+
+    # -- calls -------------------------------------------------------------
+
+    ## Finds the parameter for every argument; -1 where there is none.
+    fn match_arguments(mut self, label: str, params: Vec(Param), n: Node) -> Vec(int)
+        let mut slots: Vec(int) = []
+        let mut given = [false; params.len()]
+        let mut next = 0
+        let mut extra = false
+        let mut twice = false
+        let variadic = not params.is_empty() and params[params.len() - 1].variadic
+        for a in n.list do
+            let mut at = -1
+            if a.kind == Kind.Named then
+                at = params.position(p => p.name == a.name and not p.variadic).unwrap_or(-1)
+                if at < 0 then
+                    self.fail("E111", a, f"`{label}` has no parameter named `{a.name}`", similar(a.name, params.map(p => p.name)))
+                else if given[at] then
+                    self.fail("E111", a, f"parameter `{a.name}` is given twice")
+                    at = -1
+                    twice = true
+            else
+                if next < params.len() then at = next else if variadic then at = params.len() - 1 else extra = true
+                next += 1
+                if at >= 0 and given[at] and not params[at].variadic then
+                    self.fail("E111", a, f"parameter `{params[at].name}` is given twice")
+                    at = -1
+                    twice = true
+            if at >= 0 then given[at] = true
+            slots.push(at)
+        if extra then
+            self.fail("E111", n, f"`{label}` takes {_plural(params.len(), "argument")} but {n.list.len()} {_were(n.list.len())} given")
+        else if not twice then
+            for (i, p) in params.enumerate() do
+                if not given[i] and not p.optional and not p.variadic then
+                    self.fail("E111", n, f"missing argument `{p.name}` in call to `{label}`")
+        return slots
+
+    fn arguments(mut self, label: str, params: Vec(Param), wanted: Vec(Type), n: Node)
+        let slots = self.match_arguments(label, params, n)
+        # closures come last: the other arguments often tell the types of their parameters
+        let mut later: Vec(int) = []
+        for (i, a) in n.list.enumerate() do
+            let at = slots[i]
+            let value = if a.kind == Kind.Named then a.a else a
+            if at < 0 then
+                self.expr(value, FREE)
+            else if value.kind == Kind.Fn and wanted[at].open then
+                later.push(i)
+            else
+                self.argument(label, params[at], wanted[at], value)
+        for i in later do
+            let a = n.list[i]
+            self.argument(label, params[slots[i]], wanted[slots[i]], if a.kind == Kind.Named then a.a else a)
+
+    fn argument(mut self, label: str, param: Param, want: Type, n: Node)
+        let have = self.expr(n, want)
+        if prune(have).kind == Tk.Void and same(want, ANY) and _is_action(n) then
+            self.fail("E110", n, "this expression has no value")
+            return
+        if not self.fit(n, have, want, not param.of.open) then
+            self.mismatch(n, have, want, f"argument `{param.name}` of `{label}`")
+        else if param.by_ref and not (n.kind == Kind.Ref and n.has(ast.MUT)) then
+            let t = prune(want)
+            if t.is_number() or t.kind == Tk.Str or t.kind == Tk.Bool then
+                self.fail("E110", n, f"`{label}` changes its argument `{param.name}`", "pass a reference: `mut ref x`")
+
+    fn loose_arguments(mut self, n: Node) -> Type
+        for a in n.list do self.expr(if a.kind == Kind.Named then a.a else a, FREE)
+        return ANY
+
+    ## What is expected of the result can tell what the type parameters are.
+    fn expect_result(mut self, result: Type, want: Type)
+        let w = prune(want)
+        if result.open and not w.is_unknown() and not w.is_number() then unify(w, result)
+
+    fn call_function(mut self, f: Fun, found: any, n: Node, want: Type, as_method: bool) -> Type
+        let s = self.instantiate(f, found)
+        self.expect_result(s.result, want)
+        if modules.is_reference(f.node.b) then self.references.push(n)
+        if f.has_self and not as_method then
+            let first = Param{ name: "self", of: s.self_type, node: f.node, optional: false, variadic: false, by_ref: false }
+            self.arguments(f.label(), [first].concat(f.params), [s.self_type].concat(s.params), n)
+        else
+            self.arguments(f.label(), f.params, s.params, n)
+        if f.generics.any(g => not g.decl.bounds.is_empty()) then self.check_bounds(f, s, n)
+        return s.result
+
+    ## Do the types that were found for `[T: Trait]` implement the trait?
+    fn check_bounds(mut self, f: Fun, s: Signature, n: Node)
+        let mut done: Vec(Type) = []
+        for (i, p) in f.params.enumerate() do
+            let of = p.of
+            if of.kind != Tk.Param or done.any(d => same(d, of)) then continue
+            done.push(of)
+            for b in of.decl.bounds do
+                let t = prune(s.params[i])
+                if not implements(t, b.decl) then
+                    let at = if i < n.list.len() then n.list[i] else n
+                    self.fail("E110", at, f"argument `{p.name}` of `{f.label()}`: `{show(t)}` does not implement `{b.decl.name}`")
+
+    ## Calls a function that is only known by its type.
+    fn call_value(mut self, t: Type, n: Node, label: str, want: Type) -> Type
+        let t = prune(t)
+        if t.kind != Tk.Fn then
+            if not t.is_unknown() and t.kind != Tk.Never and not same(t.decl, FUNCTION) then
+                self.fail("E110", n.a, f"{label} of type `{show(t)}` cannot be called")
+            return self.loose_arguments(n)
+        let count = t.args.len() - 1
+        if n.list.len() < t.required or (n.list.len() > count and not t.variadic) then
+            self.fail("E111", n, f"{label} takes {_plural(count, "argument")} but {n.list.len()} {_were(n.list.len())} given")
+            self.loose_arguments(n)
+            return t.result()
+        self.expect_result(t.result(), want)
+        for (i, a) in n.list.enumerate() do
+            if a.kind == Kind.Named then
+                self.expr(a.a, FREE)
+            else
+                self.check(a, t.args[min(i, count - 1)], "argument")
+        return t.result()
+
+    fn call(mut self, n: Node, want: Type) -> Type
+        let callee = n.a
+        if callee.kind == Kind.Name then
+            if let Some(v) = self.vars.get(callee.name) then
+                v.used = true
+                self.note(callee, v.of, self.module, v.node)
+                if v.fun is not none then return self.call_function(v.fun, none, n, want, false)
+                if prune(v.of).kind == Tk.Meta then return self.loose_arguments(n)
+                return self.call_value(v.of, n, f"`{v.name}`", want)
+        let target = self.static(callee)
+        if self.recording then self.note_static(callee, target)
+        match target do
+            case Static.Function(f, found) then return self.call_function(f, found, n, want, false)
+            case Static.Case(v, t) then
+                complete(v.decl)
+                if v.fields.is_empty() then
+                    self.fail("E111", n, f"variant `{v.name}` takes no values", f"write `{v.name}` without parentheses")
+                    self.loose_arguments(n)
+                    return t
+                return self.construct(f"variant `{v.name}`", v.name, v.fields, t, n, want)
+            case Static.OfType(t) then
+                if let Static.OfType(applied) = self.static(n) then return meta_of(applied)
+                let help = if t.decl.sort == Sort.Struct then f"create a value with braces: `{t.decl.name}\{ ... \}`" else if t.is_number() then f"convert a value with `x as {t.decl.name}`" else ""
+                self.fail("E110", callee, f"`{t.decl.name}` is a type, not a function", help)
+                return self.loose_arguments(n)
+            case Static.Namespace(m) then
+                self.fail("E110", callee, f"`{m.name}` is a module, not a function")
+                return self.loose_arguments(n)
+            case Static.Value(g) then return self.call_value(self.global(g), n, f"`{g.name}`", want)
+            case Static.Bad then return self.loose_arguments(n)
+            case Static.Nothing then ()
+        if callee.kind == Kind.Field and not callee.has(ast.PAREN) then
+            return self.call_method(n, callee, self.expr(callee.a, FREE), want)
+        if callee.kind == Kind.OptField and not callee.has(ast.PAREN) then
+            let t = prune(self.expr(callee.a, FREE))
+            if t.is_unknown() then return self.loose_arguments(n)
+            if not t.is_option() then
+                self.fail("E110", callee.a, f"`?.` needs an Option, found `{show(t)}`", "use `.` instead")
+                return self.call_method(n, callee, t, FREE)
+            return _optional(self.call_method(n, callee, t.args[0], FREE))
+        if callee.kind == Kind.Name then
+            self.unknown(callee)
+            return self.loose_arguments(n)
+        return self.call_value(self.expr(callee, FREE), n, "this value", want)
+
+    fn call_method(mut self, n: Node, callee: Node, receiver: Type, want: Type) -> Type
+        let t = prune(receiver)
+        let name = callee.name
+        if t.is_unknown() or t.kind == Tk.Never or same(t, MODULE) then return self.loose_arguments(n)
+        if t.kind == Tk.Meta and not TYPE.members.contains_key(name) then # `T.default()`
+            return match find(t.args[0], name) do
+                case Some(found) then
+                    match found.member do
+                        case Member.Method(f) then self.call_function(f, found, n, want, false)
+                        case _ then self.loose_arguments(n)
+                case none then self.loose_arguments(n)
+        match find(t, name) do
+            case Some(found) then
+                match found.member do
+                    case Member.Method(f) then
+                        if self.recording then self.note_name(callee, self.function_type(f, found), f.module, f.node)
+                        if not f.has_self then
+                            self.fail("E104", callee, f"`{name}` is a function of the type `{f.owner.decl.name}`, not a method of its values", f"write `{f.owner.decl.name}.{name}(...)`")
+                            return self.loose_arguments(n)
+                        if f.mut_self then self.require_mutable(callee.a, n, name)
+                        return self.call_function(f, found, n, want, true)
+                    case Member.Constant(g) then return self.call_value(self.global(g), n, f"`{name}`", want)
+            case none then
+                if let Some(of) = field_type(t, name) then return self.call_value(of, n, f"`{name}`", want)
+                if t.kind == Tk.Param and t.decl.bounds.is_empty() then return self.loose_arguments(n)
+                self.no_member(t, callee, "method")
+                return self.loose_arguments(n)
+
+    fn no_member(mut self, t: Type, n: Node, what: str)
+        let mut help = similar(n.name, members_of(t))
+        if t.is_option() and find(t.args[0], n.name) is not none and not prune(t.args[0]).is_unknown() then
+            help = f"the value may be `none`: use `?.{n.name}`, `if let Some(x) = ...`, or `try`"
+        else if t.is_result() and find(t.args[0], n.name) is not none and not prune(t.args[0]).is_unknown() then
+            help = "handle a possible error first, with `try` or `match`"
+        self.fail(if what == "method" then "E104" else "E103", _name_part(n), f"`{show(t)}` has no {what} `{n.name}`", help)
+
+    ## Creates a value of a variant.
+    fn construct(mut self, what: str, label: str, fields: Vec(Field), t: Type, n: Node, want: Type) -> Type
+        self.expect_result(t, want)
+        let wanted = with_params(t.decl.generics, t.args, () => fields.map(f => subst(f.of)))
+        let mut given = [false; fields.len()]
+        let mut next = 0
+        let mut bad = false
+        for a in n.list do
+            let value = if a.kind == Kind.Named then a.a else a
+            let mut at = next
+            if a.kind == Kind.Named then
+                at = fields.position(f => f.name == a.name).unwrap_or(-1)
+                if at < 0 then
+                    self.fail("E103", a, f"{what} has no field `{a.name}`", similar(a.name, fields.map(f => f.name)))
+                    bad = true
+            else
+                next += 1
+            if at < 0 or at >= fields.len() then
+                bad = bad or at < 0
+                self.expr(value, FREE)
+                continue
+            if given[at] then
+                self.fail("E111", a, f"field `{fields[at].name}` is given twice")
+                bad = true
+            given[at] = true
+            let have = self.expr(value, wanted[at])
+            if not self.fit(value, have, wanted[at], not fields[at].of.open) then
+                let part = if fields[at].name == "" then f"value of `{label}`" else f"field `{fields[at].name}` of `{label}`"
+                self.mismatch(value, have, wanted[at], part)
+        if bad then return t
+        let missing = (0..fields.len()).to_vec().filter(i => not given[i] and not fields[i].optional)
+        if n.kind == Kind.Call and (next > fields.len() or not missing.is_empty()) then
+            self.fail("E111", n, f"{what} takes {_plural(fields.len(), "value")} but {n.list.len()} {_were(n.list.len())} given")
+        else
+            for i in missing do self.fail("E111", n, f"missing field `{fields[i].name}` of {what}")
+        return t
+
+    # -- members -----------------------------------------------------------
+
+    fn field(mut self, n: Node, want: Type) -> Type
+        let target = self.static(n)
+        if self.recording then self.note_static(n, target)
+        if let Static.Nothing = target then return self.member(prune(self.expr(n.a, FREE)), n, want)
+        return self.static_type(target)
+
+    fn member(mut self, t: Type, n: Node, want: Type) -> Type
+        if t.is_unknown() or t.kind == Tk.Never or same(t, MODULE) then return ANY
+        if let Some(of) = field_type(t, n.name) then
+            if self.recording then self.note_field(n, t, of)
+            return of
+        if t.kind == Tk.Meta and not TYPE.members.contains_key(n.name) then
+            if t.args[0].is_option() and n.name.to_lower() == "none" then return t.args[0]
+            return ANY
+        match find(t, n.name) do
+            case Some(found) then
+                match found.member do
+                    case Member.Constant(g) then return self.global(g)
+                    case Member.Method(f) then
+                        if self.recording then self.note_name(n, self.function_type(f, found), f.module, f.node)
+                        let s = self.instantiate(f, found)
+                        let w = prune(want)
+                        # `v.len` is a function; most often the parentheses were forgotten
+                        if f.params.is_empty() and w.kind != Tk.Fn and not same(w.decl, FUNCTION) then
+                            self.fail("E103", _name_part(n), f"`{show(t)}` has no field `{n.name}`", f"`{n.name}` is a method, call it: `{n.name}()`")
+                            return s.result
+                        return fn_of(s.params, s.result, modules.required(f), f.params.any(p => p.variadic))
+            case none then
+                if t.kind == Tk.Param and t.decl.bounds.is_empty() then return ANY
+                self.no_member(t, n, "field")
+                return ANY
+
+    fn index(mut self, n: Node) -> Type
+        let t = prune(self.expr(n.a, FREE))
+        let is_range = n.b.kind == Kind.Range
+        if t.is_unknown() or t.kind == Tk.Never then
+            self.expr(n.b, FREE)
+            return ANY
+        if same(t.decl, MAP) and not is_range then
+            self.check(n.b, t.args[0], "map key")
+            return t.args[1]
+        if t.kind == Tk.Str or same(t.decl, VEC) then
+            let i = prune(self.expr(n.b, INT))
+            if same(i.decl, RANGE) then return t
+            if not i.is_unknown() and i.kind != Tk.Int then
+                self.fail("E110", n.b, f"an index must be an `int`, found `{show(i)}`")
+            return if t.kind == Tk.Str then STR else t.args[0]
+        if t.kind == Tk.Tuple then
+            self.check(n.b, INT, "index")
+            return if n.b.kind == Kind.Int and n.b.value < t.args.len() and n.b.value >= 0 then t.args[n.b.value] else ANY
+        if let Some(found) = find(t, "index") then
+            if let Member.Method(f) = found.member then
+                let s = self.instantiate(f, found)
+                if s.params.len() == 1 then self.check(n.b, s.params[0], "index") else self.expr(n.b, FREE)
+                return s.result
+        self.expr(n.b, FREE)
+        if t.kind != Tk.Param then
+            let help = if t.is_option() then "the value may be `none`: unwrap it first" else ""
+            self.fail("E110", n, f"cannot index a value of type `{show(t)}`", help)
+        return ANY
+
+    # -- operators ---------------------------------------------------------
+
+    fn arithmetic(mut self, op: str, left: Type, right: Type, n: Node, right_node: Node) -> Type
+        let l = prune(left)
+        let r = prune(right)
+        if l.kind == Tk.Never or r.kind == Tk.Never then return ANY
+        if l.decl.sort == Sort.Struct or l.decl.sort == Sort.Enum or l.is_trait() then
+            let method = METHODS[OPERATORS.index_of(op).unwrap()]
+            if let Some(found) = find(l, method) then
+                if let Member.Method(f) = found.member then
+                    let s = self.instantiate(f, found)
+                    if s.params.len() == 1 and not self.fit(right_node, r, s.params[0], true) then
+                        self.mismatch(right_node, r, s.params[0], f"right side of `{op}`")
+                    return s.result
+            self.fail("E110", n, f"cannot apply `{op}` to `{show(l)}` and `{show(r)}`", f"`{l.decl.name}` can define it with a method `{method}`")
+            return ANY
+        if l.is_unknown() then return if r.kind == Tk.Float then FLOAT else ANY
+        if r.is_unknown() then return if l.kind == Tk.Str or l.kind == Tk.Float then l else ANY
+        if l.kind == Tk.Param or r.kind == Tk.Param then return if l.kind == Tk.Param then l else r
+        if op == "+" and l.kind == Tk.Str and r.kind == Tk.Str then return STR
+        if l.kind == Tk.Bool and r.kind == Tk.Bool and (op == "&" or op == "|" or op == "^") then return BOOL
+        if l.kind == Tk.Int and r.kind == Tk.Int then
+            if op == "<<" or op == ">>" then return l
+            if same(l.decl, r.decl) or same(r, INT) then return l
+            if same(l, INT) then return r
+            self.fail("E110", n, f"cannot apply `{op}` to `{show(l)}` and `{show(r)}`", f"convert one of them, for example with `as {show(l)}`")
+            return l
+        if l.is_number() and r.is_number() and "+-*/%".contains(op) then
+            return if l.kind == Tk.Float and (r.kind == Tk.Int or l.decl.name == "float32") then l else r
+        let mut help = ""
+        if (l.kind == Tk.Str or r.kind == Tk.Str) and op == "+" then
+            help = "build the text with an f-string: `f\"... {value}\"`"
+        else if l.kind == Tk.Str and op == "*" then
+            help = "use `.repeat(n)`"
+        else if same(l.decl, VEC) and op == "+" then
+            help = "use `.concat(other)`"
+        else if l.is_option() or r.is_option() then
+            help = "the value may be `none`: unwrap it first, for example with `try` or `.unwrap_or(...)`"
+        else if l.is_result() or r.is_result() then
+            help = "handle a possible error first, with `try` or `match`"
+        self.fail("E110", n, f"cannot apply `{op}` to `{show(l)}` and `{show(r)}`", help)
+        return if l.kind == Tk.Str then STR else ANY
+
+    fn binary(mut self, n: Node) -> Type
+        if n.op == "!" then
+            if let Some(t) = self.as_type(n) then return meta_of(t)
+            self.fail("E102", n.a, "this is not a type", "write `Ok(...)` for a result, or `not` to negate a condition")
+            return ANY
+        let left = self.expr(n.a, FREE)
+        if OPERATORS.contains(n.op) then
+            return self.arithmetic(n.op, left, self.expr(n.b, FREE), n, n.b)
+        let l = prune(left)
+        let right = prune(self.expr(n.b, if n.b.kind == Kind.Name then l else FREE))
+        if l.kind == Tk.Void or right.kind == Tk.Void then
+            self.fail("E110", if l.kind == Tk.Void then n.a else n.b, "this expression has no value")
+            return BOOL
+        if n.op == "==" or n.op == "!=" then
+            if not _comparable(l, right) then
+                let help = if l.is_option() != right.is_option() then "compare with `Some(...)`, or unwrap the value first" else ""
+                self.fail("E110", n, f"cannot compare `{show(l)}` with `{show(right)}`", help)
+        else if not self.ordered(l, right) then
+            self.fail("E110", n, f"cannot order `{show(l)}` and `{show(right)}`", _advice_order(l, right))
+        return BOOL
+
+    ## Can two values be compared with `<`? `seen` has the types around them.
+    fn ordered(mut self, l: Type, r: Type, seen: Vec(TypeDecl) = []) -> bool
+        if l.is_unknown() or r.is_unknown() or l.kind == Tk.Never or r.kind == Tk.Never then return true
+        if l.kind == Tk.Param or r.kind == Tk.Param then return true
+        for (a, b) in [(l, r), (r, l)] do
+            if a.decl.sort != Sort.Struct and a.decl.sort != Sort.Enum and not a.is_trait() then continue
+            if let Some(found) = find(a, "compare") then
+                if let Member.Method(f) = found.member then
+                    let s = self.instantiate(f, found)
+                    if s.params.len() == 1 and conversion(s.params[0], b) >= 0 then return true
+        if l.is_number() or r.is_number() then return l.is_number() and r.is_number()
+        if l.decl.sort == Sort.Struct or l.decl.sort == Sort.Enum or l.is_trait() then
+            if find(l, "compare") is not none then return false
+            # without a method `compare`, the fields are compared one after another
+            if not same(l.decl, r.decl) or l.is_trait() then return false
+            if seen.any(d => same(d, l.decl)) then return true
+            complete(l.decl)
+            let all = with_params(l.decl.generics, l.args, () => l.decl.fields.concat(l.decl.variants.flat_map(v => v.fields)).map(f => subst(f.of)))
+            return all.all(t => self.ordered(prune(t), prune(t), seen.concat([l.decl])))
+        if not _comparable(l, r) then return false
+        if l.kind == Tk.Tuple then return (0..l.args.len()).all(i => self.ordered(prune(l.args[i]), prune(r.args[i]), seen))
+        if same(l.decl, VEC) or l.is_option() then return self.ordered(prune(l.args[0]), prune(r.args[0]), seen)
+        return l.kind == Tk.Str or l.kind == Tk.Bool
+
+    ## What is known when a condition holds (or does not): the types of
+    ## variables that were tested with `is`.
+    fn facts(mut self, n: Node, holds: bool) -> Vec((str, Type))
+        match n.kind do
+            case Kind.Is then
+                if n.a.kind == Kind.Name and n.b.kind != Kind.NONE and n.has(ast.NEGATED) != holds then
+                    if self.vars.contains_key(n.a.name) then
+                        let t = type_from(self.env, n.b)
+                        if not t.is_unknown() then return [(n.a.name, t)]
+                return []
+            case Kind.And then return if holds then self.facts(n.a, true).concat(self.facts(n.b, true)) else []
+            case Kind.Or then return if holds then [] else self.facts(n.a, false).concat(self.facts(n.b, false))
+            case Kind.Not then return self.facts(n.a, not holds)
+            case _ then return []
+
+    fn assume(mut self, facts: Vec((str, Type)))
+        for (name, t) in facts do
+            let mut old = self.vars[name]
+            self.undo.push((name, Some(old)))
+            old.used = true
+            self.vars.insert(name, Local{ name: name, of: t, declared: old.declared, mutable: old.mutable, open: old.open, node: old.node, role: old.role, used: true })
+
+    fn cast(mut self, n: Node) -> Type
+        let have = prune(self.expr(n.a, FREE))
+        let want = type_from(self.env, n.b)
+        let w = prune(want)
+        if have.is_unknown() or have.kind == Tk.Never or w.is_unknown() or w.kind == Tk.Str or w.kind == Tk.Param or have.kind == Tk.Param or have.is_trait() then return want
+        let mut ok = false
+        let mut help = ""
+        if w.is_number() then
+            ok = have.is_number() or have.kind == Tk.Bool or have.decl.sort == Sort.Enum
+            if have.kind == Tk.Str then help = f"parse it instead: `.parse({w.decl.name})`"
+            if have.is_option() then help = "the value may be `none`: unwrap it first"
+        else if w.kind == Tk.Bool then
+            ok = have.is_number() or have.kind == Tk.Str or have.kind == Tk.Bool or same(have.decl, VEC) or same(have.decl, MAP)
+        else
+            ok = conversion(w, have) >= 0 or conversion(have, w) >= 0
+        if not ok then self.fail("E110", n, f"cannot cast `{show(have)}` to `{show(want)}`", help)
+        return want
+
+    # -- expressions -------------------------------------------------------
+
+    ## The type of an expression. `want` is what the surroundings expect; the
+    ## caller has to compare it with the result.
+    fn expr(mut self, n: Node, want: Type) -> Type
+        let t = self.any_expr(n, want)
+        if self.recording and n.kind != Kind.Block then self.notes.push(Note{ start: n.pos, end: n.end, of: t })
+        return t
+
+    fn any_expr(mut self, n: Node, want: Type) -> Type
+        match n.kind do
+            case Kind.Name then
+                if let Some(v) = self.vars.get(n.name) then
+                    v.used = true
+                    self.note(n, v.of, self.module, v.node)
+                    return v.of
+                let target = self.static(n)
+                if self.recording then self.note_static(n, target)
+                return if target == Static.Nothing then self.unknown(n) else self.static_type(target)
+            case Kind.Call then return self.call(n, want)
+            case Kind.Field then return self.field(n, want)
+            case Kind.Int then return if n.op == "" or n.op == "int" then INT else named(types.builtin(n.op))
+            case Kind.Str | Kind.Char then return STR
+            case Kind.Bin then return self.binary(n)
+            case Kind.Fstr then
+                for p in n.list do
+                    let value = if p.kind == Kind.Fmt then p.a else p
+                    if value.kind == Kind.Str then continue
+                    if prune(self.expr(value, FREE)).kind == Tk.Void then self.fail("E110", value, "this interpolated expression has no value")
+                    if p.kind == Kind.Fmt then self.expr(p.b, FREE)
+                return STR
+            case Kind.Index then return self.index(n)
+            case Kind.Fn then return self.closure(n, want)
+            case Kind.If | Kind.IfLet then return self.if_expr(n, want)
+            case Kind.Match then return self.match_expr(n, want, true)
+            case Kind.And | Kind.Or then
+                self.condition(n.a)
+                let mark = self.undo.len()
+                self.assume(self.facts(n.a, n.kind == Kind.And))
+                self.condition(n.b)
+                self.leave(mark)
+                return BOOL
+            case Kind.Not then
+                self.condition(n.a)
+                return BOOL
+            case Kind.Bool then return BOOL
+            case Kind.Float then return if n.op == "" or n.op == "float64" then FLOAT else named(types.builtin(n.op))
+            case Kind.NONE then return if prune(want).is_option() then want else option_of(fresh())
+            case Kind.Record then return self.record(n, want)
+            case Kind.List then return self.list(n, want)
+            case Kind.Tuple then
+                let w = prune(want)
+                let known = w.kind == Tk.Tuple and w.args.len() == n.list.len()
+                let mut parts: Vec(Type) = []
+                for (i, x) in n.list.enumerate() do
+                    let part = if known then w.args[i] else FREE
+                    let have = self.expr(x, part)
+                    if known and not prune(part).is_unknown() and conversion(part, have) > 0 then
+                        self.fit(x, have, part)
+                        parts.push(part)
+                    else
+                        parts.push(have)
+                return tuple_of(parts)
+            case Kind.Map then return self.map(n, want)
+            case Kind.Repeat then
+                let w = prune(want)
+                let of = if same(w.decl, VEC) and w.kind == Tk.Named then w.args[0] else fresh()
+                self.check(n.a, of, "list element")
+                self.check(n.b, INT, "number of elements")
+                return vec_of(of)
+            case Kind.Try then return self.try_expr(n, want, true)
+            case Kind.Neg | Kind.BitNot then
+                let t = prune(self.expr(n.a, FREE))
+                if t.is_unknown() or t.kind == Tk.Param or t.kind == Tk.Never then return t
+                if t.kind == Tk.Int or (t.kind == Tk.Float and n.kind == Kind.Neg) then return t
+                if let Some(found) = find(t, if n.kind == Kind.Neg then "neg" else "bit_not") then
+                    if let Member.Method(f) = found.member then return self.instantiate(f, found).result
+                let message = if n.kind == Kind.Neg then f"cannot negate a value of type `{show(t)}`" else f"`~` needs an integer, found `{show(t)}`"
+                self.fail("E110", n, message)
+                return ANY
+            case Kind.Is then
+                self.expr(n.a, FREE)
+                if n.b.kind != Kind.NONE then type_from(self.env, n.b)
+                return BOOL
+            case Kind.Ref then
+                if n.has(ast.MUT) then self.require_mutable(n.a, n, "")
+                return self.expr(n.a, want)
+            case Kind.Deref then return self.expr(n.a, want)
+            case Kind.Range then
+                let mut of = INT
+                for bound in [n.a, n.b] do
+                    if not bound.exists() then continue
+                    let t = prune(self.expr(bound, INT))
+                    if t.is_unknown() or t.kind == Tk.Never then continue
+                    if t.kind != Tk.Int and t.kind != Tk.Param then self.fail("E110", bound, f"the bounds of a range must be integers, found `{show(t)}`")
+                    if t.kind == Tk.Int and not same(t, INT) then of = t
+                return range_of(of)
+            case Kind.OptField then
+                let t = prune(self.expr(n.a, FREE))
+                if t.is_unknown() then return ANY
+                if not t.is_option() then
+                    self.fail("E110", n.a, f"`?.` needs an Option, found `{show(t)}`", "use `.` instead")
+                    return self.member(t, n, FREE)
+                return _optional(self.member(prune(t.args[0]), n, FREE))
+            case Kind.TupGet then
+                let t = prune(self.expr(n.a, FREE))
+                if t.is_unknown() or t.kind == Tk.Param then return ANY
+                if t.kind == Tk.Tuple and n.value < t.args.len() then return t.args[n.value]
+                self.fail("E103", n, if t.kind == Tk.Tuple then f"tuple `{show(t)}` has no element {n.value}" else f"`{show(t)}` is not a tuple")
+                return ANY
+            case Kind.Cast then return self.cast(n)
+            case Kind.Task then return task_of(self.thunk(n.a))
+            case Kind.Select then return self.select(n, want, true)
+            case Kind.Block then return self.body(n, want, true)
+            case Kind.Fmt then return self.expr(n.a, FREE)
+            case Kind.Named then
+                self.fail("E050", n, f"`{n.name}:` is only allowed in a call")
+                return self.expr(n.a, FREE)
+            case Kind.Error then return ANY
+            case _ then return self.statement(n)
+
+    fn list(mut self, n: Node, want: Type) -> Type
+        let w = prune(want)
+        let known = same(w.decl, VEC) and w.kind == Tk.Named
+        let of = if known then w.args[0] else if same(w, ANY) then ANY else fresh()
+        let mut wrong = false
+        for x in n.list do
+            let have = self.expr(x, of)
+            if wrong or self.fit(x, have, of) then continue
+            wrong = true
+            if known then
+                self.mismatch(x, have, of, "list element")
+            else
+                self.fail("E110", value_node(x), f"list elements must share a type: expected `{show(of)}`, found `{show(have)}`", "declare a list of mixed values as `Vec(any)`")
+        return vec_of(of)
+
+    fn map(mut self, n: Node, want: Type) -> Type
+        let w = prune(want)
+        let known = same(w.decl, MAP) and w.kind == Tk.Named
+        let key = if known then w.args[0] else if same(w, ANY) then ANY else fresh()
+        let value = if known then w.args[1] else if same(w, ANY) then ANY else fresh()
+        let mut wrong = false
+        for (i, x) in n.list.enumerate() do
+            let of = if i % 2 == 0 then key else value
+            let what = if i % 2 == 0 then "keys" else "values"
+            let have = self.expr(x, of)
+            if wrong or self.fit(x, have, of) then continue
+            wrong = true
+            if known then
+                self.mismatch(x, have, of, if i % 2 == 0 then "map key" else "map value")
+            else
+                self.fail("E110", value_node(x), f"map {what} must share a type: expected `{show(of)}`, found `{show(have)}`", "declare a map with mixed values as `Map(str, any)`")
+        return map_of(key, value)
+
+    fn record(mut self, n: Node, want: Type) -> Type
+        let target = self.static(n.a)
+        if self.recording then self.note_static(n.a, target)
+        match target do
+            case Static.OfType(t) if t.decl.sort == Sort.Struct then
+                complete(t.decl)
+                return self.construct(f"struct `{t.decl.name}`", t.decl.name, t.decl.fields, t, n, want)
+            case Static.Case(v, t) then
+                complete(v.decl)
+                return self.construct(f"variant `{v.name}`", v.name, v.fields, t, n, want)
+            case Static.Bad then ()
+            case _ then
+                let text = self.module.text[n.a.pos..n.a.end]
+                if n.a.kind == Kind.Name and target == Static.Nothing then
+                    self.fail("E102", n.a, f"unknown type `{text}`", similar(n.a.name, self.module.known()))
+                else
+                    self.fail("E102", n.a, f"`{text}` is not a struct")
+        for f in n.list do self.expr(f.a, FREE)
+        return ANY
+
+    # -- branches ----------------------------------------------------------
+
+    fn join_for(self, want: Type, what: str) -> Join
+        let free = want.is_free() or (want.kind == Tk.Var and not want.bound)
+        return Join{ target: if want.is_free() then fresh() else want, free: free, what: what, result: NEVER }
+
+    ## Checks one of the branches that yield the value of an expression.
+    fn add_branch(mut self, mut j: Join, n: Node)
+        let have = prune(self.body(n, j.target, true))
+        if have.kind == Tk.Never then return
+        if have.kind == Tk.Void and j.free then
+            j.void = true
+            return
+        if self.fit(n, have, j.target) then
+            j.result = j.target
+        else if j.free then
+            self.fail("E110", value_node(n), f"{j.what} have incompatible types `{show(j.target)}` and `{show(have)}`")
+        else
+            self.mismatch(n, have, j.target, "")
+            j.result = j.target
+
+    fn if_expr(mut self, n: Node, want: Type) -> Type
+        let otherwise = if n.kind == Kind.If then n.c else n.d
+        if not otherwise.exists() then
+            self.statement(n)
+            return VOID
+        let j = self.join_for(want, "the branches of `if`")
+        let mark = self.undo.len()
+        if n.kind == Kind.If then
+            self.condition(n.a)
+            self.assume(self.facts(n.a, true))
+            self.add_branch(j, n.b)
+            self.leave(mark)
+            self.assume(self.facts(n.a, false))
+        else
+            let t = self.expr(n.b, FREE)
+            self.pattern(n.a, t, self.may_change(n.b))
+            self.add_branch(j, n.c)
+            self.leave(mark)
+        self.add_branch(j, otherwise)
+        self.leave(mark)
+        return if j.void then VOID else j.result
+
+    fn match_expr(mut self, n: Node, want: Type, used: bool) -> Type
+        let subject = self.expr(n.a, FREE)
+        let open = self.may_change(n.a)
+        let j = self.join_for(want, "`match` arms")
+        let mut ended = true
+        for arm in n.list do
+            if arm.kind != Kind.Arm then continue
+            let mark = self.undo.len()
+            self.pattern(arm.a, subject, open)
+            if arm.b.exists() then
+                self.condition(arm.b)
+                self.assume(self.facts(arm.b, true))
+            if used then self.add_branch(j, arm.c) else if self.body(arm.c, FREE, false).kind != Tk.Never then ended = false
+            self.leave(mark)
+        let left_out = patterns.missing(n.list.filter(a => a.kind == Kind.Arm and not a.b.exists()).map(a => a.a), subject)
+        if not left_out.is_empty() then
+            let listed = left_out.take(4).map(m => f"`{m}`").join(", ") + (if left_out.len() > 4 then f" and {left_out.len() - 4} more" else "")
+            let help = if left_out == ["_"] then "add a catch-all arm: `case _ then ...`" else "add the missing cases, or a catch-all arm: `case _ then ...`"
+            self.fail("E112", n.a, f"non-exhaustive match: {if left_out == ["_"] then "other values are" else listed + (if left_out.len() == 1 then " is" else " are")} not covered", help)
+            ended = false
+        if not used then return if ended and not n.list.is_empty() then NEVER else VOID
+        return if j.void then VOID else j.result
+
+    fn select(mut self, n: Node, want: Type, used: bool) -> Type
+        let j = self.join_for(want, "`select` arms")
+        let mut ended = true
+        for arm in n.list do
+            if arm.kind != Kind.Arm then continue
+            let mark = self.undo.len()
+            if arm.b.exists() then
+                let op = arm.b
+                let mut t = VOID
+                if op.kind == Kind.Call and op.a.kind == Kind.Name and op.a.name == "timeout" and op.list.len() == 1 then
+                    self.check(op.list[0], FLOAT, "timeout")
+                else
+                    t = self.expr(op, FREE)
+                if arm.a.exists() then self.pattern(arm.a, t, true)
+            if used then self.add_branch(j, arm.c) else if self.body(arm.c, FREE, false).kind != Tk.Never then ended = false
+            self.leave(mark)
+        if not used then return if ended then NEVER else VOID
+        return if j.void then VOID else j.result
+
+    ## `try e`, `try e or fallback`, `try e catch err then ...`
+    fn try_expr(mut self, n: Node, want: Type, used: bool) -> Type
+        if n.has(ast.QMARK) then
+            if let Some(t) = self.as_type(n) then return meta_of(t)
+        let naming = self.naming
+        let t = prune(self.expr(n.a, FREE))
+        if t.is_unknown() or t.kind == Tk.Never then
+            if n.b.exists() then
+                let mark = self.undo.len()
+                if n.name != "" then self.bind(n.name, ANY, n, "catch")
+                self.body(n.b, FREE, used)
+                self.leave(mark)
+            return ANY
+        if not t.is_option() and not t.is_result() then
+            self.fail("E110", n.a, f"`try` needs an Option or a Result, found `{show(t)}`", "this cannot fail; leave out `try`")
+            if n.b.exists() then self.body(n.b, FREE, used)
+            return t
+        let ok = t.args[0]
+        if not n.b.exists() then
+            self.propagate(n, t)
+            return ok
+        let mark = self.undo.len()
+        if n.name != "" then self.bind(n.name, if t.is_result() then t.args[1] else ANY, n, "catch")
+        let is_catch = n.has(ast.CATCH)
+        let mut result = ok
+        if used then
+            let have = prune(self.body(n.b, ok, true))
+            if have.kind == Tk.Void and prune(ok).kind != Tk.Void and is_catch then
+                let which = if naming == "" then "a `catch` block" else f"the `catch` block for `{naming}`"
+                self.fail("E124", n, f"{which} must exit (return, break, continue, or panic)", "otherwise the binding would be used without a value")
+            else if not self.fit(n.b, have, ok) then
+                self.mismatch(n.b, have, ok, if is_catch then "`catch` fallback" else "`try ... or` fallback")
+        else
+            self.body(n.b, FREE, false)
+        self.leave(mark)
+        return result
+
+    ## `try` without a fallback leaves the function when there is no value.
+    fn propagate(mut self, n: Node, t: Type)
+        let r = prune(self.frame.result)
+        let name = if self.frame.name == "" then "this closure" else f"`{self.frame.name}`"
+        if r.kind == Tk.Var then
+            unify(r, if t.is_option() then option_of(fresh()) else result_of(fresh(), t.args[1]))
+            return
+        if r.is_unknown() then return
+        if t.is_option() then
+            if not r.is_option() then
+                self.fail("E110", n, f"`try` on an Option returns `none`, but {name} returns `{show(r)}`", "handle the missing value with `try ... or fallback`, or turn it into an error with `.ok_or(...)`")
+            return
+        if r.is_result() then
+            if not _error_fits(r.args[1], t.args[1]) then
+                self.fail("E110", n, f"`try` passes on errors of type `{show(t.args[1])}`, but {name} returns `{show(r)}`", "convert the error with `.map_err(...)`, or add a variant for it to the error type")
+            return
+        if self.frame.is_main then return
+        let help = if r.kind == Tk.Void then f"declare the function with `-> void!{show(t.args[1])}`, or handle the error with `try ... catch e then ...`" else f"declare the function with `-> {show(result_of(r, t.args[1]))}`, or handle the error with `try ... or fallback`"
+        self.fail("E110", n, f"`try` passes on errors, but {name} returns `{show(r)}`", help)
+
+    # -- closures and tasks ------------------------------------------------
+
+    fn closure(mut self, n: Node, want: Type) -> Type
+        let w = prune(want)
+        let expected = w.kind == Tk.Fn
+        let count = if expected then w.args.len() - 1 else 0
+        let mut required = 0
+        let mut wrong = false
+        for (i, p) in n.list.enumerate() do
+            if not p.b.exists() and not p.has(ast.VARIADIC) then required = i + 1
+        if expected and (required > count or n.list.len() < count and not n.list.any(p => p.has(ast.VARIADIC))) then
+            self.fail("E110", _head(n), f"expected a function with {_plural(count, "parameter")}, but this one has {n.list.len()}")
+            wrong = true
+        let mark = self.undo.len()
+        let outer = self.frame
+        let mut params: Vec(Type) = []
+        for (i, p) in n.list.enumerate() do
+            let given = if i < count then w.args[i] else if w.is_free() or expected then ANY else ANY
+            let mut t = given
+            if p.a.exists() then
+                t = type_from(self.env, p.a)
+                if i < count and conversion(t, given) < 0 then
+                    self.fail("E110", p, f"parameter `{p.name}`: the function is called with `{show(given)}`, not `{show(t)}`")
+            if p.b.exists() then self.check(p.b, t, f"default of `{p.name}`", true)
+            params.push(t)
+        for (i, p) in n.list.enumerate() do
+            let of = if p.has(ast.VARIADIC) then vec_of(params[i]) else params[i]
+            self.bind(p.name, of, p, "param", p.has(ast.MUT), p.has(ast.MUT) or not p.a.exists() or _is_by_ref(p))
+        let declared = n.b.exists()
+        let result = if declared then type_from(self.env, n.b) else if expected then w.result() else fresh()
+        self.frame = Frame{ name: "", result: result }
+        let unused = not declared and prune(result).kind == Tk.Void
+        let have = prune(self.body(n.c, if unused then FREE else result, not unused))
+        if not unused and have.kind != Tk.Never and not self.just_ends(n.c, have, result) and not self.fit(n.c, have, result, declared) then
+            self.mismatch(n.c, have, result, "result of the closure")
+        self.leave(mark)
+        self.frame = outer
+        return if wrong then ANY else fn_of(params, result, required, n.list.any(p => p.has(ast.VARIADIC)))
+
+    ## A closure without a value that contains `try` returns `Ok(())` at its end.
+    fn just_ends(mut self, n: Node, have: Type, result: Type) -> bool
+        let r = prune(result)
+        if have.kind != Tk.Void or not r.is_result() or not unify(r.args[0], VOID) then return false
+        let node = value_node(n)
+        if _has_value(node) then self.module.hints.push((node.pos, node.end, conversion(result, result_of(VOID, r.args[1])) + 12))
+        return true
+
+    ## The type of a block that runs on its own: `task do`, `defer`.
+    fn thunk(mut self, n: Node) -> Type
+        let outer = self.frame
+        let mark = self.undo.len()
+        let result = fresh()
+        self.frame = Frame{ name: "", result: result }
+        let have = prune(self.body(n, result, true))
+        if have.kind != Tk.Never and not self.just_ends(n, have, result) and not self.fit(n, have, result) then
+            self.mismatch(n, have, result, "result of the task")
+        self.leave(mark)
+        self.frame = outer
+        return result
+
+    ## `fn name(...)` inside of a function
+    fn local_function(mut self, n: Node)
+        let f = Fun{ name: n.name, node: n, module: self.module, owner: none, has_self: false, mut_self: false }
+        signature(f, Some(self.env))
+        self.bind(n.name, ANY, n, "fn", false, false, f)
+        self.function_body(f)
+        self.vars[n.name].of = self.function_type(f, none)
+
+    # -- patterns ----------------------------------------------------------
+
+    ## Can the variables of a pattern be used to change the value they come from?
+    fn may_change(self, n: Node) -> bool
+        let mut root = n
+        loop do
+            match root.kind do
+                case Kind.Field | Kind.Index | Kind.TupGet | Kind.OptField | Kind.Ref | Kind.Deref then root = root.a
+                case Kind.Name then
+                    return match self.vars.get(root.name) do
+                        case Some(v) then v.open
+                        case none then true
+                case _ then return true
+
+    ## Checks a pattern for values of a type, and declares its variables.
+    fn pattern(mut self, n: Node, t: Type, open: bool, role: str = "pattern", mutable: bool = false)
+        let t = prune(t)
+        self.any_pattern(n, if t.kind == Tk.Param and t.decl.bounds.is_empty() then ANY else t, open, role, mutable, {})
+
+    fn any_pattern(mut self, mut n: Node, t: Type, open: bool, role: str, mutable: bool, mut names: Map(str, Type))
+        match n.kind do
+            case Kind.PWild | Kind.PRest | Kind.Error then
+                if n.kind == Kind.PRest and n.name != "" then self.bind_once(n, t, open, role, mutable, names)
+            case Kind.PBind then
+                let mut of = t
+                if n.a.exists() then
+                    of = type_from(self.env, n.a)
+                    if not t.is_unknown() and unify(of, t) and of.kind == t.kind and same(of.decl, t.decl) then n.value = true
+                self.bind_once(n, of, open, role, mutable, names)
+            case Kind.PLit then
+                if n.a.kind == Kind.NONE then
+                    if not t.is_unknown() and not t.is_option() then self.fail("E110", n, f"the pattern `none` cannot match a value of type `{show(t)}`")
+                    return
+                let literal = prune(self.expr(n.a, FREE))
+                if not _comparable(t, literal) then
+                    self.fail("E110", n, f"a pattern of type `{show(literal)}` cannot match a value of type `{show(t)}`", if t.is_option() then "match the value inside: `Some(...)`" else "")
+            case Kind.PRange then
+                for bound in [n.a, n.b] do
+                    if not bound.exists() then continue
+                    let literal = prune(self.expr(bound, FREE))
+                    if not _comparable(t, literal) or not (literal.is_number() or literal.kind == Tk.Str) then
+                        self.fail("E110", n, f"a range of `{show(literal)}` cannot match a value of type `{show(t)}`")
+            case Kind.PTuple then
+                if n.list.is_empty() then return
+                if t.kind == Tk.Tuple and t.args.len() == n.list.len() then
+                    for (i, p) in n.list.enumerate() do self.any_pattern(p, prune(t.args[i]), open, role, mutable, names)
+                    return
+                if t.kind == Tk.Tuple then
+                    self.fail("E110", n, f"the pattern has {n.list.len()} parts, but the value `{show(t)}` has {t.args.len()}")
+                else if not t.is_unknown() then
+                    self.fail("E110", n, f"a tuple pattern cannot match a value of type `{show(t)}`")
+                for p in n.list do self.any_pattern(p, ANY, open, role, mutable, names)
+            case Kind.PVec then
+                let known = same(t.decl, VEC) and t.kind == Tk.Named
+                if not known and not t.is_unknown() then self.fail("E110", n, f"a list pattern cannot match a value of type `{show(t)}`")
+                for p in n.list do
+                    let of = if not known then ANY else if p.kind == Kind.PRest then t else prune(t.args[0])
+                    self.any_pattern(p, of, open, role, mutable, names)
+            case Kind.POr then
+                let mut first: Map(str, Type) = {}
+                for (i, p) in n.list.enumerate() do
+                    let mut own: Map(str, Type) = {}
+                    for (name, of) in names do own.insert(name, of)
+                    if i > 0 then
+                        for (name, of) in first do own.insert("|" + name, of)
+                    self.any_pattern(p, t, open, role, mutable, own)
+                    for (name, of) in own do
+                        if i == 0 and not name.starts_with("|") and not names.contains_key(name) then first.insert(name, of)
+                    for (name, _) in first do
+                        if not own.contains_key(name) then self.fail("E110", p, f"every alternative of the pattern must bind `{name}`")
+                for (name, of) in first do names.insert(name, of)
+            case Kind.PVariant | Kind.PStruct then self.path_pattern(n, t, open, role, mutable, names)
+            case _ then self.fail("E050", n, "this is not a pattern")
+
+    fn bind_once(mut self, n: Node, t: Type, open: bool, role: str, mutable: bool, mut names: Map(str, Type))
+        if n.name == "" or n.name == "_" then return
+        if let Some(of) = names.get("|" + n.name) then # bound by an earlier alternative
+            if not unify(of, t) then self.fail("E110", n, f"`{n.name}` is `{show(of)}` in one alternative and `{show(t)}` in another")
+            names.insert(n.name, of)
+            return
+        if names.contains_key(n.name) then self.fail("E101", n, f"`{n.name}` is bound twice in the pattern")
+        names.insert(n.name, t)
+        self.bind(n.name, t, n, role, mutable, open)
+
+    ## `Some(x)`, `Shape.Circle(r)`, `Point{ x, y }`, `LIMIT`
+    fn path_pattern(mut self, mut n: Node, t: Type, open: bool, role: str, mutable: bool, mut names: Map(str, Type))
+        let path = n.a
+        let mut fields: Vec(Field) = []
+        let mut of = t
+        let mut what = ""
+        let mut variant: any = none
+        # the variants of the enum that is matched come first
+        if path.kind == Kind.Name and t.decl.sort == Sort.Enum then
+            if let Some(v) = t.decl.variants.find(v => v.name == path.name) then variant = v
+        if variant is none and path.kind == Kind.Name and (path.name == "Some" or path.name == "Ok" or path.name == "Err") then
+            let wanted = if path.name == "Some" then OPTION else RESULT
+            n.value = path.name
+            let mut inner = ANY
+            if t.is_unknown() then ()
+            else if same(t.decl, wanted) then inner = t.args[if path.name == "Err" then 1 else 0]
+            else self.fail("E110", n, f"the pattern `{path.name}` cannot match a value of type `{show(t)}`")
+            if n.list.len() > 1 then self.fail("E111", n, f"`{path.name}` holds a single value")
+            for p in n.list do self.any_pattern(p, prune(inner), open, role, mutable, names)
+            return
+        if variant is none then
+            let target = if path.kind == Kind.Name and self.vars.contains_key(path.name) then self.named_pattern(path) else self.static(path)
+            if self.recording then self.note_static(path, target)
+            match target do
+                case Static.Case(v, _) then variant = v
+                case Static.OfType(s) then
+                    n.value = s.decl
+                    complete(s.decl)
+                    fields = s.decl.fields
+                    what = f"struct `{s.decl.name}`"
+                    if same(s.decl, t.decl) then of = t else of = s
+                    if not t.is_unknown() and conversion(t, s) < 0 and not same(s.decl, t.decl) then
+                        self.fail("E110", n, f"the pattern `{s.decl.name}` cannot match a value of type `{show(t)}`")
+                case Static.Value(g) then
+                    let constant = prune(self.global(g))
+                    if not _comparable(t, constant) then self.fail("E110", n, f"`{g.name}` of type `{show(constant)}` cannot match a value of type `{show(t)}`")
+                    return
+                case Static.Bad then
+                    for p in n.list do self.any_pattern(if p.kind == Kind.Named then p.a else p, ANY, open, role, mutable, names)
+                    return
+                case _ then
+                    if t.decl.sort == Sort.Enum then
+                        self.fail("E103", path, f"`{t.decl.name}` has no variant `{path.name}`", similar(path.name, t.decl.variants.map(v => v.name)))
+                    else if not t.is_unknown() or path.kind != Kind.Name then
+                        self.fail("E100", path, f"unknown name `{path.name}`", similar(path.name, self.module.known()))
+                    else if self.module.lookup(path.name) is none then
+                        self.fail("E100", path, f"unknown name `{path.name}`", similar(path.name, self.module.known()))
+                    for p in n.list do self.any_pattern(if p.kind == Kind.Named then p.a else p, ANY, open, role, mutable, names)
+                    return
+        if variant is not none then
+            n.value = variant
+            complete(variant.decl)
+            fields = variant.fields
+            what = f"variant `{variant.name}`"
+            if not same(variant.decl, t.decl) then
+                of = _any_type(variant.decl)
+                if not t.is_unknown() and conversion(t, of) < 0 then
+                    self.fail("E110", n, f"the pattern `{variant.name}` cannot match a value of type `{show(t)}`")
+            if self.recording then self.note(path, of, variant.decl.module, variant.node)
+        let parts = with_params(of.decl.generics, of.args, () => fields.map(f => subst(f.of)))
+        let mut next = 0
+        let mut open_end = false
+        for p in n.list do
+            if p.kind == Kind.PRest then
+                open_end = true
+            else if p.kind == Kind.Named then
+                open_end = true
+                match fields.position(f => f.name == p.name) do
+                    case Some(i) then self.any_pattern(p.a, prune(parts[i]), open, role, mutable, names)
+                    case none then
+                        self.fail("E103", p, f"{what} has no field `{p.name}`", similar(p.name, fields.map(f => f.name)))
+                        self.any_pattern(p.a, ANY, open, role, mutable, names)
+            else
+                self.any_pattern(p, if next < parts.len() then prune(parts[next]) else ANY, open, role, mutable, names)
+                next += 1
+        if not open_end and not n.list.is_empty() and next != fields.len() then
+            self.fail("E111", n, f"{what} has {_plural(fields.len(), "value")} but the pattern has {next}")
+
+    ## A local variable does not hide the meaning of an uppercase name in patterns.
+    fn named_pattern(mut self, path: Node) -> Static
+        return match self.module.lookup(path.name) do
+            case Some(d) then self.meaning(d)
+            case none then Static.Nothing
+
+    # -- statements --------------------------------------------------------
+
+    ## Checks a block. Returns its value if it is `used`, `NEVER` if control
+    ## does not get to its end, and `VOID` otherwise.
+    fn body(mut self, n: Node, want: Type, used: bool) -> Type
+        let mark = self.undo.len()
+        let mut result = VOID
+        if n.kind != Kind.Block then
+            result = if used and _has_value(n) then self.expr(n, want) else self.statement(n)
+        else
+            let last = n.list.len() - 1
+            let mut ended = false
+            for (i, s) in n.list.enumerate() do
+                let soft = self.soft.len()
+                result = if used and i == last and _has_value(s) then self.expr(s, want) else self.statement(s)
+                if result.kind == Tk.Never then ended = true
+                if i < last then self.soft.truncate(soft)
+            if ended then result = NEVER
+        self.leave(mark)
+        return result
+
+    fn statement(mut self, n: Node) -> Type
+        match n.kind do
+            case Kind.Let then
+                self.let_statement(n)
+                return if self.ends(n.c) then NEVER else VOID
+            case Kind.Assign then
+                self.assignment(n)
+                return VOID
+            case Kind.If | Kind.IfLet then return self.if_statement(n)
+            case Kind.Match then return self.match_expr(n, FREE, false)
+            case Kind.Return then
+                self.return_statement(n)
+                return NEVER
+            case Kind.For then
+                let t = self.expr(n.b, FREE)
+                let mark = self.undo.len()
+                self.pattern(n.a, self.element(t, n.b), self.may_change(n.b), "for")
+                self.loop_body(n.c)
+                self.leave(mark)
+                return VOID
+            case Kind.While then
+                self.condition(n.a)
+                let mark = self.undo.len()
+                self.assume(self.facts(n.a, true))
+                let broken = self.loop_body(n.b)
+                self.leave(mark)
+                return if n.a.kind == Kind.Bool and n.a.value and not broken then NEVER else VOID
+            case Kind.WhileLet then
+                let t = self.expr(n.b, FREE)
+                let mark = self.undo.len()
+                self.pattern(n.a, t, self.may_change(n.b))
+                self.loop_body(n.c)
+                self.leave(mark)
+                return VOID
+            case Kind.Loop then return if self.loop_body(n.a) then VOID else NEVER
+            case Kind.Break | Kind.Continue then
+                match self.frame.loops.last() do
+                    case Some(l) then
+                        if n.kind == Kind.Break then l.broken = true
+                    case none then self.fail("E125", n, f"`{if n.kind == Kind.Break then "break" else "continue"}` outside of a loop")
+                return NEVER
+            case Kind.Block | Kind.Group then return self.body(if n.kind == Kind.Group then n.a else n, FREE, false)
+            case Kind.With then
+                let t = prune(self.expr(n.a, FREE))
+                let mark = self.undo.len()
+                if not t.is_unknown() and t.kind != Tk.Param and find(t, "close") is none then
+                    self.fail("E104", n.a, f"`{show(t)}` has no method `close`", "`with` closes a resource at the end of its block")
+                if n.name != "" then self.bind(n.name, t, n, "with", false, true)
+                let result = self.body(n.b, FREE, false)
+                self.leave(mark)
+                return result
+            case Kind.Defer then
+                self.thunk(n.a)
+                return VOID
+            case Kind.Fn then
+                if n.has(ast.LAMBDA) then self.closure(n, FREE) else self.local_function(n)
+                return VOID
+            case Kind.Try then
+                let t = self.try_expr(n, FREE, false)
+                return if prune(t).kind == Tk.Never then NEVER else VOID
+            case Kind.Select then return self.select(n, FREE, false)
+            case Kind.Error then return VOID
+            case _ then
+                let soft = self.soft.len()
+                let t = prune(self.expr(n, FREE))
+                self.soft.truncate(soft)
+                return if t.kind == Tk.Never then NEVER else VOID
+
+    ## `let x = panic("...")` and the like
+    fn ends(self, n: Node) -> bool = false
+
+    fn if_statement(mut self, n: Node) -> Type
+        let mark = self.undo.len()
+        let mut first = VOID
+        let mut otherwise = n.d
+        let mut facts: Vec((str, Type)) = []
+        if n.kind == Kind.If then
+            otherwise = n.c
+            self.condition(n.a)
+            self.assume(self.facts(n.a, true))
+            first = self.body(n.b, FREE, false)
+            facts = self.facts(n.a, false)
+        else
+            let t = self.expr(n.b, FREE)
+            self.pattern(n.a, t, self.may_change(n.b))
+            first = self.body(n.c, FREE, false)
+        self.leave(mark)
+        if not otherwise.exists() then
+            # after `if x is not int then return`, x is an int
+            if first.kind == Tk.Never then self.assume(facts)
+            return VOID
+        self.assume(facts)
+        let second = self.body(otherwise, FREE, false)
+        self.leave(mark)
+        return if first.kind == Tk.Never and second.kind == Tk.Never then NEVER else VOID
+
+    ## Tells whether the loop can be left with `break`.
+    fn loop_body(mut self, n: Node) -> bool
+        let l = Loop{}
+        self.frame.loops.push(l)
+        self.body(n, FREE, false)
+        self.frame.loops.pop()
+        return l.broken
+
+    ## The type of the values that `for` gets from something.
+    fn element(mut self, of: Type, n: Node) -> Type
+        let t = prune(of)
+        if t.is_unknown() or t.kind == Tk.Never then return ANY
+        if t.kind == Tk.Str then return STR
+        if same(t.decl, VEC) or same(t.decl, RANGE) or same(t.decl, CHANNEL) then return t.args[0]
+        if same(t.decl, MAP) then return tuple_of(t.args)
+        if t.kind == Tk.Named or t.kind == Tk.Param then
+            for name in ["next", "iter"] do
+                if let Some(found) = find(t, name) then
+                    if let Member.Method(f) = found.member then
+                        if not f.params.is_empty() then continue
+                        let r = prune(self.instantiate(f, found).result)
+                        if name == "iter" then
+                            if not r.is_unknown() then return self.element(r, n)
+                            # `iter() -> any`: the trait says what the elements are
+                            if let Some(i) = t.decl.traits.find(i => i.trait_type.name == "Iterable") then
+                                owner_env(i.owner)
+                                return types.impl_args(i, t).first().unwrap_or(ANY)
+                            return ANY
+                        return if r.is_option() then r.args[0] else ANY
+            if t.kind == Tk.Param and t.decl.bounds.is_empty() then return ANY
+        self.fail("E110", n, f"`{show(t)}` is not iterable", "`for` iterates over ranges, Vec, Map, and str values")
+        return ANY
+
+    fn let_statement(mut self, n: Node)
+        let pattern = n.a
+        let outer = self.naming
+        let soft = self.soft.len()
+        let is_simple = pattern.kind == Kind.PBind and not pattern.a.exists()
+        self.naming = if is_simple then pattern.name else ""
+        let mark = self.undo.len()
+        if is_simple and n.c.kind == Kind.Fn then # the closure can call itself
+            self.bind(pattern.name, if n.b.exists() then type_from(self.env, n.b) else _declared_type(self.env, n.c), pattern, "fn")
+        let mut t = ANY
+        if n.b.exists() then
+            t = type_from(self.env, n.b)
+            let have = self.expr(n.c, t)
+            if not self.fit(n.c, have, t, true) then
+                let node = value_node(n.c)
+                let name = if is_simple then f"`{pattern.name}`" else "the pattern"
+                self.fail("E110", node, f"{name} is declared as `{show(t)}` but initialized with `{if node.kind == Kind.NONE then "none" else show(have)}`", _advice(have, t))
+        else
+            t = prune(self.expr(n.c, FREE))
+            if t.kind == Tk.Void and not (n.c.kind == Kind.Tuple) then
+                if is_simple then self.fail("E110", value_node(n.c), f"`{pattern.name}` is initialized with an expression that has no value")
+                t = ANY
+            if t.kind == Tk.Never then t = ANY
+        self.leave(mark)
+        self.soft.truncate(soft)
+        self.naming = outer
+        let mutable = n.has(ast.MUT)
+        let open = mutable or self.is_reference(n.c)
+        self.references.clear()
+        if is_simple then
+            self.bind(pattern.name, t, pattern, "let", mutable, open)
+            return
+        self.pattern(pattern, t, mutable, "let", mutable)
+        let left_out = patterns.missing([pattern], t)
+        if not left_out.is_empty() then
+            self.fail("E112", pattern, f"the pattern does not cover `{left_out[0]}`", "use `if let` or `match`")
+
+    ## Is this the result of a function that returns a `mut ref`, such as
+    ## `map.get_mut(key)?`
+    fn is_reference(self, n: Node) -> bool
+        let mut n = n
+        loop do
+            if self.references.any(r => same(r, n)) or (n.kind == Kind.Ref and n.has(ast.MUT)) then return true
+            if n.kind == Kind.Try then
+                n = n.a
+            else if n.kind == Kind.Call and n.a.kind == Kind.Field and ["unwrap", "expect"].contains(n.a.name) then
+                n = n.a.a
+            else
+                return false
+
+    fn assignment(mut self, n: Node)
+        let soft = self.soft.len()
+        if n.op == "=" then
+            if n.a.kind == Kind.Name and n.a.name == "_" then
+                self.expr(n.b, FREE)
+            else
+                let t = self.target(n.a)
+                self.check(n.b, t, "assignment", false)
+        else
+            let t = self.target(n.a)
+            let right = self.expr(n.b, FREE)
+            let op = n.op.sub(0, n.op.len() - 1)
+            let result = self.arithmetic(op, t, right, n, n.b)
+            if conversion(t, result) < 0 then
+                let help = if prune(t).kind == Tk.Int and n.a.kind == Kind.Name then f"start with a floating-point number, such as `let mut {n.a.name} = 0.0`" else ""
+                self.fail("E110", n, f"`{n.op}` changes the type: expected `{show(t)}`, found `{show(result)}`", help)
+        self.soft.truncate(soft)
+
+    ## The type of something that is assigned to.
+    fn target(mut self, n: Node) -> Type
+        match n.kind do
+            case Kind.Name then
+                if n.name == "_" then return ANY
+                if let Some(v) = self.vars.get(n.name) then
+                    self.note(n, v.of, self.module, v.node)
+                    if not v.mutable then self.immutable(n, n, v, "", true)
+                    # assigning a value of another type ends what `is` has found out
+                    v.of = v.declared
+                    return v.declared
+                if let Some(Decl.Variable(g)) = self.module.lookup(n.name) then
+                    if g.node.kind == Kind.Const then
+                        self.fail("E122", n, f"cannot assign to the constant `{n.name}`")
+                    else if not g.mutable then
+                        self.fail("E122", n, f"cannot assign twice to immutable binding `{n.name}`", f"declare it with `let mut {n.name}`")
+                    return self.global(g)
+                if self.module.lookup(n.name) is none then return self.unknown(n)
+                self.fail("E122", n, f"cannot assign to `{n.name}`")
+                return ANY
+            case Kind.Tuple then return tuple_of(n.list.map(x => self.target(x)))
+            case Kind.Field then
+                if let Static.Value(g) = self.static(n) then
+                    if not g.mutable then self.fail("E122", n, f"cannot assign twice to immutable binding `{g.name}`", f"declare it with `let mut {g.name}`")
+                    return self.global(g)
+                self.require_mutable(n, n, "")
+                let t = prune(self.expr(n.a, FREE))
+                if t.is_unknown() then return ANY
+                if let Some(of) = field_type(t, n.name) then
+                    if self.recording then self.note_field(n, t, of)
+                    return of
+                self.no_member(t, n, "field")
+                return ANY
+            case Kind.Index then
+                self.require_mutable(n, n, "")
+                let t = prune(self.expr(n.a, FREE))
+                if t.kind == Tk.Str then
+                    self.expr(n.b, INT)
+                    self.fail("E122", n, "strings cannot be changed", "build a new string instead")
+                    return ANY
+                if t.kind == Tk.Named and (t.decl.sort == Sort.Struct or t.decl.sort == Sort.Enum) then
+                    if let Some(found) = find(t, "set_index") then
+                        if let Member.Method(f) = found.member then
+                            let s = self.instantiate(f, found)
+                            if s.params.len() == 2 then
+                                self.check(n.b, s.params[0], "index")
+                                return s.params[1]
+                    self.expr(n.b, FREE)
+                    if not t.decl.transparent then self.fail("E110", n, f"cannot assign to an element of `{show(t)}`", f"`{t.decl.name}` can define it with a method `set_index`")
+                    return ANY
+                return self.index(n)
+            case Kind.Deref then
+                self.require_mutable(n, n, "")
+                return self.expr(n.a, FREE)
+            case Kind.TupGet then
+                self.expr(n.a, FREE)
+                self.fail("E122", n, "tuples cannot be changed", "build a new tuple instead")
+                return ANY
+            case _ then
+                self.expr(n, FREE)
+                self.fail("E050", n, "cannot assign to this expression")
+                return ANY
+
+    ## Does a path lead through a `@shared` value, like a `Mutex`? Everyone who
+    ## has one may change it, that is what it is for.
+    fn is_shared(self, n: Node) -> bool
+        let mut root = n
+        loop do
+            if self.path_type(root).decl.shared then return true
+            match root.kind do
+                case Kind.Field | Kind.Index | Kind.TupGet | Kind.OptField | Kind.Ref | Kind.Deref then root = root.a
+                case _ then return false
+
+    ## The type of a path of names and fields, `any` for everything else.
+    fn path_type(self, n: Node) -> Type
+        match n.kind do
+            case Kind.Name then
+                if let Some(v) = self.vars.get(n.name) then return prune(v.of)
+                if let Some(Decl.Variable(g)) = self.module.lookup(n.name) then
+                    if g.progress == 2 then return prune(g.of)
+            case Kind.Field then return prune(field_type(self.path_type(n.a), n.name).unwrap_or(ANY))
+            case Kind.Ref | Kind.Deref then return self.path_type(n.a)
+            case Kind.Index then
+                let t = self.path_type(n.a)
+                if same(t.decl, VEC) then return prune(t.args[0])
+                if same(t.decl, MAP) then return prune(t.args[1])
+            case _ then ()
+        return ANY
+
+    ## Reports a change of something that must not be changed. `method` is ""
+    ## for assignments.
+    fn require_mutable(mut self, target: Node, at: Node, method: str)
+        let mut root = target
+        while root.kind == Kind.Field or root.kind == Kind.Index or root.kind == Kind.TupGet or root.kind == Kind.OptField or root.kind == Kind.Deref do root = root.a
+        if root.kind != Kind.Name then return
+        if let Some(v) = self.vars.get(root.name) then
+            v.used = true
+            let direct = same(root, target)
+            let passes_on = at.kind == Kind.Ref and _is_by_ref(v.node)
+            if if direct and method == "" and not passes_on then v.mutable else v.open then return
+            if self.is_shared(if method == "" and not direct then target.a else target) then return
+            self.immutable(root, at, v, method, direct and at.kind != Kind.Ref)
+        else if let Some(Decl.Variable(g)) = self.module.lookup(root.name) then
+            if g.mutable or self.is_shared(if method == "" then target.a else target) then return
+            let help = if g.node.kind == Kind.Const then "" else f"declare it with `let mut {g.name}`"
+            self.fail("E122", at, if method == "" then f"cannot assign through immutable binding `{g.name}`" else f"cannot call `{method}` on immutable binding `{g.name}`", help)
+
+    fn immutable(mut self, root: Node, at: Node, v: Local, method: str, direct: bool)
+        let help = match v.role do
+            case "self" then "declare the method with `mut self`"
+            case "param" then if _is_by_ref(v.node) then f"to change the variable of the caller, write `*{v.name}`" else f"declare the parameter as `mut {v.name}`"
+            case "let" then f"declare it with `let mut {v.name}`"
+            case "with" then ""
+            case _ then "copy the value to a variable that is declared with `let mut`"
+        let message = if v.role == "self" then
+            if method == "" then "cannot assign to `self` in a method that takes immutable `self`" else f"cannot call `{method}` on `self` in a method that takes immutable `self`"
+        else if method != "" then
+            f"cannot call `{method}` on immutable binding `{v.name}`"
+        else if direct then
+            f"cannot assign twice to immutable binding `{v.name}`"
+        else
+            f"cannot assign through immutable binding `{v.name}`"
+        self.fail("E122", at, message, help)
+
+    fn return_statement(mut self, n: Node)
+        let result = self.frame.result
+        let r = prune(result)
+        let name = self.frame.name
+        if not n.a.exists() then
+            if r.kind == Tk.Void or r.is_unknown() then
+                if r.kind == Tk.Var then unify(r, VOID)
+                return
+            if r.is_result() and prune(r.args[0]).kind == Tk.Void then return
+            self.fail("E121", n, if name == "" then f"the closure must return a `{show(r)}`" else f"`{name}` must return a `{show(r)}`")
+            return
+        if r.kind == Tk.Void and name != "" then
+            let have = prune(self.expr(n.a, FREE))
+            if have.kind == Tk.Void or have.kind == Tk.Never then return
+            let suggestion = if have.is_unknown() then "int" else show(settle(have))
+            self.fail("E121", n.a, f"`{name}` has no return type but returns a value", f"declare the return type, e.g. `-> {suggestion}`")
+            return
+        let have = self.expr(n.a, result)
+        if prune(have).kind != Tk.Never and not self.fit(n.a, have, result, name != "") then
+            self.mismatch(n.a, have, result, if name == "" then "result of the closure" else f"return value of `{name}`")
+
+    # -- functions ---------------------------------------------------------
+
+    ## Checks a function of a module, or a member of a type.
+    fn check_function(mut self, mut f: Fun)
+        if f.body > 0 then return
+        signature(f)
+        if not f.node.c.exists() then
+            f.body = 2
+            for p in f.params do
+                if p.optional then self.check(p.node.b, p.of, f"default of `{p.name}`", true)
+            return
+        self.vars = {}
+        self.undo = []
+        self.soft = []
+        self.function_body(f)
+
+    fn function_body(mut self, mut f: Fun)
+        f.body = 1
+        let n = f.node
+        let outer = (self.frame, self.env)
+        let mark = self.undo.len()
+        self.env = _with_vars(f.env, self.vars)
+        if f.has_self then
+            self.bind("self", f.owner.self_type, n.list[0], "self", f.mut_self)
+        for p in f.params do
+            if p.optional then self.check(p.node.b, p.of, f"default of `{p.name}`", true)
+            self.bind(p.name, if p.variadic then vec_of(p.of) else p.of, p.node, "param", p.node.has(ast.MUT), p.node.has(ast.MUT) or p.by_ref)
+        let result = if f.result is none then fresh() else f.result
+        self.frame = Frame{ name: f.label(), result: result, is_main: f.name == "main" and f.owner is none }
+        let r = prune(result)
+        if n.has(ast.EXPR) then
+            let used = r.kind != Tk.Void
+            let have = prune(self.body(n.c, if used then result else FREE, used))
+            if used and have.kind != Tk.Never and not self.fit(n.c, have, result, true) then
+                self.mismatch(n.c, have, result, f"return value of `{f.label()}`")
+        else if self.body(n.c, FREE, false).kind != Tk.Never then
+            let done = r.kind == Tk.Void or r.is_unknown() or (r.is_result() and prune(r.args[0]).kind == Tk.Void)
+            if not done and r.kind == Tk.Never then
+                self.fail("E123", _head(n), f"function `{f.label()}` never returns according to its declaration, but can reach its end")
+            else if not done and self.frame.is_main then
+                self.fail("E123", _head(n), f"`main` declares `-> {show(r)}` but can reach its end without returning an exit status", "end `main` with `return 0`")
+            else if not done then
+                self.fail("E123", _head(n), f"function `{f.label()}` can reach its end without returning a `{show(r)}`", "add a `return` at the end, or make every branch return")
+        if f.result is none then f.result = settle(result)
+        self.leave(mark)
+        (self.frame, self.env) = outer
+        f.body = 2
+
+    # -- notes for editors -------------------------------------------------
+
+    fn note(mut self, n: Node, of: Type, module: any = none, node: any = none)
+        if self.recording then self.notes.push(Note{ start: n.pos, end: n.end, of: of, module: module, node: node })
+
+    fn note_name(mut self, n: Node, of: Type, module: any, node: any) = self.note(_name_part(n), of, module, node)
+
+    fn note_field(mut self, n: Node, t: Type, of: Type)
+        let mut decl = t.decl
+        for fields in [decl.fields].concat(decl.variants.map(v => v.fields)) do
+            if let Some(f) = fields.find(f => f.name == n.name) then
+                self.note_name(n, of, decl.module, f.node)
+                return
+
+    fn note_static(mut self, n: Node, target: Static)
+        let at = if n.kind == Kind.Field then _name_part(n) else n
+        match target do
+            case Static.Function(f, found) then self.note(at, self.function_type(f, found), f.module, f.node)
+            case Static.OfType(t) then self.note(at, meta_of(t), t.decl.module, t.decl.node)
+            case Static.Namespace(m) then self.note(at, MODULE, m, m.tree)
+            case Static.Case(v, t) then self.note(at, t, v.decl.module, v.node)
+            case Static.Value(g) then self.note(at, self.global(g), g.module, g.node)
+            case _ then ()
+
+# ---------------------------------------------------------------- small helpers
+
+fn _with_vars(e: Env, vars: Map(str, Local)) -> Env = Env{ module: e.module, names: e.names, self_type: e.self_type, vars: vars }
+
+fn _as_static(found: Found) -> Static
+    return match found.member do
+        case Member.Method(f) then Static.Function(f, found)
+        case Member.Constant(g) then Static.Value(g)
+
+## The type for a name without arguments: `Stack` may become a `Stack(int)`.
+fn _open_type(t: TypeDecl) -> Type = named(t, generics_of(t).map(_ => fresh()))
+
+fn _any_type(t: TypeDecl) -> Type = named(t, generics_of(t).map(_ => ANY))
+
+## A `?.` chain yields an Option, but not one inside of another one.
+fn _optional(t: Type) -> Type
+    let t = prune(t)
+    return if t.is_option() or t.is_unknown() then t else option_of(t)
+
+fn _is_by_ref(n: Node) -> bool = n.kind == Kind.Param and modules.is_reference(n.a)
+
+## What is known about a closure before its body has been checked.
+fn _declared_type(env: Env, n: Node) -> Type
+    if not n.b.exists() then return ANY
+    let params = n.list.map(p => if p.a.exists() then type_from(env, p.a) else ANY)
+    return fn_of(params, type_from(env, n.b), params.len())
+
+## A part of the text as a place for messages.
+fn _span(n: Node, start: int, end: int) -> Node
+    return Node{ kind: n.kind, op: "", flags: 0, pos: start, end: end, name: "", a: ast.nothing(), b: ast.nothing(), c: ast.nothing(), d: ast.nothing(), list: [], value: none }
+
+## The name in `value.name`.
+fn _name_part(n: Node) -> Node = _span(n, n.end - n.name.len(), n.end)
+
+## A function without its body.
+fn _head(n: Node) -> Node
+    let mut end = n.pos + 2
+    for p in n.list do end = max(end, p.end + 1)
+    if n.b.exists() then end = n.b.end
+    return _span(n, n.pos, end)
+
+fn _limits(name: str) -> (any, any)
+    return match name do
+        case "int8" then (-128, 127)
+        case "int16" then (-32768, 32767)
+        case "int32" then (-2147483648, 2147483647)
+        case "uint8" then (0, 255)
+        case "uint16" then (0, 65535)
+        case "uint32" then (0, 4294967295)
+        case "uint64" then (0, uint64.MAX)
+        case _ then (int.MIN, int.MAX)
+
+## Can two values be compared with `==`?
+fn _comparable(l: Type, r: Type) -> bool
+    let l = prune(l)
+    let r = prune(r)
+    if l.is_unknown() or r.is_unknown() or l.kind == Tk.Never or r.kind == Tk.Never then return true
+    if (l.is_number() and r.is_number()) or l.kind == Tk.Param or r.kind == Tk.Param or (l.kind == Tk.Meta and r.kind == Tk.Meta) then return true
+    for (a, b) in [(l, r), (r, l)] do
+        if a.decl.sort != Sort.Struct and a.decl.sort != Sort.Enum then continue
+        if let Some(Member.Method(f)) = a.decl.members.get("eq") then
+            signature(f)
+            if f.types.len() == 1 and f.types[0].kind == Tk.Any then return true
+    if (l.is_option() and r.is_option()) or (l.is_result() and r.is_result()) or (l.kind == Tk.Tuple and r.kind == Tk.Tuple) or (same(l.decl, VEC) and same(r.decl, VEC)) then
+        if l.args.len() != r.args.len() then return false
+        return (0..l.args.len()).all(i => _comparable(l.args[i], r.args[i]))
+    return conversion(l, r) == 0 or conversion(r, l) == 0
+
+## Errors are converted by `try`: to text, or into the variant of an error enum
+## that holds such a value.
+fn _error_fits(want: Type, have: Type) -> bool
+    let w = prune(want)
+    if w.kind == Tk.Str or conversion(w, have) >= 0 then return true
+    if w.decl.sort != Sort.Enum then return false
+    complete(w.decl)
+    let fitting = w.decl.variants.filter(v => v.fields.len() == 1 and conversion(v.fields[0].of, have) >= 0)
+    return fitting.len() == 1
+
+fn _advice_order(l: Type, r: Type) -> str
+    if l.is_option() or r.is_option() then return "the value may be `none`: unwrap it first"
+    if l.decl.sort == Sort.Struct or l.decl.sort == Sort.Enum then return f"`{l.decl.name}` can define an order with a method `compare`"
+    return ""
+
+## How to get from one type to another.
+fn _advice(have: Type, want: Type) -> str
+    let h = prune(have)
+    let w = prune(want)
+    if h.kind == Tk.Float and w.kind == Tk.Int then return "round it with `.round()` or `.floor()`, or cut off the fraction with `as int`"
+    if h.kind == Tk.Str and w.is_number() then return f"convert the text with `.parse({w.decl.name})`"
+    if w.kind == Tk.Str and (h.is_number() or h.kind == Tk.Bool) then return "convert it with `.to_string()`, or use an f-string"
+    if h.is_option() and not w.is_option() and conversion(w, h.args[0]) >= 0 then return "the value may be `none`: use `try`, `.unwrap_or(...)`, or `if let Some(x) = ...`"
+    if h.is_result() and not w.is_result() and conversion(w, h.args[0]) >= 0 then return "handle a possible error with `try`, `match`, or `.unwrap_or(...)`"
+    if w.is_result() and not h.is_result() then
+        if conversion(w.args[0], h) >= 0 then return "wrap the value: `Ok(...)`"
+        if conversion(w.args[1], h) >= 0 then return "wrap the error: `Err(...)`"
+    if w.is_trait() then return f"`{show(h)}` does not implement `{w.decl.name}`"
+    return ""
+
+# ---------------------------------------------------------------- whole modules
+
+## What the checker has found out about a program.
+struct Report
+    ## The modules of the program, without the standard library.
+    modules: Vec(Module)
+    ## The types of expressions, if they were asked for, by module path.
+    notes: Map(str, Vec(Note)) = {}
+    unused: Map(str, Vec(Local)) = {}
+
+impl Report
+    ## All messages, in the order of the text.
+    fn found(self) -> Vec((Module, Diagnostic))
+        return self.modules.flat_map(m => m.found.sort_by((a, b) => a.start - b.start).map(d => (m, d)))
+
+    fn is_ok(self) -> bool = self.modules.all(m => not m.found.any(d => d.is_error()))
+
+    fn render(self, color: bool = false) -> str
+        return self.found().map(f => f.1.render(f.0.path, f.0.text, color)).join("")
+
+    ## Hands the conversions that were found over to the compiler.
+    fn apply(self)
+        for m in self.modules do
+            if m.hints.is_empty() then continue
+            let sorted = m.hints.sort_by((a, b) => if a.0 != b.0 then a.0 - b.0 else a.1 - b.1)
+            runtime.set_hints(m.path, sorted.flat_map(h => [h.0, h.1, h.2]))
+
+## Checks a file and everything that it uses, except for the standard library.
+## `texts` contains the text of files that have not been saved.
+fn check(path: str, texts: Map(str, str) = {}, record: bool = false) -> Report!str
+    let mut program = Program{ texts: texts }
+    if program.open(path) is none then return Err(f"cannot read `{path}`")
+    return Ok(check_modules(program.modules.values(), record))
+
+## Checks a program that is given as text.
+fn check_text(text: str, path: str = "program.ax", record: bool = false) -> Report
+    let mut program = Program{}
+    program.load(path, text)
+    return check_modules(program.modules.values(), record)
+
+## Checks the standard library itself.
+fn check_library() -> Report = check_modules(modules.whole_library())
+
+## Checks modules that have been loaded.
+fn check_modules(mut modules: Vec(Module), record: bool = false) -> Report
+    let mut report = Report{ modules: modules }
+    # messages about types make no sense while there are syntax errors
+    if modules.any(m => m.found.any(d => d.code.starts_with("E0"))) then return report
+    for m in modules do
+        if m.checked then continue
+        m.checked = true
+        let mut c = checker_for(m)
+        c.recording = record
+        c.check_module()
+        report.notes.insert(m.path, c.notes)
+        report.unused.insert(m.path, c.unused)
+    return report
+
+impl Checker
+    fn check_module(mut self)
+        let m = self.module
+        for n in m.tree.list do
+            match n.kind do
+                case Kind.Struct | Kind.Enum then
+                    if let Some(Decl.Named(t)) = m.names.get(n.name) then
+                        complete(t)
+                        for f in t.fields do
+                            if f.optional then self.check(f.node.b, f.of, f"default of field `{f.name}`", true)
+                case Kind.Alias then
+                    if let Some(Decl.Alias(a)) = m.names.get(n.name) then alias_type(a)
+                case _ then ()
+        for o in m.owners do
+            owner_env(o)
+            self.check_owner(o)
+        for o in m.owners do
+            for item in o.node.list do
+                if item.kind == Kind.Const then
+                    if let Some(Member.Constant(g)) = o.decl.members.get(item.name) then self.global(g)
+        for n in m.tree.list do
+            if n.kind == Kind.Const then
+                if let Some(Decl.Variable(g)) = m.names.get(n.name) then self.global(g)
+        # variables and statements at the top level
+        for n in m.tree.list do
+            match n.kind do
+                case Kind.Let then
+                    self.vars = {}
+                    self.undo = []
+                    self.env = _with_vars(m.env(), self.vars)
+                    self.check_variables(n)
+                case Kind.Fn | Kind.Struct | Kind.Enum | Kind.Trait | Kind.Impl | Kind.Alias | Kind.Use | Kind.Extern | Kind.Const | Kind.Error then ()
+                case _ then
+                    self.vars = {}
+                    self.undo = []
+                    self.env = _with_vars(m.env(), self.vars)
+                    self.frame = Frame{ name: "", result: ANY }
+                    self.statement(n)
+        for f in m.funs do self.check_function(f)
+
+    fn check_variables(mut self, n: Node)
+        let mut all: Vec(Global) = []
+        for d in self.module.names.values() do
+            if let Decl.Variable(g) = d then
+                if same(g.node, n) then all.push(g)
+        if all.any(g => g.progress == 2) then return
+        for g in all do g.progress = 1
+        self.frame = Frame{ name: "", result: ANY }
+        self.let_statement(n)
+        self.finish_global(n, n.a)
+
+    ## Does an `impl` block have everything that the trait asks for?
+    fn check_owner(mut self, o: Owner)
+        for found in o.decl.traits do
+            if not same(found.owner, o) then continue
+            let place = if o.node.kind == Kind.Impl then o.node.b else o.node
+            for (name, member) in found.trait_type.members do
+                if let Member.Method(wanted) = member then
+                    let has_body = wanted.node.c.exists() or wanted.node.has(ast.OMITTED) or wanted.node.has(ast.EXTERN)
+                    match o.decl.members.get(name) do
+                        case none then
+                            if not has_body then
+                                self.fail("E126", place, f"`{o.decl.name}` does not implement `{name}`, required by trait `{found.trait_type.name}`")
+                        case Some(Member.Method(f)) then
+                            if same(f.owner, o) then self.check_override(f, wanted, found)
+                        case _ then ()
+
+    fn check_override(mut self, f: Fun, wanted: Fun, found: TraitImpl)
+        signature(f)
+        signature(wanted)
+        let label = f"`{f.name}` in trait `{found.trait_type.name}`"
+        if f.has_self != wanted.has_self then
+            self.fail("E126", _head(f.node), f"{label} {if wanted.has_self then "takes" else "does not take"} `self`")
+            return
+        if f.params.len() != wanted.params.len() then
+            self.fail("E126", _head(f.node), f"{label} has {_plural(wanted.params.len(), "parameter")}, but this one has {f.params.len()}")
+            return
+        let t = found.owner.self_type
+        let s = self.instantiate(wanted, Found{ member: Member.Method(wanted), receiver: t, trait_args: found.owner.trait_args })
+        for (i, p) in f.params.enumerate() do
+            if conversion(p.of, s.params[i]) < 0 then
+                self.fail("E126", p.node, f"{label} has a parameter of type `{show(s.params[i])}` here, not `{show(p.of)}`")
+        if f.result is not none and conversion(s.result, f.result) < 0 then
+            self.fail("E126", _head(f.node), f"{label} returns `{show(s.result)}`, not `{show(f.result)}`")

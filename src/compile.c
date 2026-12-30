@@ -1530,12 +1530,20 @@ static void for_stmt(Fn *f, Node *n) {
 /* ------------------------------------------------------------------ */
 
 /* What the path in a pattern like `Some(x)` or `Color.Red` refers to. */
-enum { PAT_NONE, PAT_SOME, PAT_OK, PAT_ERR, PAT_VARIANT, PAT_NAME, PAT_CONST, PAT_STRUCT, PAT_BAD };
+enum { PAT_NONE, PAT_SOME, PAT_OK, PAT_ERR, PAT_VARIANT, PAT_NAME, PAT_EITHER, PAT_CONST, PAT_STRUCT, PAT_BAD };
+
+/* In patterns, the variants of enums win over the names of the library. */
+static Decl *pattern_decl(Fn *f, const Str *name) {
+    Value *v = symtab_get(&f->m->names, name);
+    return v && v->decl->kind == D_VARIANT ? v->decl : lookup_decl(f->m, name);
+}
 
 static int pattern_target(Fn *f, Node *path, Static *s) {
     *s = (Static){.v = v_unset()};
     if (path->kind == N_NAME) {
-        Decl *d = lookup_decl(f->m, path->name);
+        Decl *d = pattern_decl(f, path->name);
+        for (int i = 1; i < 4 && d && d->kind == D_VARIANT; i++)
+            if (wrapper[i]->name == path->name) return PAT_EITHER; /* an enum has a variant `Ok`, too */
         if (path->name == vm.s_Self && f->self) *s = (Static){.v = v_obj(f->self)};
         else if (!d || (d->kind == D_VARIANT && d->ambiguous)) return PAT_NAME; /* compare by name */
         else static_decl(d, s);
@@ -1645,9 +1653,9 @@ static void pattern(Fn *f, Node *pat, int reg, bool owned, Patch *fail) {
             patch_add(fail, emit(f, OP_JVARIANT, 0, reg, konst(f, s.v), 0));
             payload(f, pat, s.v.var, reg, fail);
             return;
-        case PAT_NAME: {
+        case PAT_NAME: case PAT_EITHER: {
             Str *name = pat->a->name;
-            patch_add(fail, emit(f, OP_JVARIANT, 1, reg, konst(f, v_str(name)), 0));
+            patch_add(fail, emit(f, OP_JVARIANT, kind == PAT_NAME ? 1 : 2, reg, konst(f, v_str(name)), 0));
             payload(f, pat, NULL, reg, fail);
             return;
         }
@@ -1747,10 +1755,8 @@ static bool table_key(Fn *f, Node *pat, Table *t, int *keys) {
         ++*keys;
         return true;
     case N_PVARIANT: case N_PSTRUCT: {
-        Decl *d = pat->a->kind == N_NAME ? lookup_decl(f->m, pat->a->name) : NULL;
-        Static s = {.v = v_unset()};
-        if (d && !d->ambiguous && d->kind == D_VARIANT) s.v = d->value;
-        else if (pat->a->kind == N_FIELD) resolve(f, pat->a, &s);
+        Static s;
+        if (pat->a->kind == N_NAME ? pattern_target(f, pat->a, &s) != PAT_VARIANT : !resolve(f, pat->a, &s)) return false;
         if (s.v.tag != T_VARIANT || (t->type && t->type != s.v.var->type) || (*keys && !t->type)) return false;
         t->type = s.v.var->type;
         ++*keys;
@@ -2035,6 +2041,13 @@ static bool writes_last(const Node *n) {
         return true;
     default: return false;
     }
+}
+
+/* Is a parameter declared as `mut ref T`? For `mut ref T?`, the whole type
+ * counts as referred to. */
+static bool is_reference(const Node *type) {
+    while (type->kind == N_TOPT || type->kind == N_TRES) type = type->a;
+    return type->kind == N_TREF && type->flags & NF_MUT;
 }
 
 static void immutable(Fn *f, Node *at, const Str *name) {
@@ -2524,7 +2537,7 @@ static void function(Fn *f, Node *n) {
     for (int i = 0; i < n->n; i++) {
         Node *param = n->list[i];
         int r = first + i;
-        Coerce c = param->a && !(param->flags & NF_VARIADIC) ? type_param_coerce(eval_type(f, param->a)) : 0;
+        Coerce c = param->a && !(param->flags & NF_VARIADIC) && !is_reference(param->a) ? type_param_coerce(eval_type(f, param->a)) : 0;
         if (c) {
             if (!p->coerce) p->coerce = xcalloc(p->nparams, sizeof *p->coerce);
             p->coerce[r] = c;

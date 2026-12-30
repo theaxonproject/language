@@ -1,4 +1,6 @@
 ## The interpreter itself: version, memory, and loading programs at run time.
+use io
+use process
 
 ## The version of AXON, like "2.0.0".
 extern fn version() -> str
@@ -25,8 +27,17 @@ extern fn set_wrapping(on: bool)
 ## Reads a file that is part of AXON, such as "lib/json.ax".
 extern fn read_source(path: str) -> str?
 
-## The paths of all files that are part of AXON.
-extern fn sources() -> Vec(str)
+extern fn _sources() -> Vec(str)
+
+## The paths of all files that are part of AXON. With `AXON_HOME` they are read
+## from that directory instead of from the executable.
+fn sources() -> Vec(str)
+    let home = process.env("AXON_HOME").unwrap_or("")
+    if home == "" then return _sources()
+    let mut out: Vec(str) = []
+    for part in ["lib", "tools"] do
+        out.extend(io.walk(io.join(home, part)).unwrap_or([]).filter(p => p.ends_with(".ax")))
+    return out.map(p => p[home.len() + 1..].replace("\\", "/")).sort()
 
 ## Runs a program as soon as the current one has ended.
 extern fn exec(path: str, args: Vec(str))
@@ -73,7 +84,7 @@ extern fn last_trace() -> str
 ## Runs the top-level statements of a module and of all modules that it uses.
 fn start(module: any) = _start_all(module, [])
 
-fn _start_all(module: any, seen: Vec(any))
+fn _start_all(module: any, mut seen: Vec(any))
     if seen.any(m => same(m, module)) then return
     seen.push(module)
     for m in imports(module) do _start_all(m, seen)

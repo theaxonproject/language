@@ -8,6 +8,7 @@ extern fn _os_bytes(n: int) -> Vec(uint8)
 
 ## A generator of random numbers (xoshiro256++). The same seed always leads to
 ## the same numbers.
+@shared
 struct Rng
     a: uint64
     b: uint64

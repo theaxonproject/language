@@ -926,7 +926,10 @@ static const struct {
 
 Decl *lookup_decl(Module *m, const Str *name) {
     Value *v = symtab_get(&m->names, name);
-    if (!v) v = symtab_get(&vm.core->names, name);
+    if (!v || v->decl->kind == D_VARIANT) { /* a variant named `Map` does not hide the type */
+        Value *common = symtab_get(&vm.core->names, name);
+        if (common) v = common;
+    }
     if (v) return v->decl;
     for (int i = 0; i < COUNT_OF(prelude); i++) {
         if (!str_is(name, prelude[i].name)) continue;

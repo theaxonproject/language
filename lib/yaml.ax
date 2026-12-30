@@ -406,11 +406,13 @@ fn resolve(text: str) -> any
     let first = text.byte_at(0)
     if not ((first >= 48 and first <= 57) or first == 45 or first == 43 or first == 46) then return text
     let digits = if first == 45 or first == 43 then text[1..] else text
-    if digits.is_digit() then return text.trim_start("+").parse(int).unwrap_or(text)
-    if text.starts_with("0x") then return text[2..].parse_radix(16).unwrap_or(text)
-    if text.starts_with("0o") then return text[2..].parse_radix(8).unwrap_or(text)
+    if digits.is_digit() then return _or_text(text.trim_start("+").parse(int), text)
+    if text.starts_with("0x") then return _or_text(text[2..].parse_radix(16), text)
+    if text.starts_with("0o") then return _or_text(text[2..].parse_radix(8), text)
     if not _is_float(digits) then return text
-    return (if digits.starts_with(".") then text.replace(".", "0.", 1) else text).trim_start("+").parse(float).unwrap_or(text)
+    return _or_text((if digits.starts_with(".") then text.replace(".", "0.", 1) else text).trim_start("+").parse(float), text)
+
+fn _or_text(number: any!str, text: str) -> any = number.unwrap_or(text)
 
 ## Digits with a decimal point, an exponent, or both.
 fn _is_float(text: str) -> bool

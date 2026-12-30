@@ -306,7 +306,7 @@ fn _protocol_error(message: str) -> IoError = IoError{ kind: "invalid_data", mes
 const _HEAD_LIMIT = 65536
 
 ## Reads header lines up to the empty line.
-fn _read_headers(reader: BufReader(TcpStream)) -> Headers!IoError
+fn _read_headers(mut reader: BufReader(TcpStream)) -> Headers!IoError
     let mut headers = Headers.new()
     let mut size = 0
     loop do
@@ -319,7 +319,7 @@ fn _read_headers(reader: BufReader(TcpStream)) -> Headers!IoError
         headers.entries.push((name, value.trim()))
 
 ## Reads a body that is sent in chunks.
-fn _read_chunks(reader: BufReader(TcpStream), limit: int) -> Vec(uint8)!IoError
+fn _read_chunks(mut reader: BufReader(TcpStream), limit: int) -> Vec(uint8)!IoError
     let mut body = Vec.zeros(0)
     loop do
         let line = (try reader.read_line()).unwrap_or("")
@@ -415,7 +415,7 @@ impl Router
     ## Answers a request.
     fn handle(self, req: Request) -> Response = self._wrap(r => self._dispatch(r))(req)
 
-    fn _dispatch(self, req: Request) -> any
+    fn _dispatch(self, mut req: Request) -> any
         let parts = _parts(req.path)
         let mut allowed: Vec(str) = []
         for route in self.routes do
@@ -555,12 +555,12 @@ impl HttpServer
     fn _connection(self, stream: TcpStream)
         defer stream.close()
         stream.set_timeout(Some(self.idle))
-        let reader = BufReader.new(stream)
+        let mut reader = BufReader.new(stream)
         while self._request(stream, reader) do
             ()
 
     ## Handles one request. Returns whether the connection stays open.
-    fn _request(self, stream: TcpStream, reader: BufReader(TcpStream)) -> bool
+    fn _request(self, stream: TcpStream, mut reader: BufReader(TcpStream)) -> bool
         let mut line = ""
         while line.is_empty() do
             match reader.read_line() do
@@ -590,7 +590,7 @@ impl HttpServer
         let open = keep and not _has_token(response.headers, "Connection", "close")
         return _send_response(stream, response, open, method == "HEAD").is_ok() and open
 
-    fn _read_rest(self, stream: TcpStream, reader: BufReader(TcpStream)) -> (Headers, Vec(uint8))!IoError
+    fn _read_rest(self, stream: TcpStream, mut reader: BufReader(TcpStream)) -> (Headers, Vec(uint8))!IoError
         let headers = try _read_headers(reader)
         if _has_token(headers, "Expect", "100-continue") then try stream.write_all("HTTP/1.1 100 Continue\r\n\r\n")
         let length = headers.get("Content-Length")
@@ -626,6 +626,7 @@ fn _send_response(stream: TcpStream, response: Response, open: bool, head_only: 
 ## Sends requests. Connections are kept open for further requests to the same
 ## server. The environment variables HTTP_PROXY, HTTPS_PROXY and NO_PROXY are
 ## respected.
+@shared
 struct HttpClient
     headers: Headers
     ## How long to wait for a connection, and for each part of the answer.
@@ -638,10 +639,10 @@ struct HttpClient
     pool: Map(str, Vec(TcpStream))
 
 impl HttpClient
-    fn new() -> HttpClient
+    fn new(timeout: Duration? = Some(Duration.from_secs(30)), max_redirects: int = 10, verify: bool = true, ca_file: str? = none) -> HttpClient
         let mut headers = Headers.new()
         headers.set("User-Agent", "axon")
-        return HttpClient{ headers: headers, timeout: Some(Duration.from_secs(30)), pool: {} }
+        return HttpClient{ headers: headers, timeout: timeout, max_redirects: max_redirects, verify: verify, ca_file: ca_file, pool: {} }
 
     ## Sets a header for all requests.
     fn header(mut self, name: str, value: any) -> HttpClient
@@ -730,7 +731,7 @@ impl HttpClient
 
     fn _open_tunnel(self, stream: TcpStream, proxy: Url, target: str) -> void!IoError
         try stream.write_all(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n{_proxy_login(proxy)}\r\n")
-        let reader = BufReader.new(stream)
+        let mut reader = BufReader.new(stream)
         let line = (try reader.read_line()).unwrap_or("")
         try _read_headers(reader)
         if line.split(" ").get(1).unwrap_or("") != "200" then
@@ -768,7 +769,7 @@ impl HttpClient
         return self._read_response(stream, address, req)
 
     fn _read_response(self, stream: TcpStream, address: Url, req: Request) -> (Response, bool)!IoError
-        let reader = BufReader.new(stream)
+        let mut reader = BufReader.new(stream)
         loop do
             let closed = IoError{ kind: "connection_closed", message: f"{address.host} closed the connection without an answer" }
             let line = try (try reader.read_line()).ok_or(closed)

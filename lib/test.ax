@@ -137,7 +137,7 @@ fn diff(from: str, to: str, context: int = 3) -> str
         out.extend(y.map(line => f"+ {line}"))
     else
         # the longest common sequence of lines from each position on
-        let table = (0..=x.len()).to_vec().map(_ => [0; y.len() + 1])
+        let mut table = (0..=x.len()).to_vec().map(_ => [0; y.len() + 1])
         for i in (0..x.len()).rev() do
             for j in (0..y.len()).rev() do
                 table[i][j] = if x[i] == y[j] then table[i + 1][j + 1] + 1 else max(table[i + 1][j], table[i][j + 1])
@@ -233,7 +233,7 @@ fn run(test: TestCase) -> Report
     return Report{ test: test, outcome: outcome, seconds: start.elapsed().as_seconds() }
 
 fn _attempt(test: TestCase) -> Outcome
-    let work = () => match test.kind do
+    let work: fn() -> any = () => match test.kind do
         case TestKind.Benchmark then bench(test.function)
         case TestKind.Property then proptest.check(test.function)
         case _ then (test.function)()

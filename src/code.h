@@ -73,7 +73,7 @@ enum { F_NONE, F_A, F_AB, F_ABC, F_ABI, F_AI, F_AK, F_ABK, F_ABF, F_AFC, F_J, F_
     /* pattern tests: jump when the value does not match */                                           \
     X(JLAYER, F_XJ)     /* the outer layer of R[a] is not x */                                        \
     X(JNONE, F_AJ) X(JNNONE, F_AJ) /* R[a] is none / is not none */                                   \
-    X(JVARIANT, F_AKJ)  /* R[a] is not variant K[b] (a variant, or its name) */                       \
+    X(JVARIANT, F_AKJ)  /* R[a] is not variant K[b]; x = how K[b] is given, see is_variant() */       \
     X(JTYPE, F_AKJ)     /* R[a] is not of type K[b] */                                                \
     X(JTUP, F_AIJ)      /* R[a] is not a tuple of b elements */                                       \
     X(JVEC, F_AIJ)      /* R[a] has not b elements; x = 1: fewer than b */                            \

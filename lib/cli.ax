@@ -56,9 +56,13 @@ impl App
         return self
 
     ## A command with arguments of its own, such as `git commit`.
-    fn command(mut self, app: App) -> App
+    fn command(mut self, mut app: App) -> App
         app.parent = self.full_name()
         self.commands.push(app)
+        return self
+
+    fn _below(mut self, parent: str) -> App
+        self.parent = parent
         return self
 
     fn full_name(self) -> str = if self.parent.is_empty() then self.name else f"{self.parent} {self.name}"
@@ -78,8 +82,7 @@ impl App
 
     ## Reads arguments from a list.
     fn parse_from(self, args: Vec(str)) -> Matches!str
-        for command in self.commands do
-            command.parent = self.full_name()
+        let commands = self.commands.map(c => c._below(self.full_name()))
         let mut m = Matches{ app: self, given: {}, flags: {}, command: none }
         let positional = self.args.filter(a => a.kind == _Kind.Positional)
         let mut free: Vec(str) = []
@@ -89,13 +92,13 @@ impl App
             let arg = args[i]
             i += 1
             if only_free or not arg.starts_with("-") or arg == "-" then
-                if free.is_empty() and not self.commands.is_empty() and positional.is_empty() then
-                    match self.commands.find(c => c.name == arg) do
+                if free.is_empty() and not commands.is_empty() and positional.is_empty() then
+                    match commands.find(c => c.name == arg) do
                         case Some(found) then
                             m.command = Some((arg, try found.parse_from(args.skip(i))))
                             i = args.len()
                             continue
-                        case None then return self._wrong(f"there is no command `{arg}`{_similar(arg, self.commands.map(c => c.name))}")
+                        case None then return self._wrong(f"there is no command `{arg}`{_similar(arg, commands.map(c => c.name))}")
                 free.push(arg)
                 # everything after a program to be run belongs to that program
                 if free.len() == positional.len() and positional.last().unwrap().many and positional.last().unwrap().name == "args" then only_free = true
@@ -119,7 +122,7 @@ impl App
                     if takes_value then rest = ""
                     i = try self._option(mut ref m, f"-{c}", found, value, args, i)
         try self._assign(mut ref m, positional, free)
-        if m.command is none and not self.commands.is_empty() and positional.is_empty() and args.is_empty() then return self._wrong("a command is missing")
+        if m.command is none and not commands.is_empty() and positional.is_empty() and args.is_empty() then return self._wrong("a command is missing")
         for a in self.args do
             if a.required and not m.given.contains_key(a.name) then
                 return self._wrong(if a.kind == _Kind.Option then f"the option `--{a.name}` is missing" else f"the argument <{a.name}> is missing")
@@ -207,23 +210,10 @@ fn _table(rows: Vec((str, str))) -> str
 
 ## " - did you mean `x`?", if there is something similar.
 fn _similar(name: str, known: Vec(str)) -> str
-    let best = known.map(k => (distance(name, k), k)).sort().first()
+    let best = known.map(k => (name.distance(k), k)).sort().first()
     return match best do
         case Some((d, k)) if d <= max(1, name.trim_start("-").len() / 3) then f"; did you mean `{k}`?"
         case _ then ""
-
-## How many characters have to be changed, added, or removed to get from one text
-## to another.
-fn distance(a: str, b: str) -> int
-    let x = a.chars()
-    let y = b.chars()
-    let mut row = (0..=y.len()).to_vec()
-    for i in 0..x.len() do
-        let mut next = [i + 1]
-        for j in 0..y.len() do
-            next.push(min(min(row[j + 1], next[j]) + 1, row[j] + (if x[i] == y[j] then 0 else 1)))
-        row = next
-    return row[y.len()]
 
 ## The arguments that were given.
 struct Matches

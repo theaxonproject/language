@@ -57,13 +57,13 @@ static Value convert_node(const Converter *c, const Node *n) {
     Struct *s = struct_new(c->node);
     s->f[M_KIND] = c->kinds->variant[n->kind]->unit;
     s->f[M_OP] = op_text(n);
-    s->f[M_FLAGS] = v_int(n->flags);
+    bool skip = !c->bodies && n->kind == N_FN && n->c && n->b;
+    s->f[M_FLAGS] = v_int(n->flags | (skip ? 1 << 16 : 0)); /* ast.OMITTED: there is a body */
     s->f[M_POS] = v_int(n->pos);
     s->f[M_END] = v_int(n->end);
     s->f[M_NAME] = v_str(n->name ? n->name : vm.empty);
     s->f[M_A] = convert_node(c, n->a);
     s->f[M_B] = convert_node(c, n->b);
-    bool skip = !c->bodies && n->kind == N_FN && n->c && n->b;
     s->f[M_C] = skip ? c->nothing : convert_node(c, n->c);
     s->f[M_D] = convert_node(c, n->d);
     Vec *list = vec_new(n->n);

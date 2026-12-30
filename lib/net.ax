@@ -69,6 +69,7 @@ fn resolve(host: str) -> Vec(str)!IoError = _resolve(host).map_err(e => _failure
 # ---------------------------------------------------------------- TCP
 
 ## A connection.
+@shared
 struct TcpStream
     handle: Handle
     ## The address of the other side.

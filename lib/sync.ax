@@ -38,6 +38,7 @@ impl[T] Arc(T) as Printable
 type Rc = Arc
 
 ## A value that only one task can use at a time.
+@shared
 struct Mutex(T)
     value: T
     turn: Channel(bool)
@@ -100,6 +101,7 @@ impl[T] Mutex(T)
 
 ## A value that many tasks can read at the same time, or a single one can
 ## change.
+@shared
 struct RwLock(T)
     value: T
     readers: Map(int, int)
@@ -162,6 +164,7 @@ impl[T] RwLock(T)
             self._wake()
 
 ## Lets a limited number of tasks proceed at the same time.
+@shared
 struct Semaphore
     places: Channel(bool)
 
@@ -185,6 +188,7 @@ impl Semaphore
         return f()
 
 ## Waits for a number of things to happen.
+@shared
 struct WaitGroup
     count: int = 0
     waiting: Vec(Channel(bool)) = []
@@ -212,6 +216,7 @@ impl WaitGroup
         wake.recv()
 
 ## A value that is computed when it is first needed.
+@shared
 struct Lazy(T)
     make: fn() -> T
     value: Mutex(T?)
@@ -226,6 +231,7 @@ impl[T] Lazy(T)
         return self.value.value.unwrap()
 
 ## A number that tasks change in single steps.
+@shared
 struct AtomicInt
     value: int
 

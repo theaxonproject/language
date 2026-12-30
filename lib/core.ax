@@ -223,7 +223,11 @@ trait Iterator(T)
 
     fn count(mut self) -> int = self.fold(0, (n, _) => n + 1)
 
-    fn sum(mut self) -> T = self.fold(0, (a, b) => a + b)
+    fn sum(mut self) -> T
+        let mut total: any = 0
+        for x in self do
+            total += x
+        return total
 
     fn any(mut self, f: fn(T) -> bool) -> bool = self.find(f) is not none
 
@@ -244,6 +248,7 @@ trait Iterator(T)
 ##         n += 1
 ##         Some(n * n))
 ##     println(squares.take(3).to_vec())
+@shared
 struct Generator(T)
     step: fn() -> T?
 
@@ -539,6 +544,23 @@ impl str
     ## another one.
     fn compare(self, other: str) -> int = compare(self, other)
 
+    ## How many characters have to be changed, added, removed, or swapped with
+    ## their neighbor to get the other text.
+    fn distance(self, other: str) -> int
+        let x = self.chars()
+        let y = other.chars()
+        let mut before: Vec(int) = []
+        let mut row = (0..=y.len()).to_vec()
+        for i in 0..x.len() do
+            let mut next = [i + 1]
+            for j in 0..y.len() do
+                let mut best = min(min(row[j + 1], next[j]) + 1, row[j] + (if x[i] == y[j] then 0 else 1))
+                if i > 0 and j > 0 and x[i] == y[j - 1] and x[i - 1] == y[j] then best = min(best, before[j - 1] + 1)
+                next.push(best)
+            before = row
+            row = next
+        return row[y.len()]
+
     fn iter(self) -> Vec(str) = self.chars()
 
     fn to_string(self) -> str = self
@@ -783,7 +805,8 @@ impl[T] Vec(T)
     ## The element at a position, or `none` when there is none.
     extern fn get(self, index: int) -> T?
 
-    extern fn get_mut(self, index: int) -> T?
+    ## Like `get`, for elements that are going to be changed.
+    extern fn get_mut(mut self, index: int) -> mut ref T?
 
     extern fn contains(self, item: T) -> bool
 
@@ -896,7 +919,7 @@ impl[T] Vec(T)
 
     ## Joins a list of lists into one list.
     fn flatten(self) -> T
-        let mut out = []
+        let mut out: any = []
         for x in self do
             out.extend(x)
         return out
@@ -1007,7 +1030,7 @@ impl[T] Vec(T)
     extern fn sum(self) -> T
 
     fn product(self) -> T
-        let mut total = 1
+        let mut total: any = 1
         for x in self do
             total = total * x
         return total
@@ -1034,7 +1057,8 @@ impl[K, V] Map(K, V)
 
     extern fn get(self, key: K) -> V?
 
-    extern fn get_mut(self, key: K) -> V?
+    ## Like `get`, for values that are going to be changed.
+    extern fn get_mut(mut self, key: K) -> mut ref V?
 
     ## The value for a key, or `default` when the key is missing.
     extern fn get_or(self, key: K, default: V) -> V
@@ -1059,7 +1083,7 @@ impl[K, V] Map(K, V)
     fn iter(self) -> Vec((K, V)) = self.entries()
 
     ## The value for a key; adds `default` first when the key is missing.
-    fn get_or_insert(mut self, key: K, default: V) -> V
+    fn get_or_insert(mut self, key: K, default: V) -> mut ref V
         if let Some(value) = self.get(key) then return value
         self.insert(key, default)
         return default
@@ -1116,13 +1140,14 @@ impl[T] Range(T)
     ## Every n-th number: `(0..10).step_by(5)` goes through 0 and 5.
     fn step_by(self, step: int) -> StepRange
         if step <= 0 then panic("the step must be positive")
-        let last = if not self.is_bounded() then int.MAX else if self.is_inclusive() then self.end else self.end - 1
-        return StepRange{ at: self.start, last: last, step: step }
+        let last = if not self.is_bounded() then int.MAX else self._last()
+        return StepRange{ at: self.start as int, last: last, step: step }
 
     ## The numbers from the last to the first.
     fn rev(self) -> StepRange
-        let last = if self.is_inclusive() then self.end else self.end - 1
-        return StepRange{ at: last, last: self.start, step: -1 }
+        return StepRange{ at: self._last(), last: self.start as int, step: -1 }
+
+    fn _last(self) -> int = if self.is_inclusive() then self.end as int else self.end as int - 1
 
     fn map[U](self, f: fn(T) -> U) -> Vec(U)
         let mut out: Vec(U) = []
@@ -1155,7 +1180,7 @@ impl[T] Range(T)
     fn sum(self) -> int
         let mut total = 0
         for i in self do
-            total += i
+            total += i as int
         return total
 
 ## The numbers of a range with a step size other than one.

@@ -203,9 +203,7 @@ fn _from_fields(T: type, data: any) -> any!_Mismatch
     return reflect.make_struct(T, fields).map_err(e => _Mismatch{ path: "", message: e })
 
 fn _read_enum(T: type, data: any) -> any!_Mismatch
-    let (name, payload) = match type_of(data) == Map and data.len() == 1 do
-        case true then data.entries()[0]
-        case false then (data, none)
+    let (name, payload): (any, any) = if type_of(data) == Map and data.len() == 1 then data.entries()[0] else (data, none)
     let names = T.variants().map(v => v.0)
     if type_of(name) != str or not names.contains(name) then
         let expected = names.map(n => f"`{n}`").join(", ")

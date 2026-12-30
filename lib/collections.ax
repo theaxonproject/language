@@ -285,7 +285,7 @@ impl[T] LinkedList(T)
         self.head = Some(link)
         self.count += 1
 
-    fn _unlink(mut self, link: _Link(T))
+    fn _unlink(mut self, mut link: _Link(T))
         match link.prev do
             case Some(before) then before.next = link.next
             case None then self.head = link.next

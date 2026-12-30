@@ -60,7 +60,7 @@ fn parse_records(text: str, delimiter: str = ",") -> Vec(Map(str, str))!str
 ## contains the names of the fields: `csv.parse_as(Person)(text)`.
 fn parse_as(T: type) -> fn(str) -> any!str
     fn read_text(text: str) -> any!str
-        let types: Map(str, type) = {}
+        let mut types: Map(str, type) = {}
         for (name, field_type) in T.fields() do
             types.insert(name, field_type)
         let mut out = []

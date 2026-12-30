@@ -798,10 +798,13 @@ static Value convert_error(Value v, Type *e) {
     return found ? v_err(make_variant(found, &payload, 1)) : v;
 }
 
-static bool is_variant(Value v, Value which, bool by_name) {
+/* how: 0 = `which` is a variant, 1 = the name of one, 2 = `Some`, `Ok` or `Err`,
+ * which may also be the name of a variant */
+static bool is_variant(Value v, Value which, int how) {
     if (v.tag == T_REF) v = ref_get(v);
+    if (how == 2 && LAYER(v)) return str_is(which.s, LAYER(v) == W_SOME ? "Some" : LAYER(v) == W_OK ? "Ok" : "Err");
     if (v.tag != T_ENUM) return false;
-    return by_name ? v.en->var->name == which.s : v.en->var == which.var;
+    return how ? v.en->var->name == which.s : v.en->var == which.var;
 }
 
 static bool has_length(Value v, int n, bool at_least) {
@@ -1516,6 +1519,10 @@ dispatch:
     CASE(ENUMGET) {
         Value b = B;
         if (b.tag == T_REF) b = ref_get(b);
+        if (LAYER(b)) { /* a pattern like `Ok(x)` where `Ok` is the name of a variant, too */
+            A = v_unwrap(b);
+            NEXT();
+        }
         if (UNLIKELY(I.c >= b.o->aux)) {
             SAVE();
             vm_panic("variant `%.*s` has only %u values", STRARG(b.en->var->name), b.o->aux);

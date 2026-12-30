@@ -1,0 +1,169 @@
+## Finds out which values the patterns of a `match` do not cover.
+##
+## The type checker has noted in every pattern what its name refers to: a
+## `Variant`, a `TypeDecl`, or one of the texts "Some", "Ok", and "Err".
+
+use axon.ast
+use axon.ast.{ Node, Kind }
+use axon.types
+use axon.types.{ Type, TypeDecl, Tk, Sort, Variant, ANY, prune, subst, with_params, show }
+
+enum Pat
+    ## Matches everything.
+    Wild
+    ## A constructor with patterns for its parts. The key tells constructors
+    ## of the same type apart.
+    Of(str, Vec(Pat))
+    ## The first elements of a list, whether others may follow, the last ones.
+    Items(Vec(Pat), bool, Vec(Pat))
+    Either(Vec(Pat))
+
+## One way in which values of a type can be made.
+struct Shape
+    key: str
+    parts: Vec(Type)
+    ## How it is written: "Some(", "Point{", "(" or a name without parts.
+    text: str
+
+## Describes values that no pattern covers; empty if there are none. Patterns
+## with a guard must be left out.
+fn missing(patterns: Vec(Node), t: Type) -> Vec(str)
+    let rows = patterns.map(p => [_simplify(p)])
+    let kind = _known_type(t, rows)
+    let shapes = _shapes(kind, rows)
+    if shapes is none or shapes.unwrap().len() < 2 then
+        return match _uncovered(rows, [kind]) do
+            case Some(example) then [example[0]]
+            case none then []
+    let mut out: Vec(str) = []
+    for s in shapes.unwrap() do
+        if let Some(example) = _uncovered(_select(rows, s), s.parts) then out.push(_write(s, example))
+    return out
+
+## Does a pattern match every value of a type?
+fn covers(pattern: Node, t: Type) -> bool = missing([pattern], t).is_empty()
+
+fn _simplify(n: Node) -> Pat
+    match n.kind do
+        case Kind.PLit then
+            if n.a.kind == Kind.NONE then return Pat.Of("none", [])
+            if n.a.kind == Kind.Bool then return Pat.Of(n.a.value.to_string(), [])
+            return Pat.Of(f"={n.a.value}", [])
+        case Kind.PRange then return Pat.Of(f"={n.pos}", [])
+        case Kind.PBind then return if n.a.exists() and not n.value == true then Pat.Of(f"={n.pos}", []) else Pat.Wild
+        case Kind.PTuple then return if n.list.is_empty() then Pat.Wild else Pat.Of("(", n.list.map(_simplify))
+        case Kind.POr then return Pat.Either(n.list.map(_simplify))
+        case Kind.PVec then
+            let rest = n.list.position(p => p.kind == Kind.PRest)
+            return match rest do
+                case Some(i) then Pat.Items(n.list.take(i).map(_simplify), true, n.list.skip(i + 1).map(_simplify))
+                case none then Pat.Items(n.list.map(_simplify), false, [])
+        case Kind.PVariant | Kind.PStruct then
+            let target = n.value
+            if type_of(target) == str then return Pat.Of(target, if n.list.is_empty() then [Pat.Wild] else n.list.map(_simplify))
+            if type_of(target) == Variant then return Pat.Of(target.name, _fields(n, target.fields.map(f => f.name)))
+            if type_of(target) == TypeDecl then return Pat.Of(target.name, _fields(n, target.fields.map(f => f.name)))
+            return Pat.Of(f"={n.pos}", [])
+        case _ then return Pat.Wild
+
+## The patterns for the parts of a variant or struct, in the declared order.
+fn _fields(n: Node, names: Vec(str)) -> Vec(Pat)
+    let mut out = [Pat.Wild; names.len()]
+    let mut next = 0
+    for p in n.list do
+        if p.kind == Kind.PRest then continue
+        let at = if p.kind == Kind.Named then names.index_of(p.name).unwrap_or(-1) else next
+        next += 1
+        if at >= 0 and at < out.len() then out[at] = _simplify(if p.kind == Kind.Named then p.a else p)
+    return out
+
+## The heads of the first column, without alternatives.
+fn _heads(rows: Vec(Vec(Pat))) -> Vec(Pat) = rows.flat_map(r => _flat(r[0]))
+
+fn _flat(p: Pat) -> Vec(Pat)
+    return match p do
+        case Pat.Either(options) then options.flat_map(_flat)
+        case _ then [p]
+
+## Values of an unknown type are taken to be of the type that the patterns are for.
+fn _known_type(t: Type, rows: Vec(Vec(Pat))) -> Type
+    let t = prune(t)
+    if not t.is_unknown() then return t
+    for p in _heads(rows) do
+        match p do
+            case Pat.Of("none", _) | Pat.Of("Some", _) then return types.option_of(ANY)
+            case Pat.Of("Ok", _) | Pat.Of("Err", _) then return types.result_of(ANY, ANY)
+            case Pat.Of("true", _) | Pat.Of("false", _) then return types.BOOL
+            case Pat.Of("(", parts) then return types.tuple_of(parts.map(_ => ANY))
+            case Pat.Items(_, _, _) then return types.vec_of(ANY)
+            case _ then ()
+    return t
+
+## All ways to make a value, or `none` if they cannot be listed.
+fn _shapes(t: Type, rows: Vec(Vec(Pat))) -> Vec(Shape)?
+    if t.kind == Tk.Bool then return Some([Shape{ key: "true", parts: [], text: "true" }, Shape{ key: "false", parts: [], text: "false" }])
+    if t.kind == Tk.Tuple then return Some([Shape{ key: "(", parts: t.args, text: "(" }])
+    if t.kind != Tk.Named then return none
+    if t.is_option() then return Some([Shape{ key: "Some", parts: t.args, text: "Some(" }, Shape{ key: "none", parts: [], text: "none" }])
+    if t.is_result() then
+        return Some([Shape{ key: "Ok", parts: [t.args[0]], text: "Ok(" }, Shape{ key: "Err", parts: [t.args[1]], text: "Err(" }])
+    if t.decl.sort == Sort.Enum then
+        return Some(t.decl.variants.map(v => Shape{ key: v.name, parts: _parts(t, v.fields), text: if v.fields.is_empty() then v.name else v.name + "(" }))
+    if t.decl.sort == Sort.Struct then return Some([Shape{ key: t.decl.name, parts: _parts(t, t.decl.fields), text: t.decl.name + "{" }])
+    if same(t.decl, types.VEC) then
+        # lists that are longer than all patterns are alike
+        let mut longest = 0
+        for p in _heads(rows) do
+            if let Pat.Items(front, _, back) = p then longest = max(longest, front.len() + back.len())
+        return Some((0..=longest + 1).map(n => Shape{ key: f"[{n}", parts: types.times(t.args[0], n), text: if n > longest then "[+" else "[" }))
+    return none
+
+fn _parts(t: Type, fields: Vec(types.Field)) -> Vec(Type)
+    return with_params(t.decl.generics, t.args, () => fields.map(f => subst(f.of)))
+
+## The rows that can match a value of a certain shape, with the parts of the
+## first column in its place.
+fn _select(rows: Vec(Vec(Pat)), s: Shape) -> Vec(Vec(Pat))
+    let mut out: Vec(Vec(Pat)) = []
+    for row in rows do
+        for p in _flat(row[0]) do
+            match p do
+                case Pat.Wild then out.push([Pat.Wild; s.parts.len()].concat(row.skip(1)))
+                case Pat.Of(key, parts) then
+                    if key == s.key then
+                        let missing = max(0, s.parts.len() - parts.len())
+                        out.push(parts.concat([Pat.Wild; missing]).take(s.parts.len()).concat(row.skip(1)))
+                case Pat.Items(front, open, back) then
+                    let between = s.parts.len() - front.len() - back.len()
+                    if between == 0 or (between > 0 and open) then
+                        out.push(front.concat([Pat.Wild; between]).concat(back).concat(row.skip(1)))
+                case _ then ()
+    return out
+
+## An example of values, one for each column, that no row matches.
+fn _uncovered(rows: Vec(Vec(Pat)), columns: Vec(Type)) -> Vec(str)?
+    if columns.is_empty() then return if rows.is_empty() then Some([]) else none
+    if rows.is_empty() then return Some(columns.map(_ => "_"))
+    let rest = columns.skip(1)
+    let heads = _heads(rows)
+    if heads.all(h => h == Pat.Wild) then
+        let example = try _uncovered(rows.map(r => r.skip(1)), rest)
+        return Some(["_"].concat(example))
+    let t = _known_type(columns[0], rows)
+    match _shapes(t, rows) do
+        case Some(shapes) then
+            for s in shapes do
+                if let Some(found) = _uncovered(_select(rows, s), s.parts.concat(rest)) then
+                    return Some([_write(s, found.take(s.parts.len()))].concat(found.skip(s.parts.len())))
+            return none
+        case none then
+            # numbers, texts and the like: only `_` covers all of them
+            let open = rows.filter(r => _flat(r[0]).contains(Pat.Wild)).map(r => r.skip(1))
+            let example = try _uncovered(open, rest)
+            return Some(["_"].concat(example))
+
+fn _write(s: Shape, parts: Vec(str)) -> str
+    if s.text == "[+" then return "[" + parts.concat([".."]).join(", ") + "]"
+    if s.text == "[" then return "[" + parts.join(", ") + "]"
+    if s.text.ends_with("{") then return s.text + " .. }"
+    return if s.text.ends_with("(") then s.text + parts.join(", ") + ")" else s.text
