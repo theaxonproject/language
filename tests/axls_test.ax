@@ -1,0 +1,277 @@
+## Talks to the language server like an editor does.
+use axstd.axon.rpc
+use axstd.io
+use axstd.io.{ BufReader, TempDir }
+use axstd.process.{ Child, Command }
+use axstd.runtime
+
+@shared
+struct Editor
+    server: Child
+    reader: any
+    dir: TempDir
+    last_id: int = 0
+    ## Problems, by file name.
+    problems: Map(str, any) = {}
+
+impl Editor
+    fn new(files: Map(str, str), encoding: str = "utf-16") -> Editor
+        let dir = TempDir.new().unwrap()
+        for (name, text) in files do
+            io.create_dir_all(io.Path.new(dir.file(name)).parent().text).unwrap()
+            io.write_file(dir.file(name), text).unwrap()
+        let server = Command.new(runtime.executable())
+            .arg("axls")
+            .env("AXON_DIR", dir.file("axon"))
+            .spawn()
+            .unwrap()
+        let mut e = Editor{
+            server: server,
+            reader: BufReader.new(server.stdout.unwrap()),
+            dir: dir,
+        }
+        let answer = e.ask("initialize", {
+            "rootUri": e.uri(""),
+            "capabilities": { "general": { "positionEncodings": [encoding] } },
+        })
+        assert_eq(answer["capabilities"]["positionEncoding"], encoding)
+        e.tell("initialized", {})
+        return e
+
+    fn uri(self, name: str) -> str = f"file://{self.dir.path}/{name}"
+
+    fn tell(self, method: str, params: any)
+        rpc.write(self.server.stdin.unwrap(), {
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        }).unwrap()
+
+    fn ask_any(mut self, method: str, params: any) -> any
+        self.last_id += 1
+        rpc.write(
+            self.server.stdin.unwrap(),
+            { "jsonrpc": "2.0", "id": self.last_id, "method": method, "params": params },
+        ).unwrap()
+        loop do
+            let message = self.receive()
+            if message.get("id") == Some(self.last_id) then return message
+
+    fn ask(mut self, method: str, params: any) -> any = self.ask_any(method, params)["result"]
+
+    fn receive(mut self) -> any
+        let message = rpc.read(mut ref self.reader).unwrap().unwrap()
+        if message.get("method") == Some("textDocument/publishDiagnostics") then
+            let name = message["params"]["uri"].split("/").last().unwrap()
+            self.problems[name] = message["params"]["diagnostics"]
+        return message
+
+    fn open(mut self, name: str, text: str)
+        self.tell("textDocument/didOpen", {
+            "textDocument": {
+                "uri": self.uri(name),
+                "languageId": "axon",
+                "version": 1,
+                "text": text,
+            },
+        })
+
+    ## Waits for the problems of a file, as pairs of a code and a line.
+    fn wait_for_problems(mut self, name: str) -> Vec((str, int))
+        while not self.problems.contains_key(name) do self.receive()
+        let found = self.problems.remove(name).unwrap()
+        return found.map(d => (d["code"], d["range"]["start"]["line"]))
+
+    fn at(self, name: str, line: int, character: int) -> Map(str, any) = {
+        "textDocument": { "uri": self.uri(name) },
+        "position": { "line": line, "character": character },
+    }
+
+    fn close(mut self) -> int
+        self.ask("shutdown", none)
+        self.tell("exit", none)
+        let status = self.server.wait()
+        self.dir.close()
+        return status
+
+fn _place(range: any) -> (int, int, int) =
+    (range["start"]["line"], range["start"]["character"], range["end"]["character"])
+
+const PROGRAM = """use shapes.{ Circle }
+
+## Says it twice.
+fn twice(text: str) -> str = text + text
+
+fn main()
+    let c = Circle{ radius: 2.0 }
+    let area = c.area()
+    println(twice("a"), area, "🦊", twice("ü"))
+"""
+
+const SHAPES = """## A circle.
+struct Circle
+    radius: float64
+
+impl Circle
+    fn area(self) -> float64 = self.radius * self.radius * 3.0
+"""
+
+const FILES = {
+    "axon.toml": "[package]\nname = \"demo\"\n\n[lint]\nallow = [\"W001\"]\n",
+    "src/main.ax": PROGRAM,
+    "src/shapes.ax": SHAPES,
+}
+
+@test
+fn shows_problems()
+    let mut e = Editor.new(FILES)
+    e.open("src/main.ax", PROGRAM + "\nfn wrong() -> int = \"a\"\n")
+    assert_eq(e.wait_for_problems("main.ax"), [("E110", 10)])
+    # only a part of the text is sent when it changes
+    e.tell("textDocument/didChange", {
+        "textDocument": { "uri": e.uri("src/main.ax"), "version": 2 },
+        "contentChanges": [
+            {
+                "range": { "start": { "line": 10, "character": 20 }, "end": {
+                    "line": 10,
+                    "character": 23,
+                } },
+                "text": "7",
+            },
+        ],
+    })
+    assert_eq(e.wait_for_problems("main.ax"), [])
+    # other files of the project are looked at, too
+    e.open("src/shapes.ax", SHAPES.replace("fn area", "fn surface"))
+    assert_eq(e.wait_for_problems("main.ax"), [("E104", 7)])
+    assert_eq(e.close(), 0)
+
+@test
+fn finds_declarations()
+    let mut e = Editor.new(FILES)
+    e.open("src/main.ax", PROGRAM)
+    let d = e.ask("textDocument/definition", e.at("src/main.ax", 7, 18))
+    assert_eq((d["uri"], _place(d["range"])), (e.uri("src/shapes.ax"), (5, 7, 11)))
+    # in the standard library
+    let p = e.ask("textDocument/definition", e.at("src/main.ax", 8, 6))
+    assert(p["uri"].ends_with("/core.ax"), p["uri"])
+    let text = io.read_file(p["uri"].strip_prefix("file://").unwrap()).unwrap()
+    assert(text.lines()[p["range"]["start"]["line"]].contains("fn println"))
+    let r = e.ask("textDocument/references", e.at("src/main.ax", 3, 5))
+    # behind the fox: it counts as two units of UTF-16
+    assert_eq(r.map(x => _place(x["range"])), [(3, 3, 8), (8, 12, 17), (8, 36, 41)])
+    let h = e.ask("textDocument/documentHighlight", e.at("src/main.ax", 6, 8))
+    assert_eq(h.map(x => (x["range"]["start"]["line"], x["kind"])), [(6, 3), (7, 2)])
+    e.close()
+
+@test
+fn columns_can_be_bytes()
+    let mut e = Editor.new(FILES, encoding: "utf-8")
+    e.open("src/main.ax", PROGRAM)
+    let r = e.ask("textDocument/references", e.at("src/main.ax", 3, 5))
+    assert_eq(_place(r[2]["range"]), (8, 38, 43))
+    e.close()
+
+@test
+fn explains()
+    let mut e = Editor.new(FILES)
+    e.open("src/main.ax", PROGRAM)
+    let h = e.ask("textDocument/hover", e.at("src/main.ax", 8, 14))
+    assert_eq(h["contents"]["value"], "```axon\nfn twice(text: str) -> str\n```\n\nSays it twice.")
+    assert_eq(_place(h["range"]), (8, 12, 17))
+    let c = e.ask("textDocument/hover", e.at("src/main.ax", 7, 15))
+    assert_eq(c["contents"]["value"], "```axon\nlet c: Circle\n```")
+    assert_eq(e.ask("textDocument/hover", e.at("src/main.ax", 4, 0)), none)
+    let hints = e.ask("textDocument/inlayHint", {
+        "textDocument": { "uri": e.uri("src/main.ax") },
+        "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 9, "character": 0 } },
+    })
+    assert_eq(hints.map(x => (x["position"]["line"], x["label"])), [(7, ": float64")])
+    e.close()
+
+@test
+fn completes()
+    let mut e = Editor.new(FILES)
+    e.open("src/main.ax", PROGRAM.replace("c.area()", "c.\n    ma"))
+    let members = e.ask("textDocument/completion", e.at("src/main.ax", 7, 17))["items"]
+    assert_eq(members.take(2).map(x => (x["label"], x["kind"])), [("radius", 5), ("area", 2)])
+    let area = e.ask("completionItem/resolve", members[1])
+    assert_eq(area["detail"], "fn area(self) -> float64")
+    let names = e.ask("textDocument/completion", e.at("src/main.ax", 8, 6))["items"]
+    assert_eq(names[0]["label"], "c")
+    # a module that has to be imported first
+    let json = names.find(x => x["label"] == "json").unwrap()
+    assert_eq(json["additionalTextEdits"][0]["newText"], "use axstd.json\n")
+    e.close()
+
+@test
+fn helps_with_arguments()
+    let mut e = Editor.new(FILES)
+    e.open("src/main.ax", "fn f(a: int, b: str)\n    println(a, b)\n\nfn main()\n    f(1, \n")
+    let help = e.ask("textDocument/signatureHelp", e.at("src/main.ax", 4, 9))
+    assert_eq(help["signatures"][0]["label"], "fn f(a: int, b: str)")
+    assert_eq(help["activeParameter"], 1)
+    e.close()
+
+@test
+fn renames()
+    let mut e = Editor.new(FILES)
+    e.open("src/main.ax", PROGRAM)
+    let edit = e.ask(
+        "textDocument/rename", e.at("src/main.ax", 7, 18).merge({ "newName": "surface" }),
+    )
+    let changes = edit["changes"]
+    assert_eq(_place(changes[e.uri("src/main.ax")][0]["range"]), (7, 17, 21))
+    assert_eq(_place(changes[e.uri("src/shapes.ax")][0]["range"]), (5, 7, 11))
+    let refused = e.ask_any(
+        "textDocument/rename", e.at("src/main.ax", 3, 5).merge({ "newName": "main" }),
+    )
+    assert_eq(refused["error"]["message"], "`main` is used for something else already")
+    e.close()
+
+@test
+fn formats_and_repairs()
+    let mut e = Editor.new(FILES)
+    e.open("src/main.ax", "use axstd.json\n\nfn main()\n    println( 1+2 )\n")
+    let edits = e.ask("textDocument/formatting", { "textDocument": { "uri": e.uri("src/main.ax") } })
+    assert_eq(edits.map(x => (x["range"]["start"]["line"], x["newText"])), [(
+        3, "    println(1 + 2)",
+    )])
+    let actions = e.ask("textDocument/codeAction", {
+        "textDocument": { "uri": e.uri("src/main.ax") },
+        "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 3 } },
+        "context": { "diagnostics": [], "only": ["quickfix"] },
+    })
+    assert_eq(actions.len(), 1)
+    assert_eq(actions[0]["diagnostics"][0]["code"], "W022")
+    e.close()
+
+@test
+fn gives_an_overview()
+    let mut e = Editor.new(FILES)
+    e.open("src/shapes.ax", SHAPES)
+    let document = { "textDocument": { "uri": e.uri("src/shapes.ax") } }
+    let symbols = e.ask("textDocument/documentSymbol", document)
+    assert_eq(symbols.map(s => (s["name"], s["children"].map(c => c["name"]))), [
+        ("Circle", ["radius"]), ("Circle", ["area"]),
+    ])
+    let found = e.ask("workspace/symbol", { "query": "twi" })
+    assert_eq(found.map(s => s["name"]), ["twice"])
+    let tokens = e.ask("textDocument/semanticTokens/full", document)["data"]
+    assert_eq(tokens.take(10), [0, 0, 12, 13, 0, 1, 0, 6, 10, 0])
+    let item = e.ask("textDocument/prepareCallHierarchy", e.at("src/shapes.ax", 5, 8))[0]
+    let calls = e.ask("callHierarchy/incomingCalls", { "item": item })
+    assert_eq(calls.map(c => c["from"]["name"]), ["main"])
+    e.close()
+
+@test
+fn survives_mistakes()
+    let mut e = Editor.new(FILES)
+    let answer = e.ask_any("nonsense", {})
+    assert_eq(answer["error"]["code"], -32601)
+    assert_eq(e.ask("textDocument/hover", e.at("missing.ax", 1, 1)), none)
+    let broken = e.ask_any("textDocument/hover", {})
+    assert_eq(broken["error"]["code"], -32603)
+    e.open("src/main.ax", "fn main(\n    let = )) \"")
+    assert(not e.wait_for_problems("main.ax").is_empty())
+    assert_eq(e.close(), 0)

@@ -1556,6 +1556,7 @@ static Decl *pattern_decl(Fn *f, const Str *name) {
 static int pattern_target(Fn *f, Node *path, Static *s) {
     *s = (Static){.v = v_unset()};
     if (path->kind == N_NAME) {
+        if (f->m->nhints && hint(f, path)) return PAT_NAME; /* a variant of the type that is matched */
         Decl *d = pattern_decl(f, path->name);
         for (int i = 1; i < 4 && d && d->kind == D_VARIANT; i++)
             if (wrapper[i]->name == path->name) return PAT_EITHER; /* an enum has a variant `Ok`, too */
@@ -1685,8 +1686,10 @@ static void pattern(Fn *f, Node *pat, int reg, bool owned, Patch *fail) {
             patch_add(fail, emit(f, OP_JTYPE, 0, reg, konst(f, v_obj(t)), 0));
             for (int i = 0; i < pat->n; i++) {
                 Node *sub = pat->list[i];
-                if (sub->kind != N_NAMED) continue;
-                if (t->kind == TY_STRUCT && find_field(t->field, t->nfields, sub->name) < 0)
+                if (sub->kind == N_PREST) continue;
+                if (sub->kind != N_NAMED)
+                    error(f, "E111", sub, NULL, "the fields of `%.*s` are matched by name: `%.*s{ field: ... }`", STRARG(t->name), STRARG(t->name));
+                else if (t->kind == TY_STRUCT && find_field(t->field, t->nfields, sub->name) < 0)
                     error(f, "E103", sub, NULL, "struct `%.*s` has no field `%.*s`", STRARG(t->name), STRARG(sub->name));
                 else
                     part(f, sub->a, OP_GETF, 0, reg, cache(f, sub->name), fail);

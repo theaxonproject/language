@@ -1415,9 +1415,14 @@ static Node *parse_pattern_atom(Parser *p) {
         list_end(p, list, n);
         return finish(p, n);
     }
-    case TK_STAR: case TK_REF: case TK_AMP: case TK_MUT: /* `*x`, `ref x` bind like `x` */
+    case TK_STAR: case TK_REF: case TK_AMP: /* `*x`, `ref x` bind like `x` */
         advance(p);
         return parse_pattern_atom(p);
+    case TK_MUT: /* `let (mut a, b) = ...` */
+        advance(p);
+        n = parse_pattern_atom(p);
+        if (n->kind == N_PBIND) n->flags |= NF_MUT;
+        return n;
     case TK_NAME: break;
     default: unexpected(p, "a pattern", NULL);
     }

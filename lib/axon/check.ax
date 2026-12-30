@@ -103,7 +103,8 @@ struct Note
     start: int
     end: int
     of: Type
-    ## Where the name is declared: a Module and a Node, or none.
+    ## Where the name is declared: a Module and a Node, or none. The module is
+    ## missing for parameters and fields that are named, as in `f(x: 1)`.
     module: any = none
     node: any = none
 
@@ -267,6 +268,9 @@ impl Checker
         open: bool = false,
         fun: any = none,
     )
+        if self.recording then
+            if let Some((start, end)) = ast.name_range(self.module.text, node, name) then
+                self.note(_span(node, start, end), of, self.module, node)
         self.undo.push((name, self.vars.get(name)))
         self.vars.insert(name, Local{
             name: name,
@@ -618,6 +622,7 @@ impl Checker
             let mut at = -1
             if a.kind == Kind.Named then
                 at = params.position(p => p.name == a.name and not p.variadic).unwrap_or(-1)
+                if at >= 0 then self.note(_argument_name(a), params[at].of, none, params[at].node)
                 if at < 0 then
                     self.fail(
                         "E111",
@@ -892,6 +897,7 @@ impl Checker
             let mut at = next
             if a.kind == Kind.Named then
                 at = fields.position(f => f.name == a.name).unwrap_or(-1)
+                if at >= 0 then self.note(_argument_name(a), wanted[at], none, fields[at].node)
                 if at < 0 then
                     self.fail(
                         "E103",
@@ -1368,22 +1374,30 @@ impl Checker
         let key = if known then w.args[0] else if same(w, ANY) then ANY else fresh()
         let value = if known then w.args[1] else if same(w, ANY) then ANY else fresh()
         let mut wrong = false
+        let mut is_mixed = false
         for (i, x) in n.list.enumerate() do
-            let of = if i % 2 == 0 then key else value
-            let what = if i % 2 == 0 then "keys" else "values"
+            let is_key = i % 2 == 0
+            let of = if is_key then key else if is_mixed then ANY else value
             let have = self.expr(x, of)
             if wrong or self.fit(x, have, of) then continue
-            wrong = true
             if known then
-                self.mismatch(x, have, of, if i % 2 == 0 then "map key" else "map value")
-            else
+                self.mismatch(x, have, of, if is_key then "map key" else "map value")
+                wrong = true
+            else if is_key then
                 self.fail(
                     "E110",
                     value_node(x),
-                    f"map {what} must share a type: expected `{show(of)}`, found `{show(have)}`",
-                    "declare a map with mixed values as `Map(str, any)`",
+                    f"map keys must share a type: expected `{show(of)}`, found `{show(have)}`",
+                    "declare a map with mixed keys as `Map(any, any)`",
                 )
-        return map_of(key, value)
+                wrong = true
+            else # `{ "name": "Zoe", "age": 30 }`
+                is_mixed = true
+        if not is_mixed then return map_of(key, value)
+        # numbers do not have to fit to each other then
+        for x in n.list do
+            self.module.hints = self.module.hints.filter(h => h.0 != x.pos or h.1 != x.end)
+        return map_of(key, ANY)
 
     fn record(mut self, n: Node, want: Type) -> Type
         let target = self.static(n.a)
@@ -1750,9 +1764,11 @@ impl Checker
     ## Checks a pattern for values of a type, and declares its variables.
     fn pattern(mut self, n: Node, t: Type, open: bool, role: str = "pattern", mutable: bool = false)
         let t = prune(t)
+        # values of any type can be compared with patterns for certain types
+        let is_open = t.kind == Tk.Param and t.decl.bounds.is_empty() and n.kind != Kind.PBind
         self.any_pattern(
             n,
-            if t.kind == Tk.Param and t.decl.bounds.is_empty() then ANY else t,
+            if is_open then ANY else t,
             open,
             role,
             mutable,
@@ -1781,7 +1797,7 @@ impl Checker
                             and of.kind == t.kind
                             and same(of.decl, t.decl) then
                         n.value = true
-                self.bind_once(n, of, open, role, mutable, names)
+                self.bind_once(n, of, open, role, mutable or n.has(ast.MUT), names)
             case Kind.PLit then
                 if n.a.kind == Kind.NONE then
                     if not t.is_unknown() and not t.is_option() then
@@ -1897,7 +1913,13 @@ impl Checker
         let mut variant: any = none
         # the variants of the enum that is matched come first
         if path.kind == Kind.Name and t.decl.sort == Sort.Enum then
-            if let Some(v) = t.decl.variants.find(v => v.name == path.name) then variant = v
+            if let Some(v) = t.decl.variants.find(v => v.name == path.name) then
+                variant = v
+                # the interpreter would take something else for it
+                let is_known = match self.module.lookup(path.name) do
+                    case Some(Decl.Case(other)) then same(other, v)
+                    case _ then false
+                if not is_known then self.module.hints.push((path.pos, path.end, 1))
         if variant is none
                 and path.kind == Kind.Name
                 and (path.name == "Some" or path.name == "Ok" or path.name == "Err") then
@@ -2010,6 +2032,7 @@ impl Checker
                 open_end = true
                 match fields.position(f => f.name == p.name) do
                     case Some(i) then
+                        self.note(_argument_name(p), parts[i], none, fields[i].node)
                         self.any_pattern(p.a, prune(parts[i]), open, role, mutable, names)
                     case none then
                         self.fail(
@@ -2020,6 +2043,14 @@ impl Checker
                         )
                         self.any_pattern(p.a, ANY, open, role, mutable, names)
             else
+                if variant is none and not open_end then
+                    let names_of = fields.map(f => f.name).join(", ")
+                    self.fail(
+                        "E111",
+                        p,
+                        f"the fields of a struct are matched by name: `{of.decl.name}{{ {names_of} }}`",
+                    )
+                    open_end = true
                 self.any_pattern(
                     p,
                     if next < parts.len() then prune(parts[next]) else ANY,
@@ -2610,6 +2641,11 @@ impl Checker
 
     fn note_static(mut self, n: Node, target: Static)
         let at = if n.kind == Kind.Field then _name_part(n) else n
+        # the module in `json.parse`, or the enum in `Color.Red`
+        if n.kind == Kind.Field and (n.a.kind == Kind.Name or n.a.kind == Kind.Field) then
+            match self.static(n.a) do
+                case Static.Nothing | Static.Bad then ()
+                case found then self.note_static(n.a, found)
         match target do
             case Static.Function(f, found) then
                 self.note(at, self.function_type(f, found), f.module, f.node)
@@ -2666,6 +2702,9 @@ fn _span(n: Node, start: int, end: int) -> Node
 
 ## The name in `value.name`.
 fn _name_part(n: Node) -> Node = _span(n, n.end - n.name.len(), n.end)
+
+## The name in `name: value`.
+fn _argument_name(n: Node) -> Node = _span(n, n.pos, n.pos + n.name.len())
 
 ## A function without its body.
 fn _head(n: Node) -> Node
@@ -2816,8 +2855,8 @@ fn check_library() -> Report = check_modules(modules.whole_library())
 ## Checks modules that have been loaded.
 fn check_modules(mut modules: Vec(Module), record: bool = false) -> Report
     let mut report = Report{ modules: modules }
-    # messages about types make no sense while there are syntax errors
-    if modules.any(m => m.found.any(d => d.code.starts_with("E0"))) then return report
+    let is_broken = modules.any(m => m.found.any(d => d.code.starts_with("E0")))
+    if is_broken and not record then return report
     for m in modules do
         if m.checked then continue
         m.checked = true
@@ -2826,6 +2865,9 @@ fn check_modules(mut modules: Vec(Module), record: bool = false) -> Report
         c.check_module()
         report.notes.insert(m.path, c.notes)
         report.reviews.insert(m.path, c.review)
+    # messages about types make no sense while there are syntax errors
+    if is_broken then
+        for m in modules do m.found = m.found.filter(d => d.code.starts_with("E0"))
     return report
 
 impl Checker

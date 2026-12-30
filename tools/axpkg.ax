@@ -2,7 +2,6 @@
 use axstd.axon.check
 use axstd.axon.packages
 use axstd.axon.packages.{ Release }
-use axstd.axon.project
 use axstd.axon.project.{ Project }
 use axstd.axon.registry
 use axstd.axon.registry.{ Client, Server }

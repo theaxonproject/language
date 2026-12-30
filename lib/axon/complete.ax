@@ -1,5 +1,6 @@
 ## What could come next in a program: names, members of values and modules.
 ## For the REPL and for editors.
+use axstd.axon.ast.{ Node }
 use axstd.axon.check
 use axstd.axon.modules
 use axstd.axon.types
@@ -11,9 +12,11 @@ struct Candidate
     ## "function", "method", "field", "variable", "constant", "type", "variant",
     ## "module", or "keyword".
     kind: str
-    ## A signature or type, for showing it.
+    ## A type, for showing it.
     detail: str = ""
-    doc: str = ""
+    ## The declaration, or none.
+    module: any = none
+    node: any = none
 
 const KEYWORDS = [
     "and", "as", "break", "case", "catch", "const", "continue", "defer", "do", "else", "enum",
@@ -43,8 +46,24 @@ fn names_in(m: Module) -> Vec(Candidate)
                 or seen.contains_key(name) then
             continue
         seen[name] = true
-        if let Some(d) = m.lookup(name) then out.push(Candidate{ name: name, kind: kind_of(d) })
+        if let Some(d) = m.lookup(name) then out.push(_candidate(name, d))
     return out
+
+fn _candidate(name: str, d: Decl) -> Candidate
+    return match place_of(d) do
+        case Some((module, node)) then
+            Candidate{ name: name, kind: kind_of(d), module: module, node: node }
+        case None then Candidate{ name: name, kind: kind_of(d) }
+
+## The declaration that a name stands for, and the module that it is in. Types
+## that are part of the interpreter have none.
+fn place_of(d: Decl) -> (Module, Node)? = match d do
+    case Decl.Function(f) then Some((f.module, f.node))
+    case Decl.Named(t) then if t.module is none then none else Some((t.module, t.node))
+    case Decl.Alias(a) then Some((a.module, a.node))
+    case Decl.Variable(g) then Some((g.module, g.node))
+    case Decl.Case(w) then Some((w.variant.decl.module, w.variant.node))
+    case Decl.Namespace(m) then Some((m, m.tree))
 
 fn kind_of(d: Decl) -> str = match d do
     case Decl.Function(_) then "function"
@@ -58,7 +77,7 @@ fn members_of_module(m: Module) -> Vec(Candidate)
     return m.names
         .entries()
         .filter(e => not e.0.starts_with("_") and _is_own(e.1, m))
-        .map(e => Candidate{ name: e.0, kind: kind_of(e.1) })
+        .map(e => _candidate(e.0, e.1))
 
 fn _is_own(d: Decl, m: Module) -> bool = match d do
     case Decl.Namespace(_) then false
@@ -79,25 +98,32 @@ fn members_of_value(t: Type, inside: bool = false) -> Vec(Candidate)
             continue
         if let Some(found) = check.find(t, name) then
             if let Member.Method(f) = found.member then
-                if f.has_self then out.push(Candidate{ name: name, kind: "method" })
+                if f.has_self then
+                    out.push(
+                        Candidate{ name: name, kind: "method", module: f.module, node: f.node },
+                    )
     return out
 
 ## What can follow a type and a dot: variants, constants, and functions that do
 ## not need a value.
 fn members_of_type(t: Type) -> Vec(Candidate)
     let mut out: Vec(Candidate) = t.decl.variants.map(v =>
-        Candidate{ name: v.name, kind: "variant" })
+        Candidate{ name: v.name, kind: "variant", module: t.decl.module, node: v.node })
     for name in check.members_of(t) do
         if name.starts_with("_") then continue
-        if t.decl.statics.contains_key(name) then
-            out.push(Candidate{ name: name, kind: "function" })
-            continue
-        if let Some(found) = check.find(t, name) then
-            match found.member do
-                case Member.Method(f) if not f.has_self then
-                    out.push(Candidate{ name: name, kind: "function" })
-                case Member.Constant(_) then out.push(Candidate{ name: name, kind: "constant" })
-                case _ then ()
+        let member = match t.decl.statics.get(name) do
+            case Some(member) then Some(member)
+            case None then check.find(t, name).map(found => found.member)
+        match member do
+            case Some(Member.Method(f)) if not f.has_self then
+                out.push(
+                    Candidate{ name: name, kind: "function", module: f.module, node: f.node },
+                )
+            case Some(Member.Constant(g)) then
+                out.push(
+                    Candidate{ name: name, kind: "constant", module: g.module, node: g.node },
+                )
+            case _ then ()
     return out
 
 ## The modules that begin with a path such as "axstd.ne".
@@ -115,7 +141,8 @@ fn module_names(start: str) -> Vec(Candidate)
         .filter(p => p.starts_with("lib/"))
         .map(p => p[4..].strip_suffix(".ax").unwrap().replace("/", "."))
     return known
-        .filter(n => n.starts_with(rest))
+        .filter(n =>
+            n.starts_with(rest) and (rest.starts_with("axon") or not n.starts_with("axon.")))
         .map(n => n.split(".")[depth])
         .unique()
         .map(n => Candidate{ name: n, kind: "module" })

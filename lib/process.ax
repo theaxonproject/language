@@ -107,8 +107,8 @@ impl Command
         self.input = Some(text)
         return self
 
-    fn _start(self, out: int, err: int) -> Child!IoError
-        let input = if self.input is none then _INHERIT else _PIPE
+    fn _start(self, out: int, err: int, input: int = _INHERIT) -> Child!IoError
+        let input = if self.input is none then input else _PIPE
         let started = _start_process(self.argv, self.dir, self.vars, input, out, err)
         let (process, stdin, stdout, stderr) = try started.map_err(e =>
             io._failure(f"start {self.argv[0]}", e))
@@ -144,8 +144,10 @@ impl Command
             bytes: text,
         })
 
-    ## Starts the program with pipes for its output, without waiting for it.
-    fn spawn(self) -> Child!IoError = self._start(_PIPE, _PIPE)
+    ## Starts the program without waiting for it, with pipes to talk to it: the
+    ## `stdin`, `stdout`, and `stderr` of the result. Programs that read their
+    ## input to its end wait until `stdin` is closed.
+    fn spawn(self) -> Child!IoError = self._start(_PIPE, _PIPE, input: _PIPE)
 
     ## Starts the program with the input and output of this one, without waiting
     ## for it.

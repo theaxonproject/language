@@ -175,6 +175,27 @@ fn _make_nothing() -> Node
     n.d = n
     return n
 
+## Where the name of a declaration is written: `area` in `fn area(self)`.
+fn name_range(text: str, node: Node, name: str) -> (int, int)?
+    if name == "" or not node.exists() then return none
+    # `try f(e) catch e`
+    let mut at = if node.kind == Kind.Try and node.a.exists() then node.a.end else node.pos
+    loop do
+        at = try text.find(name, at)
+        if at >= node.end then return none
+        let end = at + name.len()
+        if not _is_word(text, at - 1) and not _is_word(text, end) then return Some((at, end))
+        at = end
+
+fn _is_word(text: str, at: int) -> bool
+    if at < 0 or at >= text.len() then return false
+    let b = text.byte_at(at)
+    return b == 95
+        or b >= 128
+        or (b >= 48 and b <= 57)
+        or (b >= 65 and b <= 90)
+        or (b >= 97 and b <= 122)
+
 ## The placeholder for missing nodes.
 fn nothing() -> Node = _nothing
 

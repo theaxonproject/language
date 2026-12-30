@@ -64,7 +64,8 @@ fn signature(text: str, node: Node) -> str
         .replace(" )", ")")
         .replace(",)", ")")
     return if node.kind == Kind.Fn then
-        one_line.trim_end().strip_suffix("=").unwrap_or(one_line).trim_end()
+        # what is left of a body in parentheses: `= (`
+        one_line.trim_end("( ").strip_suffix("=").unwrap_or(one_line).trim_end()
     else
         one_line
 

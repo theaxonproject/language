@@ -248,7 +248,9 @@ fn verify(message: any, signature: Vec(uint8), public: Vec(uint8)) -> bool
         case Some(q) then q
         case None then return false
     let h = _hash_number([signature.take(32), public, _bytes(message)])
-    return _pack(_add_points(_multiply(q, h), _multiply_base(s))) == signature.take(32)
+    # nothing here is a secret
+    let expected = _pack(_add_points(_multiply(q, h), _multiply_base(s)))
+    return expected == signature.take(32) # axlint: allow W065
 
 fn _is_below_order(s: Vec(uint8)) -> bool
     for i in 0..32 do

@@ -171,6 +171,9 @@ fn library(path: str) -> Module
 
 fn core() -> Module = library("axstd/core.ax")
 
+## The modules of the standard library that are in use.
+fn loaded() -> Vec(Module) = _library.values()
+
 ## All modules of the standard library, with the bodies of their functions. This
 ## has to come before anything else is loaded.
 fn whole_library() -> Vec(Module)

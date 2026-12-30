@@ -394,7 +394,7 @@ fn prompt(question: str) -> str?
 ## end of the input, or after Ctrl-C and Ctrl-D.
 fn password(question: str) -> str?
     print(question)
-    io.stdout().flush()
+    let _ = io.stdout().flush()
     if not io.is_terminal(0) or not io.raw_mode(true) then return read_line()
     defer do
         io.raw_mode(false)

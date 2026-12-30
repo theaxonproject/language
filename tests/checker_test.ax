@@ -86,9 +86,23 @@ fn types_of_lists_follow_their_first_use()
     is_fine("let v = [1, 2.5, 3]\nlet x: float = v[0]\nprintln(x)")
     has_codes(["E110"], "let v = [1, \"a\"]")
     has_help("Vec(any)", "let v = [1, \"a\"]")
-    has_codes(["E110"], "let m = { \"a\": 1, \"b\": \"c\" }")
+    # maps often describe a single thing
+    is_fine("let m: Map(str, any) = { \"name\": \"Zoe\", \"age\": 30 }\nprintln(m)")
+    is_fine("let m = { \"name\": \"Zoe\", \"age\": 30 }\nlet n: str = m[\"name\"]\nprintln(n)")
+    has_codes(["E110"], "let m = { \"a\": 1, 2: \"c\" }")
     is_fine("let mut m = {}\nm.insert(\"a\", [1])\nm[\"b\"] = [2, 3]\nprintln(m[\"a\"].len())")
     is_fine("let grid = [[0; 3]; 2]\nlet x: int = grid[1][2]\nprintln(x)")
+
+@test
+fn mutable_parts_of_patterns()
+    is_fine("let (mut a, b) = (1, 2)\na += b\nprintln(a)")
+    has_codes(["E122"], "let (mut a, b) = (1, 2)\nb += a\na = b")
+
+@test
+fn fields_of_structs_are_matched_by_name()
+    let header = "struct P\n    x: int\n"
+    is_fine("match P{ x: 1 } do\n    case P{ x } then println(x)", header)
+    has_codes(["E111"], "match P{ x: 1 } do\n    case P(x) then println(x)", header)
 
 @test
 fn expressions_without_a_value()
