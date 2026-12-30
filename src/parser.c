@@ -1303,6 +1303,16 @@ static Node *parse_type(Parser *p) {
 
 static bool is_capitalized(const Str *s) { return SLEN(s) > 0 && s->data[0] >= 'A' && s->data[0] <= 'Z'; }
 
+/* Names in lower case are new variables, except for those of built-in types:
+ * `case int then` asks for the type of the value. */
+static bool is_builtin_type(const Str *s) {
+    static const char *const names[] = {"int", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16", "uint32", "uint64",
+                                        "float", "float32", "float64", "bool", "str", "void"};
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++)
+        if (str_is(s, names[i])) return true;
+    return false;
+}
+
 static bool starts_literal(int k) {
     return k == TK_INT || k == TK_FLOAT || k == TK_STR || k == TK_RAWSTR || k == TK_CHAR || k == TK_TRUE ||
            k == TK_FALSE || k == TK_MINUS;
@@ -1416,7 +1426,7 @@ static Node *parse_pattern_atom(Parser *p) {
         advance(p);
         return finish(p, n);
     }
-    if (kind_at(p, 1) != TK_DOT && !is_capitalized(t->name)) {
+    if (kind_at(p, 1) != TK_DOT && !is_capitalized(t->name) && (kind_at(p, 1) == TK_COLON || !is_builtin_type(t->name))) {
         n = node(p, N_PBIND);
         n->name = advance(p)->name;
         if (accept(p, TK_COLON)) n->a = parse_type(p);

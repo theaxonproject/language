@@ -297,12 +297,15 @@ trait Closer
 
 # ---------------------------------------------------------------- Option and Result
 
+# axlint: allow W010
 ## Wraps a value: the opposite of `none`.
 fn Some[T](value: T) -> T? = Some(value)
 
+# axlint: allow W010
 ## The result of an operation that went well.
 fn Ok[T, E](value: T) -> T!E = Ok(value)
 
+# axlint: allow W010
 ## The result of an operation that failed.
 fn Err[T, E](error: E) -> T!E = Err(error)
 
@@ -755,8 +758,10 @@ impl float64
 
     fn abs(self) -> Self = if self < 0.0 or (self == 0.0 and 1.0 / self < 0.0) then -self else self
 
+    # axlint: allow W027
     fn min(self, other: Self) -> Self = if other < self or self != self then other else self
 
+    # axlint: allow W027
     fn max(self, other: Self) -> Self = if other > self or self != self then other else self
 
     fn clamp(self, low: Self, high: Self) -> Self =
@@ -764,10 +769,13 @@ impl float64
 
     fn signum(self) -> int = if self > 0.0 then 1 else if self < 0.0 then -1 else 0
 
+    # axlint: allow W027
     fn is_nan(self) -> bool = self != self
 
+    # axlint: allow W027
     fn is_finite(self) -> bool = self - self == 0.0
 
+    # axlint: allow W027
     fn is_infinite(self) -> bool = self == self and self - self != 0.0
 
     ## Text with a fixed number of digits after the decimal point.

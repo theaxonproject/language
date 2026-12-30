@@ -2,7 +2,6 @@
 ##
 ##     for row in try csv.parse("name,age\nAda,36\n") do
 ##         println(row)
-use reflect
 use serde
 
 ## Reads CSV text into rows of fields. Fields may be quoted with `"` and then

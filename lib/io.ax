@@ -294,14 +294,14 @@ fn write_file_atomic(path: str, data: any) -> void!IoError
     let part = f"{path}.{_unique()}.part"
     try write_file(part, data)
     let done = rename(part, path)
-    if done.is_err() then remove_file(part)
+    if done.is_err() then
+        let _ = remove_file(part)
     return done
 
 fn copy(from: str, to: str) -> void!IoError
     let mode = (try metadata(from)).mode
     try write_file(to, try read_bytes(from))
-    if mode != 0 then _change_mode(to, mode)
-    return Ok(())
+    return if mode == 0 then Ok(()) else set_mode(to, mode)
 
 fn rename(from: str, to: str) -> void!IoError
     return _move_path(from, to).map_err(e => _failure(f"rename {from} to {to}", e))
@@ -448,7 +448,7 @@ impl TempDir
 
 impl TempDir as Closer
     fn close(self)
-        remove_all(self.path)
+        let _ = remove_all(self.path)
 
 ## A new file that is removed by `close`, or at the end of a `with` block.
 @transparent
@@ -464,7 +464,7 @@ impl TempFile
 impl TempFile as Closer
     fn close(self)
         self.file.close()
-        remove_file(self.file.path)
+        let _ = remove_file(self.file.path)
 
 # ---------------------------------------------------------------- buffering
 
@@ -576,8 +576,9 @@ impl[T] BufWriter(T) as Writer
         return self.target.flush()
 
 impl[T] BufWriter(T) as Closer
+    ## Errors get lost here; call `flush` first to see them.
     fn close(mut self)
-        self.flush()
+        let _ = self.flush()
         self.target.close()
 
 ## Bytes in memory that can be read and written like a file.

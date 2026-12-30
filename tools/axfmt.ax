@@ -1,5 +1,4 @@
 ## axfmt - formats AXON programs.
-use axstd.axon.ast.{ Diagnostic }
 use axstd.axon.format
 use axstd.axon.format.{ FormatError }
 use axstd.axon.project

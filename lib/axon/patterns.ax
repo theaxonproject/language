@@ -3,10 +3,9 @@
 ## The type checker has noted in every pattern what its name refers to: a
 ## `Variant`, a `TypeDecl`, or one of the texts "Some", "Ok", and "Err".
 
-use axon.ast
 use axon.ast.{ Kind, Node }
 use axon.types
-use axon.types.{ ANY, prune, show, Sort, subst, Tk, Type, TypeDecl, Variant, with_params }
+use axon.types.{ ANY, prune, Sort, subst, Tk, Type, TypeDecl, Variant, with_params }
 
 enum Pat
     ## Matches everything.
@@ -41,6 +40,10 @@ fn missing(patterns: Vec(Node), t: Type) -> Vec(str)
             out.push(_write(s, example))
     return out
 
+## Does a pattern match everything, whatever the type?
+fn is_catch_all(pattern: Node) -> bool =
+    pattern.kind == Kind.PWild or (pattern.kind == Kind.PBind and not pattern.a.exists())
+
 ## Does a pattern match every value of a type?
 fn covers(pattern: Node, t: Type) -> bool = missing([pattern], t).is_empty()
 
@@ -52,7 +55,7 @@ fn _simplify(n: Node) -> Pat
             return Pat.Of(f"={n.a.value}", [])
         case Kind.PRange then return Pat.Of(f"={n.pos}", [])
         case Kind.PBind then
-            return if n.a.exists() and not n.value == true then
+            return if n.a.exists() and n.value != true then
                 Pat.Of(f"={n.pos}", [])
             else
                 Pat.Wild

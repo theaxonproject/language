@@ -299,7 +299,7 @@ fn _table(rows: Vec((str, str))) -> str
 
 ## " - did you mean `x`?", if there is something similar.
 fn _similar(name: str, known: Vec(str)) -> str
-    let best = known.map(k => (name.distance(k), k)).sort().first()
+    let best = known.map(k => (name.distance(k), k)).min()
     return match best do
         case Some((d, k)) if d <= max(1, name.trim_start("-").len() / 3) then
             f"; did you mean `{k}`?"

@@ -4,15 +4,15 @@
 ## worked out when they are needed for the first time.
 
 use axon.ast
-use axon.ast.{ Diagnostic, Kind, Node }
+use axon.ast.{ Kind, Node }
 use axon.types
 use axon.types.{
-    AliasDecl, Decl, Env, Field, Fun, Global, Member, Module, Owner, Param, Sort, Tk, TraitImpl,
-    Type, TypeDecl, Variant, Weak,
+    AliasDecl, Decl, Env, Field, Fun, Global, Member, Module, Owner, Param, Sort, TraitImpl, Type,
+    TypeDecl, Variant, Weak,
 }
 use axon.types.{
-    ANY, fn_of, fresh, INT, meta_of, named, NEVER, new_param, option_of, prune, result_of, similar,
-    subst, tuple_of, vec_of, VOID, with_params,
+    ANY, fn_of, meta_of, named, new_param, option_of, result_of, similar, subst, tuple_of, vec_of,
+    VOID, with_params,
 }
 use axstd.io
 use axstd.runtime

@@ -78,7 +78,7 @@ impl Url
         let lower = scheme.to_lower()
         let end = rest.scan("/?#")
         let mut authority = rest[0..end]
-        let mut tail = rest[end..]
+        let tail = rest[end..]
         let (before, fragment) = tail.split_once("#").unwrap_or((tail, ""))
         let (path, query) = before.split_once("?").unwrap_or((before, ""))
         let mut user = ""

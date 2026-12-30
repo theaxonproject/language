@@ -5,7 +5,7 @@
 ##     let listener = try TcpListener.bind("127.0.0.1:7000")
 ##     for stream in listener.incoming() do
 ##         task do serve(stream)
-use io.{ Closer, IoError, Reader, Writer }
+use io.{ IoError, Reader, Writer }
 use time.{ Duration, monotonic_nanos }
 
 extern fn _resolve(host: str) -> Vec(str)!(str, str)

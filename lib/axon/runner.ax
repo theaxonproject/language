@@ -13,7 +13,7 @@ use axstd.process.{ Command }
 use axstd.runtime
 use axstd.sync.{ Semaphore }
 use axstd.test
-use axstd.test.{ Outcome, TestCase, TestKind }
+use axstd.test.{ TestKind }
 use axstd.time.{ Instant }
 
 struct Options

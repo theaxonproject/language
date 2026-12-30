@@ -1,6 +1,6 @@
 ## The running program, its environment, and other programs.
 use io
-use io.{ BufReader, Closer, IoError, Reader, Writer }
+use io.{ IoError, Reader, Writer }
 
 extern fn _start_process(
     argv: Vec(str), dir: str?, env: Map(str, str)?, stdin: int, stdout: int, stderr: int,
@@ -62,8 +62,6 @@ extern fn cpu_count() -> int
 
 const _INHERIT = 0
 const _PIPE = 1
-const _NULL = 2
-const _STDOUT = 3
 
 ## A program to be started.
 ##
@@ -123,7 +121,7 @@ impl Command
         if let Some(text) = self.input then
             let pipe = child.stdin.unwrap()
             task do
-                pipe.write_all(text) # the program may well end without reading it
+                let _ = pipe.write_all(text) # the program may well end without reading it
                 pipe.close()
         return Ok(child)
 

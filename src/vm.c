@@ -1513,7 +1513,7 @@ dispatch:
         NEXT();
     }
     CASE(JVARIANT) JUMP_IF(!is_variant(A, K[I.b], I.x))
-    CASE(JTYPE) JUMP_IF(!value_is(A, K[I.b].type))
+    CASE(JTYPE) JUMP_IF(!value_is(A, K[I.b].type) && !(A.tag == T_TYPE && A.type == K[I.b].type))
     CASE(JTUP) JUMP_IF(A.tag != T_TUPLE || A.o->aux != I.b)
     CASE(JVEC) JUMP_IF(!has_length(A, I.b, I.x))
     CASE(ENUMGET) {

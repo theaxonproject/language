@@ -95,7 +95,7 @@ impl Rng
 
     fn bytes(mut self, n: int64) -> Vec(uint8)
         let mut out = Vec.zeros(0)
-        for i in 0..n do
+        for _ in 0..n do
             out.push((self.next_bits() >> 56) as uint8)
         return out
 

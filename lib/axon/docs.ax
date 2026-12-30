@@ -3,7 +3,7 @@
 use axstd.axon.ast
 use axstd.axon.ast.{ Kind, Node }
 use axstd.axon.modules
-use axstd.axon.types.{ Decl, Member, Module, Sort, TypeDecl }
+use axstd.axon.types.{ Decl, Member, Module, TypeDecl }
 
 ## The comment of a file: the lines at its beginning that start with `##`.
 fn module_doc(text: str) -> str
@@ -157,7 +157,7 @@ struct Page
 ## from a module.
 fn look_up(name: str, from: Module) -> Page?
     let parts = name.split(".")
-    let mut found: Decl? = from.lookup(parts[0])
+    let found: Decl? = from.lookup(parts[0])
     if found is none or parts.len() > 1 and _is_namespace_better(parts, found) then
         # a module of the library that has not been imported
         for n in [parts.len(), parts.len() - 1, parts.len() - 2] do
@@ -172,7 +172,7 @@ fn look_up(name: str, from: Module) -> Page?
     return _inside(try found, parts.skip(1))
 
 fn _is_namespace_better(parts: Vec(str), found: Decl?) -> bool = match found do
-    case Some(Decl.Named(t)) then _inside(found.unwrap(), parts.skip(1)) is none
+    case Some(Decl.Named(_)) then _inside(found.unwrap(), parts.skip(1)) is none
     case _ then false
 
 fn _inside(d: Decl, rest: Vec(str)) -> Page?

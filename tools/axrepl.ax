@@ -247,7 +247,7 @@ fn _last(report: Report) -> Node?
     return report.modules.find(m => m.path == "<repl>").and_then(m => m.tree.list.last())
 
 fn _is_expression(report: Report) -> bool = match _last(report) do
-    case Some(n) then _value_type(report) is not none
+    case Some(_) then _value_type(report) is not none
     case None then false
 
 ## The type of the last expression; none if the last statement is something else.

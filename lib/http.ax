@@ -637,7 +637,7 @@ impl HttpServer
     fn _connection(self, stream: TcpStream)
         defer stream.close()
         stream.set_timeout(Some(self.idle))
-        let mut reader = BufReader.new(stream)
+        let reader = BufReader.new(stream)
         while self._request(stream, reader) do
             ()
 
@@ -711,7 +711,7 @@ impl HttpServer
         return Ok((headers, if size == 0 then Vec.zeros(0) else try reader.read_exact(size)))
 
     fn _refuse(self, stream: TcpStream, status: int, message: str) -> bool
-        _send_response(stream, Response.text(message + "\n", status), false, false)
+        let _ = _send_response(stream, Response.text(message + "\n", status), false, false)
         return false
 
 fn _send_response(

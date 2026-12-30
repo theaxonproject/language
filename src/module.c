@@ -95,8 +95,10 @@ void diag_add(Diags *d, const char *code, Source *src, uint32_t pos, uint32_t en
 }
 
 void diag_render(SB *b, const Diag *d, bool color) {
-    const char *red = color ? "\033[1;31m" : "", *off = color ? "\033[0m" : "";
-    sb_printf(b, "%serror[%s]%s: %s\n   = %.*s\n", red, d->code, off, diag_title(d->code), STRARG(d->message));
+    bool warning = d->code[0] == 'W'; /* from axlint */
+    const char *red = !color ? "" : warning ? "\033[1;33m" : "\033[1;31m", *off = color ? "\033[0m" : "";
+    if (warning) sb_printf(b, "%swarning[%s]%s: %.*s\n", red, d->code, off, STRARG(d->message));
+    else sb_printf(b, "%serror[%s]%s: %s\n   = %.*s\n", red, d->code, off, diag_title(d->code), STRARG(d->message));
     if (d->src) {
         int line, col, end_line, end_col;
         source_pos(d->src, d->pos, &line, &col);
@@ -117,7 +119,7 @@ void diag_render(SB *b, const Diag *d, bool color) {
         sb_putc(b, '\n');
     }
     if (d->help) sb_printf(b, "   = help: %.*s\n", STRARG(d->help));
-    sb_printf(b, "   = see: https://m5rcel.neocities.org/axon/errors/%s.xhtml\n", d->code);
+    if (!warning) sb_printf(b, "   = see: https://m5rcel.neocities.org/axon/errors/%s.xhtml\n", d->code);
 }
 
 /* Prints the diagnostics of a module; returns true when it has none. */

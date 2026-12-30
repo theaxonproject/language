@@ -12,7 +12,6 @@
 ## To test something with state, use a list of operations as the parameter, and
 ## apply them to the real thing and to a simple model of it; see
 ## `check_commands`.
-use axstd.math
 use axstd.process
 use axstd.random.{ Rng }
 use axstd.reflect

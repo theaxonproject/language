@@ -1,6 +1,6 @@
 use axstd.collections.{ Map, Vec }
 use axstd.concurrency.{ Arc, Mutex, RwLock }
-use axstd.crypto.{ base64_encode, hmac_sha256, random_bytes, sha256 }
+use axstd.crypto.{ base64_encode, hmac_sha256, random_bytes }
 use axstd.http.{ HttpServer, Request, Response, Router, StatusCode }
 use axstd.io.{ IoError }
 use axstd.json
@@ -259,7 +259,7 @@ fn handle_login(store: Arc(Store), req: Request) -> Response
         case Ok(p) then p
         case Err(_) then return json_error(StatusCode.BAD_REQUEST, "missing fields", 1002)
 
-    if payload.username.len() == 0 or payload.password.len() == 0 then
+    if payload.username.is_empty() or payload.password.is_empty() then
         return json_error(StatusCode.BAD_REQUEST, "username and password required", 1003)
 
     match store.login(payload.username, payload.password) do
@@ -306,7 +306,7 @@ fn handle_create_task(store: Arc(Store), req: Request) -> Response
         case Ok(p) then p
         case Err(_) then return json_error(StatusCode.BAD_REQUEST, "missing fields", 1002)
 
-    if payload.title.len() == 0 then
+    if payload.title.is_empty() then
         return json_error(StatusCode.BAD_REQUEST, "title cannot be empty", 1005)
 
     if payload.title.len() > 200 then
@@ -327,7 +327,7 @@ fn handle_get_task(store: Arc(Store), req: Request) -> Response
         case None then return json_error(StatusCode.UNAUTHORIZED, "token expired or invalid", 2002)
 
     let id = req.params.get("id").unwrap_or("")
-    if id.len() == 0 then
+    if id.is_empty() then
         return json_error(StatusCode.BAD_REQUEST, "missing task id", 1007)
 
     match store.get_task(id, owner) do
@@ -344,7 +344,7 @@ fn handle_update_task(store: Arc(Store), req: Request) -> Response
         case None then return json_error(StatusCode.UNAUTHORIZED, "token expired or invalid", 2002)
 
     let id = req.params.get("id").unwrap_or("")
-    if id.len() == 0 then
+    if id.is_empty() then
         return json_error(StatusCode.BAD_REQUEST, "missing task id", 1007)
 
     let body = match json.parse(req.body) do
@@ -356,7 +356,7 @@ fn handle_update_task(store: Arc(Store), req: Request) -> Response
         case Err(_) then return json_error(StatusCode.BAD_REQUEST, "invalid patch body", 1008)
 
     if let Some(title) = patch.title then
-        if title.trim().len() == 0 then
+        if title.trim().is_empty() then
             return json_error(StatusCode.BAD_REQUEST, "title cannot be empty", 1005)
         if title.len() > 200 then
             return json_error(StatusCode.BAD_REQUEST, "title too long (max 200 chars)", 1006)
@@ -375,7 +375,7 @@ fn handle_delete_task(store: Arc(Store), req: Request) -> Response
         case None then return json_error(StatusCode.UNAUTHORIZED, "token expired or invalid", 2002)
 
     let id = req.params.get("id").unwrap_or("")
-    if id.len() == 0 then
+    if id.is_empty() then
         return json_error(StatusCode.BAD_REQUEST, "missing task id", 1007)
 
     if store.delete_task(id, owner) then

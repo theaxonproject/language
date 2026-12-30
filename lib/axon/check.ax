@@ -45,6 +45,8 @@ struct Local
     ## For functions: the declaration.
     fun: any = none
     used: bool = false
+    ## Was it assigned to, or its value changed?
+    changed: bool = false
 
 struct Loop
     broken: bool = false
@@ -119,8 +121,17 @@ struct Checker
     ## Editors ask for the types of all expressions.
     notes: Vec(Note) = []
     recording: bool = false
-    ## Variables that nobody uses.
+    review: Review = Review{}
+
+## Things that are allowed but suspicious, for `axlint`.
+struct Review
+    ## Variables that nobody uses, and those that need no `mut`.
     unused: Vec(Local) = []
+    unchanged: Vec(Local) = []
+    ## Expressions whose value is not used, with their types.
+    dropped: Vec((Node, Type)) = []
+    ## Statements after the end of a block, like those below a `return`.
+    unreachable: Vec(Node) = []
 
 const OPERATORS = ["+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>"]
 const METHODS = ["add", "sub", "mul", "div", "rem", "bit_and", "bit_or", "bit_xor", "shl", "shr"]
@@ -240,9 +251,6 @@ fn _plural(n: int, what: str) -> str = if n == 1 then f"1 {what}" else f"{n} {wh
 
 fn _were(n: int) -> str = if n == 1 then "was" else "were"
 
-fn _a(name: str) -> str =
-    if "aeiou".contains(name.sub(0, 1).to_lower()) then f"an {name}" else f"a {name}"
-
 # ---------------------------------------------------------------- basics
 
 impl Checker
@@ -287,7 +295,9 @@ impl Checker
                 if not v.used
                         and (v.role == "let" or v.role == "for" or v.role == "pattern")
                         and not name.starts_with("_") then
-                    self.unused.push(v)
+                    self.review.unused.push(v)
+                else if v.role == "let" and v.mutable and not v.changed then
+                    self.review.unchanged.push(v)
             match old do
                 case Some(v) then self.vars.insert(name, v)
                 case none then self.vars.remove(name)
@@ -811,6 +821,7 @@ impl Checker
         let t = prune(receiver)
         let name = callee.name
         if t.is_unknown() or t.kind == Tk.Never or same(t, MODULE) then
+            self.may_change(callee.a) # that is all we know
             return self.loose_arguments(n)
         if t.kind == Tk.Meta and not TYPE.members.contains_key(name) then # `T.default()`
             return match find(t.args[0], name) do
@@ -1138,6 +1149,7 @@ impl Checker
             let mut old = self.vars[name]
             self.undo.push((name, Some(old)))
             old.used = true
+            old.changed = true # as far as we know
             self.vars.insert(name, Local{
                 name: name,
                 of: t,
@@ -1147,6 +1159,7 @@ impl Checker
                 node: old.node,
                 role: old.role,
                 used: true,
+                changed: true,
             })
 
     fn cast(mut self, n: Node) -> Type
@@ -1450,9 +1463,12 @@ impl Checker
         let subject = self.expr(n.a, FREE)
         let open = self.may_change(n.a)
         let j = self.join_for(want, "`match` arms")
+        let mut covered = false
         let mut ended = true
         for arm in n.list do
             if arm.kind != Kind.Arm then continue
+            if covered then self.review.unreachable.push(arm)
+            covered = covered or (not arm.b.exists() and patterns.is_catch_all(arm.a))
             let mark = self.undo.len()
             self.pattern(arm.a, subject, open)
             if arm.b.exists() then
@@ -1538,7 +1554,7 @@ impl Checker
         let mark = self.undo.len()
         if n.name != "" then self.bind(n.name, if t.is_result() then t.args[1] else ANY, n, "catch")
         let is_catch = n.has(ast.CATCH)
-        let mut result = ok
+        let result = ok
         if used then
             let have = prune(self.body(n.b, ok, true))
             if have.kind == Tk.Void and prune(ok).kind != Tk.Void and is_catch then
@@ -1720,9 +1736,10 @@ impl Checker
                 case Kind.Field | Kind.Index | Kind.TupGet | Kind.OptField | Kind.Ref | Kind.Deref then
                     root = root.a
                 case Kind.Name then
-                    return match self.vars.get(root.name) do
-                        case Some(v) then v.open
-                        case none then true
+                    if let Some(v) = self.vars.get(root.name) then
+                        v.changed = v.changed or v.open
+                        return v.open
+                    return true
                 case _ then return true
 
     ## Checks a pattern for values of a type, and declares its variables.
@@ -1904,6 +1921,8 @@ impl Checker
                     fields = s.decl.fields
                     what = f"struct `{s.decl.name}`"
                     if same(s.decl, t.decl) then of = t else of = s
+                    # `match type_of(x) do case int then ...`
+                    if t.kind == Tk.Meta and n.list.is_empty() then return
                     if not t.is_unknown() and conversion(t, s) < 0 and not same(s.decl, t.decl) then
                         self.fail(
                             "E110",
@@ -2031,6 +2050,7 @@ impl Checker
             let last = n.list.len() - 1
             let mut ended = false
             for (i, s) in n.list.enumerate() do
+                if result.kind == Tk.Never then self.review.unreachable.push(s)
                 let soft = self.soft.len()
                 result = if used and i == last and _has_value(s) then
                     self.expr(s, want)
@@ -2046,7 +2066,7 @@ impl Checker
         match n.kind do
             case Kind.Let then
                 self.let_statement(n)
-                return if self.ends(n.c) then NEVER else VOID
+                return VOID
             case Kind.Assign then
                 self.assignment(n)
                 return VOID
@@ -2119,10 +2139,8 @@ impl Checker
                 let soft = self.soft.len()
                 let t = prune(self.expr(n, FREE))
                 self.soft.truncate(soft)
+                self.review.dropped.push((n, t))
                 return if t.kind == Tk.Never then NEVER else VOID
-
-    ## `let x = panic("...")` and the like
-    fn ends(self, n: Node) -> bool = false
 
     fn if_statement(mut self, n: Node) -> Type
         let mark = self.undo.len()
@@ -2217,7 +2235,7 @@ impl Checker
                 )
         else
             t = prune(self.expr(n.c, FREE))
-            if t.kind == Tk.Void and not (n.c.kind == Kind.Tuple) then
+            if t.kind == Tk.Void and n.c.kind != Kind.Tuple then
                 if is_simple then
                     self.fail(
                         "E110",
@@ -2294,6 +2312,7 @@ impl Checker
                 if n.name == "_" then return ANY
                 if let Some(v) = self.vars.get(n.name) then
                     self.note(n, v.of, self.module, v.node)
+                    v.changed = true
                     if not v.mutable then self.immutable(n, n, v, "", true)
                     # assigning a value of another type ends what `is` has found out
                     v.of = v.declared
@@ -2409,6 +2428,7 @@ impl Checker
         if root.kind != Kind.Name then return
         if let Some(v) = self.vars.get(root.name) then
             v.used = true
+            v.changed = true
             let direct = same(root, target)
             let passes_on = at.kind == Kind.Ref and _is_by_ref(v.node)
             if if direct and method == "" and not passes_on then v.mutable else v.open then return
@@ -2577,7 +2597,7 @@ impl Checker
         self.note(_name_part(n), of, module, node)
 
     fn note_field(mut self, n: Node, t: Type, of: Type)
-        let mut decl = t.decl
+        let decl = t.decl
         for fields in [decl.fields].concat(decl.variants.map(v => v.fields)) do
             if let Some(f) = fields.find(f => f.name == n.name) then
                 self.note_name(n, of, decl.module, f.node)
@@ -2670,7 +2690,7 @@ fn _comparable(l: Type, r: Type) -> bool
             or r.kind == Tk.Param
             or (l.kind == Tk.Meta and r.kind == Tk.Meta) then
         return true
-    for (a, b) in [(l, r), (r, l)] do
+    for a in [l, r] do
         if a.decl.sort != Sort.Struct and a.decl.sort != Sort.Enum then continue
         if let Some(Member.Method(f)) = a.decl.members.get("eq") then
             signature(f)
@@ -2728,7 +2748,7 @@ struct Report
     modules: Vec(Module)
     ## The types of expressions, if they were asked for, by module path.
     notes: Map(str, Vec(Note)) = {}
-    unused: Map(str, Vec(Local)) = {}
+    reviews: Map(str, Review) = {}
 
 impl Report
     ## All messages, in the order of the text.
@@ -2800,7 +2820,7 @@ fn check_modules(mut modules: Vec(Module), record: bool = false) -> Report
         c.recording = record
         c.check_module()
         report.notes.insert(m.path, c.notes)
-        report.unused.insert(m.path, c.unused)
+        report.reviews.insert(m.path, c.review)
     return report
 
 impl Checker

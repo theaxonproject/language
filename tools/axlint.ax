@@ -1,0 +1,129 @@
+## axlint - finds suspicious code in AXON programs.
+use axstd.axon.ast
+use axstd.axon.check
+use axstd.axon.lint
+use axstd.axon.lint.{ Finding }
+use axstd.axon.project
+use axstd.axon.project.{ Project }
+use axstd.cli
+use axstd.io
+use axstd.json
+use axstd.runtime
+
+fn main() -> int
+    let m = cli
+        .App.new(
+            name: "axlint",
+            version: runtime.version(),
+            about: "Finds suspicious code in AXON programs.",
+        )
+        .arg("paths", help: "Files, or directories with files", many: true, required: false)
+        .flag("fix", help: "Repair what can be repaired without a decision")
+        .option("allow", help: "Rules to ignore, such as W010,W020")
+        .option("deny", help: "Rules that count as errors; `all` stands for every rule")
+        .flag("json", help: "Write the findings as JSON")
+        .flag("list", help: "List all rules")
+        .option("explain", help: "Explain a rule, with examples")
+        .parse_or_exit()
+    if m.flag("list") then
+        for category in ["correctness", "security", "performance", "style"] do
+            println(f"{cli.style(category, "bold")}")
+            for r in lint.RULES do
+                if r.category == category then println(f"  {r.id}  {r.title}")
+        return 0
+    if let Some(id) = m.get("explain") then return _explain(id)
+    let mut allow = _rules(m.get("allow").unwrap_or(""))
+    let mut deny = _rules(m.get("deny").unwrap_or(""))
+    let paths = m.values("paths")
+    let start = if paths.is_empty() then
+        "."
+    else if io.is_dir(paths[0]) then
+        paths[0]
+    else
+        io.Path.new(paths[0]).parent().text
+    if let Ok(p) = Project.find(start) then
+        allow.extend(_settings(p, "lint.allow"))
+        deny.extend(_settings(p, "lint.deny"))
+    for id in allow.concat(deny) do
+        if id != "ALL" and lint.rule(id) is none then
+            eprintln(f"axlint: there is no rule `{id}`; `axlint --list` shows all of them")
+            return 2
+    let files = match project.source_files(paths) do
+        case Ok(files) then files
+        case Err(message) then
+            eprintln(f"axlint: {message}")
+            return 2
+    let mut round = 0
+    loop do
+        let report = check.check_files(files, record: true)
+        if not report.is_ok() then
+            eprint(report.render(cli.has_colors(2)))
+            return 1
+        let mut changed = false
+        let mut found: Vec((str, str, Finding)) = []
+        for module in report.modules do
+            # modules that are only used by the given files are not looked at
+            if not files.any(f => _same_file(f, module.path)) then continue
+            let findings = lint.lint(report, module, allow)
+            if m.flag("fix") and round < 10 then
+                let text = lint.fix(module.text, findings)
+                if text != module.text then
+                    if let Err(e) = io.write_file(module.path, text) then
+                        eprintln(f"axlint: {e}")
+                        return 2
+                    if round == 0 then println(f"repaired {module.path}")
+                    changed = true
+            for f in findings do found.push((module.path, module.text, f))
+        round += 1
+        if not changed then return _show(found, deny, m.flag("json"))
+
+fn _show(found: Vec((str, str, Finding)), deny: Vec(str), as_json: bool) -> int
+    let errors = found.count(f => deny.contains("ALL") or deny.contains(f.2.rule.id))
+    if as_json then
+        println(json.stringify(found.map(_as_json), 2))
+        return if errors > 0 then 1 else 0
+    for (path, text, f) in found do eprint(f.diagnostic().render(path, text, cli.has_colors(2)))
+    if not found.is_empty() then
+        let repairs = found.count(f => not f.2.edits.is_empty())
+        let hint = if repairs > 0 then f"; `axlint --fix` can repair {repairs}" else ""
+        eprintln(f"{found.len()} {if found.len() == 1 then "warning" else "warnings"}{hint}; `axlint --explain {found[0].2.rule.id}` tells more")
+    return if errors > 0 then 1 else 0
+
+fn _as_json(found: (str, str, Finding)) -> Map(str, any)
+    let (path, text, f) = found
+    let index = ast.LineIndex.new(text)
+    let (line, column) = index.locate(f.start)
+    let (end_line, end_column) = index.locate(f.end)
+    return {
+        "path": path,
+        "line": line,
+        "column": column,
+        "end_line": end_line,
+        "end_column": end_column,
+        "id": f.rule.id,
+        "category": f.rule.category,
+        "message": f.message,
+        "help": f.help,
+    }
+
+fn _rules(text: str) -> Vec(str) =
+    text.split(",").map(t => t.trim().to_upper()).filter(t => t != "")
+
+fn _settings(p: Project, key: str) -> Vec(str) = match p.get(key) do
+    case Some(list) if type_of(list).kind() == "Vec" then list.map(x => f"{x}".to_upper())
+    case _ then []
+
+fn _same_file(a: str, b: str) -> bool = a == b or io.real_path(a).ok() == io.real_path(b).ok()
+
+fn _explain(id: str) -> int
+    match lint.rule(id) do
+        case Some(r) then
+            println(f"{cli.style(r.id, "bold")}: {r.title} ({r.category})\n\n{r.about.wrap(80).join("\n")}\n")
+            println(f"Not so good:\n\n{_indented(r.bad)}\nBetter:\n\n{_indented(r.good)}")
+            return 0
+        case None then
+            eprintln(f"axlint: there is no rule `{id}`; `axlint --list` shows all of them")
+            return 2
+
+fn _indented(text: str) -> str =
+    text.lines().map(l => if l == "" then "\n" else f"    {l}\n").join("")

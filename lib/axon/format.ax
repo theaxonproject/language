@@ -16,6 +16,7 @@
 ## never change what a program does.
 use axstd.axon.ast
 use axstd.axon.ast.{ Diagnostic, Kind, Node }
+use axstd.collections.{ Deque }
 
 const WIDTH = 100
 
@@ -86,12 +87,6 @@ struct _Reader
     prefix: bool = false
     end: int = 0
 
-const _OPERATORS = [
-    "=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", "=>", "->", "|>", "+", "-",
-    "*", "/", "%", "&", "|", "^", "~", "<<", ">>", "==", "!=", "<", "<=", ">", ">=", "..", "..=",
-    ",", ":", ";", "(", "[", "{", "!",
-]
-
 ## Keywords that stand for values, so that `-` after them is a subtraction.
 const _VALUES = [
     "name", "int", "float", "str", "rawstr", "fstr", "char", "self", "none", "true", "false", ")",
@@ -102,7 +97,7 @@ const _VALUES = [
 ## between two lines before the tokens for the indentation of the second one.
 fn _settle_comments(text: str, tokens: Vec((str, int, int))) -> Vec((str, int, int))
     let mut out: Vec((str, int, int)) = []
-    let mut waiting: Vec((str, int, int)) = []
+    let mut waiting: Deque((str, int, int)) = Deque.new()
     let mut columns = [0]
     let mut end = 0
     for token in tokens do
@@ -110,7 +105,7 @@ fn _settle_comments(text: str, tokens: Vec((str, int, int))) -> Vec((str, int, i
         match kind do
             case "comment" then
                 if text[end..start].contains("\n") or out.is_empty() then
-                    waiting.push(token)
+                    waiting.push_back(token)
                 else
                     out.push(token)
                 end = stop
@@ -122,10 +117,10 @@ fn _settle_comments(text: str, tokens: Vec((str, int, int))) -> Vec((str, int, i
             case "dedent" then
                 let column = columns.pop().unwrap_or(0)
                 while not waiting.is_empty() and _column(text, waiting[0].1) >= column do
-                    out.push(waiting.remove(0))
+                    out.push(waiting.pop_front().unwrap())
                 out.push(token)
             case _ then
-                out.extend(waiting)
+                out.extend(waiting.to_vec())
                 waiting.clear()
                 out.push(token)
                 end = stop
@@ -475,7 +470,7 @@ impl _Writer
             ["="]
         else
             ["then", "do"]
-        let mut at = try items.position(i => i.sort == _Sort.Token and words.contains(i.kind))
+        let at = try items.position(i => i.sort == _Sort.Token and words.contains(i.kind))
         if at + 1 >= items.len() then return none
         let head = _flat(items.take(at + 1)).unwrap()
         if is_function and not self.fits(_width(head)) then return none # split the parameters instead
@@ -622,7 +617,7 @@ impl _Writer
 
     ## Would a line break after the bracket help?
     fn is_better_broken(self, g: _Group) -> bool
-        if g.index then return false
+        if _is_solid(g) then return false
         if g.parts.len() > 1 then return true
         if not g.comma and g.open == "(" and _width(g.flat.unwrap()) < 60 then return false # just an expression
         let items = g.parts[0].items
@@ -663,6 +658,11 @@ fn _body(items: Vec(_Item)) -> _Item
         blank: false,
     }] }
 
+## Is a group too small to be worth several lines?
+fn _is_solid(g: _Group) -> bool =
+    g.flat is not none
+        and (g.index or g.parts.is_empty() or (g.parts.len() == 1 and _width(g.flat.unwrap()) < 24))
+
 ## May a new line start with this item? That is what the grammar allows without
 ## brackets around.
 fn _may_break(item: _Item) -> bool =
@@ -679,7 +679,7 @@ fn _rest(items: Vec(_Item), from: int, at: Vec(int), tail: int) -> int
             case _Sort.Token then width += _width(item.text)
             case _Sort.Group then
                 let g: _Group = item.group
-                if g.flat is none or (g.comma and not g.parts.is_empty()) then return width + 1
+                if g.flat is none or (g.comma and not _is_solid(g)) then return width + 1
                 width += _width(g.flat.unwrap())
             case _ then return width
     return width + tail
