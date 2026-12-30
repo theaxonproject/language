@@ -1,0 +1,35 @@
+## Packs a directory for a release; `make dist` runs it:
+##
+##     axon --unchecked packaging/dist.ax build/dist/axon-2.0.0-TARGET build/axon-2.0.0-TARGET.tar.gz
+use axstd.crypto
+use axstd.gzip
+use axstd.io
+use axstd.process
+use axstd.tar
+use axstd.tar.{ Entry, EntryKind }
+
+fn main(args: Vec(str)) -> void!str
+    if args.len() != 2 then
+        eprintln("usage: axon --unchecked packaging/dist.ax DIR ARCHIVE")
+        process.exit(2)
+    let (dir, output) = (args[0], args[1])
+    let top = io.Path.new(dir).file_name()
+    let windows = io.is_file(io.join(dir, "bin/axon.exe"))
+    let mut entries: Vec(Entry) = []
+    for path in try io.walk(dir) do
+        let inner = path[dir.len()..].replace("\\", "/")
+        # the tools are copies of the interpreter there; axup makes them again
+        if windows and inner.starts_with("/bin/") and inner != "/bin/axon.exe" then continue
+        let mut e = Entry.file(
+            top + inner, "", mode: if inner.starts_with("/bin/") then 0o755 else 0o644,
+        )
+        if io.is_symlink(path) then
+            e.kind = EntryKind.Symlink
+            e.target = try io.read_link(path)
+        else
+            e.data = try io.read_bytes(path)
+        entries.push(e)
+    let archive = gzip.compress(tar.pack(entries), 9)
+    try io.write_file(output, archive)
+    println(f"{crypto.sha256_hex(archive)}  {io.Path.new(output).file_name()}")
+    return Ok(())

@@ -1,0 +1,135 @@
+## axup - installs and updates AXON itself, and what is needed to compile
+## programs for other systems.
+use axstd.axon.project
+use axstd.axon.toolchains.{ Toolchains }
+use axstd.cli
+use axstd.process
+use axstd.runtime
+
+fn _app() -> cli.App
+    return cli.App.new(
+        name: "axup",
+        version: runtime.version(),
+        about: "Installs and updates AXON. Toolchains are `stable`, `nightly`, or versions such as `2.0.0`.",
+    )
+        .command(
+            cli.App.new("install", about: "Install toolchains")
+                .arg("toolchains", help: "`stable` if missing", many: true, required: false)
+                .option("from", help: "Use this archive instead of a download", default: ""),
+        )
+        .command(cli.App.new(
+            "update", about: "Install the newest versions of `stable` and `nightly`",
+        ))
+        .command(cli.App.new("default", about: "Choose the toolchain whose tools are used")
+            .arg("toolchain", help: "One that is installed"))
+        .command(cli.App.new("uninstall", about: "Remove toolchains")
+            .arg("toolchains", help: "Their names", many: true))
+        .command(cli.App.new("list", about: "Show the installed toolchains"))
+        .command(cli.App.new("show", about: "Show which AXON is running, and where everything is"))
+        .command(
+            cli.App.new("run", about: "Run a tool of a toolchain: axup run nightly axc run x.ax")
+                .arg("toolchain", help: "One that is installed")
+                .arg("args", help: "The tool, and its arguments", many: true),
+        )
+        .command(
+            cli.App.new("target", about: "Manage the systems that `axc compile --target` knows")
+                .command(cli.App.new("list", about: "Show all targets"))
+                .command(cli.App.new("add", about: "Install targets")
+                    .arg("targets", help: "Such as aarch64-unknown-linux-musl", many: true))
+                .command(cli.App.new("remove", about: "Remove targets")
+                    .arg("targets", help: "Their names", many: true)),
+        )
+
+fn main() -> int
+    let m = _app().parse_or_exit()
+    let (command, m) = m.command.unwrap()
+    match _run(command, m) do
+        case Ok(status) then return status
+        case Err(message) then
+            eprintln(f"axup: {message}")
+            return 1
+
+fn _run(command: str, m: cli.Matches) -> int!str
+    let t = try Toolchains.open(message => eprintln(message))
+    match command do
+        case "install" then
+            let names = m.values("toolchains")
+            for name in if names.is_empty() then ["stable"] else names do
+                let version = try t.install(name, m.get("from").unwrap_or(""))
+                println(f"installed AXON {version}{if version == name.trim_start("v") then "" else f" as {name}"}")
+            _advise(t)
+        case "update" then
+            let changes = try t.update()
+            for (name, before, now) in changes do
+                println(
+                    if before == now then
+                        f"{name} is up to date ({now})"
+                    else
+                        f"{name}: {before} -> {now}",
+                )
+            if changes.is_empty() then
+                println("there is nothing to update: neither `stable` nor `nightly` is installed")
+        case "default" then
+            try t.set_default(try m.value("toolchain"))
+            println(f"the tools in {t.bin()} are now those of {t.default}")
+            _advise(t)
+        case "uninstall" then
+            for name in m.values("toolchains") do
+                try t.uninstall(name)
+                println(f"removed {name}")
+        case "list" then
+            if t.installed.is_empty() then println("no toolchains are installed")
+            for (name, version) in t.installed do
+                let about = if name == version then "" else f" ({version})"
+                println(f"{name}{about}{if name == t.default then ", the default" else ""}")
+        case "show" then
+            println(f"AXON {runtime.version()} for {runtime.target()}")
+            println(f"program:     {runtime.executable()}")
+            println(f"toolchains:  {t.dir}/toolchains")
+            println(f"default:     {if t.default == "" then "none" else t.default}")
+            println(f"targets:     {t.targets(runtime.version()).concat([runtime.target()]).unique().join(", ")}")
+            println(f"downloads:   {t.server}")
+        case "run" then
+            let axon = try t.executable(try m.value("toolchain"))
+            return process.Command.new(axon).args(m.values("args")).run().map_err(e => e.message)
+        case _ then return _target(t, m)
+    return Ok(0)
+
+fn _target(t: Toolchains, m: cli.Matches) -> int!str
+    let (command, m) = m.command.unwrap()
+    match command do
+        case "add" then
+            for target in m.values("targets") do
+                if target == runtime.target() then
+                    println(f"{target} is the target of this toolchain")
+                    continue
+                try t.add_target(target)
+                println(f"installed the target {target}")
+        case "remove" then
+            for target in m.values("targets") do
+                try t.remove_target(target)
+                println(f"removed the target {target}")
+        case _ then
+            let installed = t.targets(runtime.version())
+            for target in project.TARGETS do
+                let about = if target == runtime.target() then
+                    " (this system)"
+                else if installed.contains(target) then
+                    " (installed)"
+                else
+                    ""
+                println(target + about)
+    return Ok(0)
+
+## Says what is missing before the tools can be used.
+fn _advise(t: Toolchains)
+    if t.is_in_path() then return
+    println()
+    if process.platform() == "windows" then
+        println("To use the tools, add this directory to the variable `Path` of your account:")
+        println(f"    {t.bin()}")
+    else
+        println(
+            "To use the tools, add this line to the settings of your shell, such as ~/.profile:",
+        )
+        println(f"    export PATH=\"{t.bin()}:$PATH\"")

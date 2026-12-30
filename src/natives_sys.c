@@ -1259,25 +1259,7 @@ N(runtime_version) { UNUSED; RETURN(v_str(str_intern_c(AXON_VERSION))); }
 /* runtime.target() -> str: what this interpreter has been compiled for */
 N(runtime_target) {
     UNUSED;
-#if defined(__aarch64__) || defined(_M_ARM64)
-#define ARCH "aarch64"
-#elif defined(__x86_64__) || defined(_M_X64)
-#define ARCH "x86_64"
-#else
-#define ARCH "unknown"
-#endif
-#if defined(_WIN32)
-#define SYSTEM "pc-windows-gnu"
-#elif defined(__APPLE__)
-#define SYSTEM "apple-darwin"
-#elif defined(__linux__) && defined(__GLIBC__)
-#define SYSTEM "unknown-linux-gnu"
-#elif defined(__linux__)
-#define SYSTEM "unknown-linux-musl"
-#else
-#define SYSTEM "unknown-unix"
-#endif
-    RETURN(v_str(str_intern_c(ARCH "-" SYSTEM)));
+    RETURN(v_str(str_intern_c(AXON_TARGET)));
 }
 
 N(runtime_executable) { UNUSED; RETURN(v_str(str_c(vm.exe_path))); }

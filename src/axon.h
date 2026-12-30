@@ -28,6 +28,27 @@
 
 #define AXON_VERSION "2.0.0"
 
+/* The system that this file is compiled for. */
+#if defined(__aarch64__) || defined(_M_ARM64)
+#define AXON_ARCH "aarch64"
+#elif defined(__x86_64__) || defined(_M_X64)
+#define AXON_ARCH "x86_64"
+#else
+#define AXON_ARCH "unknown"
+#endif
+#if defined(_WIN32)
+#define AXON_SYSTEM "pc-windows-gnu"
+#elif defined(__APPLE__)
+#define AXON_SYSTEM "apple-darwin"
+#elif defined(__linux__) && defined(__GLIBC__)
+#define AXON_SYSTEM "unknown-linux-gnu"
+#elif defined(__linux__)
+#define AXON_SYSTEM "unknown-linux-musl"
+#else
+#define AXON_SYSTEM "unknown-unix"
+#endif
+#define AXON_TARGET AXON_ARCH "-" AXON_SYSTEM
+
 #if defined(__GNUC__) || defined(__clang__)
 #define LIKELY(x) __builtin_expect(!!(x), 1)
 #define UNLIKELY(x) __builtin_expect(!!(x), 0)

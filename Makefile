@@ -3,6 +3,7 @@
 #     make                 build/bin/axon, and a link to it for each tool
 #     make test            run all tests
 #     make install         copy everything below PREFIX (/usr/local)
+#     make uninstall       remove it again
 #     make dist            an archive for others, build/axon-<version>-<target>.tar.gz
 #
 # The build has two stages. The first one makes an interpreter that reads its
@@ -36,13 +37,17 @@ else
 LIBS := -lm -ldl
 endif
 
+# such as x86_64-unknown-linux-gnu
+TARGET := $(shell echo AXON_TARGET | $(CC) $(FLAGS) -Isrc -include axon.h -x c -E -P - | tail -n 1 | tr -d '" ')
+NAME := axon-$(VERSION)-$(TARGET)
+
 SOURCES := $(sort $(wildcard src/*.c))
 HEADERS := $(wildcard src/*.h)
 LIBRARY := $(shell find lib tools -name '*.ax')
 OBJECTS := $(SOURCES:src/%.c=$(BUILD)/obj/%.o)
 STAGE1 := $(BUILD)/stage1/axon
 
-.PHONY: all test examples install uninstall dist clean
+.PHONY: all test install uninstall dist clean
 all: $(BUILD)/bin/axon$(EXE)
 
 $(BUILD)/obj/%.o: src/%.c $(HEADERS)
@@ -69,10 +74,30 @@ $(BUILD)/bin/axon$(EXE): $(OBJECTS) $(BUILD)/embedded.c
 	    rm -f $(@D)/$$tool$(EXE); \
 	    if [ -z "$(EXE)" ]; then ln -s axon $(@D)/$$tool; else cp $@ $(@D)/$$tool$(EXE); fi; \
 	done
-	@echo "built $@ ($(VERSION) for $(MACHINE))"
+	@echo "built $@ ($(VERSION) for $(TARGET))"
 
 test: all
 	$(BUILD)/bin/axon axc test tests
+
+INSTALLED := $(DESTDIR)$(PREFIX)
+
+install: all
+	mkdir -p $(INSTALLED)/bin $(INSTALLED)/share/axon/examples
+	cp $(BUILD)/bin/axon$(EXE) $(INSTALLED)/bin/.axon.new
+	mv $(INSTALLED)/bin/.axon.new $(INSTALLED)/bin/axon$(EXE)
+	for tool in $(TOOLS); do cp -Pf $(BUILD)/bin/$$tool$(EXE) $(INSTALLED)/bin/; done
+	cp LICENSE README.md CHANGELOG.md $(INSTALLED)/share/axon/
+	cp -R docs $(INSTALLED)/share/axon/
+	cp examples/*.* $(INSTALLED)/share/axon/examples/
+
+uninstall:
+	for tool in axon $(TOOLS); do rm -f $(INSTALLED)/bin/$$tool$(EXE); done
+	rm -rf $(INSTALLED)/share/axon
+
+dist: all
+	rm -rf $(BUILD)/dist/$(NAME)
+	$(MAKE) --no-print-directory install DESTDIR= PREFIX=$(BUILD)/dist/$(NAME)
+	AXON_HOME=. $(STAGE1) --unchecked packaging/dist.ax $(BUILD)/dist/$(NAME) $(BUILD)/$(NAME).tar.gz
 
 clean:
 	rm -rf $(BUILD)

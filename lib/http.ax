@@ -843,6 +843,11 @@ impl HttpClient
         return self._try_exchange(try self._connect(address), key, address, req)
 
     fn _proxy(self, address: Url) -> Url?
+        # no proxy can reach what runs on this computer
+        if address.host == "localhost"
+                or address.host == "::1"
+                or address.host.starts_with("127.") then
+            return none
         let hidden = process.env("NO_PROXY").or(process.env("no_proxy")).unwrap_or("")
         for name in hidden.split(",") do
             let suffix = name.trim().trim_start("*").trim_start(".")
