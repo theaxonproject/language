@@ -962,6 +962,7 @@ void natives_register(const NativeDef *defs);
 void natives_core_init(void);
 void natives_sys_init(void);
 void natives_regex_init(void);
+void natives_gzip_init(void);
 void natives_net_init(void);
 void natives_ast_init(void);
 void natives_ffi_init(void);

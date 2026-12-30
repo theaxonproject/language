@@ -448,6 +448,9 @@ impl str
     ## The parts before and after the first separator.
     extern fn split_once(self, sep: str) -> (str, str)?
 
+    ## The parts before and after the last separator.
+    extern fn rsplit_once(self, sep: str) -> (str, str)?
+
     ## The lines, without their line endings.
     extern fn lines(self) -> Vec(str)
 
@@ -1151,6 +1154,12 @@ impl[K, V] Map(K, V)
     fn extend(mut self, other: Map(K, V))
         for (k, v) in other do
             self.insert(k, v)
+
+    ## A new map with the entries of both; those of the other one win.
+    fn merge(self, other: Map(K, V)) -> Map(K, V)
+        let mut out = self.clone()
+        out.extend(other)
+        return out
 
     ## A new map with the entries that fulfill a condition.
     fn filter(self, f: fn(K, V) -> bool) -> Map(K, V)

@@ -390,6 +390,28 @@ fn prompt(question: str) -> str?
     print(question)
     return read_line()
 
+## Asks for something that is not shown while it is typed. Returns `none` at the
+## end of the input, or after Ctrl-C and Ctrl-D.
+fn password(question: str) -> str?
+    print(question)
+    io.stdout().flush()
+    if not io.is_terminal(0) or not io.raw_mode(true) then return read_line()
+    defer do
+        io.raw_mode(false)
+        println()
+    let mut text: Vec(uint8) = []
+    loop do
+        let typed = io._read_stdin(256)
+        if typed.is_empty() then return none
+        for b in typed do
+            match b as int do
+                case 3 | 4 then return none
+                case 10 | 13 then return str.from_utf8(text).ok()
+                case 8 | 127 then
+                    while text.pop().is_some_and(last => last & 0xC0 == 0x80) do ()
+                case c if c >= 32 then text.push(b)
+                case _ then ()
+
 ## Asks a question that is answered with yes or no.
 fn confirm(question: str, default: bool = false) -> bool
     let answer = prompt(f"{question} [{if default then "Y/n" else "y/N"}] ")

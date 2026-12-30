@@ -1,0 +1,102 @@
+## Compressed data: gzip files, zlib streams, and plain "deflate" data.
+##
+##     let small = gzip.compress("hello hello hello")
+##     let text = try gzip.decompress_text(small)
+##
+## Whoever unpacks data from others should set a `limit`: a small file can
+## contain an enormous amount of data.
+
+extern fn _deflate(data: any, level: int) -> Vec(uint8)
+
+extern fn _inflate(data: any, from: int, limit: int) -> (Vec(uint8), int)!str
+
+## The checksum that gzip, zip, and PNG files use. `start` is the checksum of
+## the data before, to go through it in parts.
+extern fn crc32(data: any, start: int = 0) -> int
+
+## The checksum of zlib streams.
+extern fn adler32(data: any, start: int = 1) -> int
+
+fn _bytes(data: any) -> Vec(uint8) = if type_of(data) == str then data.bytes() else data
+
+fn _little(data: Vec(uint8), at: int, count: int) -> int =
+    (0..count).fold(0, (n, i) => n | (data[at + i] as int) << (8 * i))
+
+fn _add_little(out: mut ref Vec(uint8), n: int, count: int)
+    for i in 0..count do out.push((n >> (8 * i) & 255) as uint8)
+
+## Packs data as a gzip file. The level goes from 0 (as fast as possible) to 9 (as
+## small as possible, but slow).
+fn compress(data: any, level: int = 6) -> Vec(uint8)
+    # no file name and no time, so equal data gives equal files
+    let mut out: Vec(uint8) = [31_u8, 139_u8, 8_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 255_u8]
+    out.extend(_deflate(data, level))
+    _add_little(mut ref out, crc32(data), 4)
+    _add_little(mut ref out, _bytes(data).len(), 4)
+    return out
+
+## Unpacks a gzip file, which may consist of several parts. With a `limit`,
+## more data than this many bytes is an error.
+fn decompress(data: Vec(uint8), limit: int = 0) -> Vec(uint8)!str
+    let mut out: Vec(uint8) = []
+    let mut at = 0
+    while at < data.len() do
+        if at > 0 and data[at..].all(b => b == 0_u8) then break # padding
+        at = try _skip_header(data, at)
+        let rest = if limit > 0 then max(limit - out.len(), 1) else 0
+        let (part, end) = try _inflate(data, at, rest)
+        if data.len() < end + 8 then return Err("the data ends too early")
+        if _little(data, end, 4) != crc32(part)
+                or _little(data, end + 4, 4) != part.len() & 0xffffffff then
+            return Err("the checksum is wrong, the data is damaged")
+        if limit > 0 and out.len() + part.len() > limit then
+            return Err("the unpacked data is larger than the limit")
+        if out.is_empty() then out = part else out.extend(part)
+        at = end + 8
+    return Ok(out)
+
+fn _skip_header(data: Vec(uint8), start: int) -> int!str
+    if data.len() < start + 18 or data[start] != 31_u8 or data[start + 1] != 139_u8 then
+        return Err("this is not a gzip file")
+    if data[start + 2] != 8_u8 then return Err("the file uses an unknown compression")
+    let flags = data[start + 3] as int
+    let mut at = start + 10
+    if flags & 4 != 0 then at += 2 + _little(data, at, 2)
+    # the name of the file, and a comment
+    for flag in [8, 16] do
+        if flags & flag != 0 then
+            while at < data.len() and data[at] != 0_u8 do at += 1
+            at += 1
+    if flags & 2 != 0 then at += 2
+    return if at < data.len() then Ok(at) else Err("the data ends too early")
+
+## Like `decompress`, for text.
+fn decompress_text(data: Vec(uint8), limit: int = 0) -> str!str =
+    str.from_utf8(try decompress(data, limit)).map_err(_ => "the data is not text")
+
+## Packs data in the format of zlib, which PNG files and HTTP use.
+fn zlib_compress(data: any, level: int = 6) -> Vec(uint8)
+    let mut out = [120_u8, 156_u8]
+    out.extend(_deflate(data, level))
+    for i in 0..4 do out.push((adler32(data) >> (24 - 8 * i) & 255) as uint8)
+    return out
+
+fn zlib_decompress(data: Vec(uint8), limit: int = 0) -> Vec(uint8)!str
+    if data.len() < 6
+            or data[0] & 15 != 8_u8
+            or ((data[0] as int) << 8 | data[1] as int) % 31 != 0 then
+        return Err("this is not zlib data")
+    if data[1] & 32 != 0_u8 then return Err("the data needs a dictionary")
+    let (out, end) = try _inflate(data, 2, limit)
+    if data.len() < end + 4 then return Err("the data ends too early")
+    let sum = (0..4).fold(0, (n, i) => n << 8 | data[end + i] as int)
+    return if sum == adler32(out) then
+        Ok(out)
+    else
+        Err("the checksum is wrong, the data is damaged")
+
+## Packs data without a header and without a checksum.
+fn deflate(data: any, level: int = 6) -> Vec(uint8) = _deflate(data, level)
+
+fn inflate(data: Vec(uint8), limit: int = 0) -> Vec(uint8)!str =
+    Ok((try _inflate(data, 0, limit)).0)

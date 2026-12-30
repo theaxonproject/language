@@ -1,0 +1,232 @@
+## Archives with several files, as made by the program `tar`.
+##
+##     let archive = tar.pack([Entry.file("notes.txt", "hello")])
+##     for e in try tar.unpack(archive) do println(e.name)
+##
+## Archives are usually compressed as well: see the module `gzip`.
+use io
+
+enum EntryKind
+    File
+    Dir
+    Symlink
+
+struct Entry
+    name: str
+    data: Vec(uint8) = []
+    ## The permissions, as in `chmod`.
+    mode: int = 0o644
+    ## The time of the last change, in seconds since 1970.
+    modified: int = 0
+    kind: EntryKind = EntryKind.File
+    ## Where a symbolic link leads.
+    target: str = ""
+
+impl Entry
+    fn file(name: str, data: any, mode: int = 0o644) -> Entry
+        return Entry{
+            name: name,
+            data: if type_of(data) == str then data.bytes() else data,
+            mode: mode,
+        }
+
+    fn text(self) -> str!str = str.from_utf8(self.data).map_err(_ => f"`{self.name}` is not a text")
+
+const _BLOCK = 512
+
+fn _field(block: mut ref Vec(uint8), at: int, text: str)
+    for (i, b) in text.bytes().enumerate() do block[at + i] = b
+
+fn _header(name: str, size: int, mode: int, modified: int, kind: str, target: str) -> Vec(uint8)
+    let mut block = Vec.zeros(_BLOCK)
+    _field(mut ref block, 0, name)
+    _field(mut ref block, 100, f"{mode & 0o7777:07o}")
+    _field(mut ref block, 108, "0000000")
+    _field(mut ref block, 116, "0000000")
+    _field(mut ref block, 124, f"{size:011o}")
+    _field(mut ref block, 136, f"{max(modified, 0):011o}")
+    _field(mut ref block, 148, "        ")
+    _field(mut ref block, 156, kind)
+    _field(mut ref block, 157, target)
+    _field(mut ref block, 257, "ustar")
+    _field(mut ref block, 263, "00")
+    let sum = block.fold(0, (n, b) => n + b as int)
+    _field(mut ref block, 148, f"{sum:06o}")
+    block[154] = 0
+    return block
+
+fn _pad(out: mut ref Vec(uint8))
+    let rest = out.len() % _BLOCK
+    if rest > 0 then out.extend(Vec.zeros(_BLOCK - rest))
+
+## "key=value", with its own length in front.
+fn _record(key: str, value: str) -> str
+    let rest = f" {key}={value}\n"
+    let mut n = rest.len() + 1
+    while n.to_string().len() + rest.len() != n do n = n.to_string().len() + rest.len()
+    return n.to_string() + rest
+
+fn pack(entries: Vec(Entry)) -> Vec(uint8)
+    let mut out: Vec(uint8) = []
+    for e in entries do
+        let name = if e.kind == EntryKind.Dir and not e.name.ends_with("/") then
+            e.name + "/"
+        else
+            e.name
+        let mut long = ""
+        if name.len() > 100 then long += _record("path", name)
+        if e.target.len() > 100 then long += _record("linkpath", e.target)
+        if long != "" then # another header in front of this one has the names
+            out.extend(_header("PaxHeader", long.len(), 0o644, 0, "x", ""))
+            out.extend(long.bytes())
+            _pad(mut ref out)
+        let kind = match e.kind do
+            case EntryKind.File then "0"
+            case EntryKind.Dir then "5"
+            case EntryKind.Symlink then "2"
+        let size = if e.kind == EntryKind.File then e.data.len() else 0
+        out.extend(_header(_cut(name), size, e.mode, e.modified, kind, _cut(e.target)))
+        if size > 0 then
+            out.extend(e.data)
+            _pad(mut ref out)
+    out.extend(Vec.zeros(2 * _BLOCK))
+    return out
+
+## At most 100 bytes, without half a character at the end.
+fn _cut(name: str) -> str
+    if name.len() <= 100 then return name
+    let mut end = 100
+    while name.byte_at(end) & 0xC0 == 0x80 do end -= 1
+    return name[0..end]
+
+fn _text_at(data: Vec(uint8), at: int, length: int) -> str
+    let bytes = data[at..at + length].to_vec()
+    return str.from_utf8_lossy(bytes.take(bytes.index_of(0_u8).unwrap_or(length)))
+
+fn _number_at(data: Vec(uint8), at: int, length: int) -> int!str
+    if data[at] & 128 != 0_u8 then # large numbers in binary
+        return Ok((1..length).fold((data[at] & 127) as int, (n, i) => n << 8 | data[at + i] as int))
+    let text = _text_at(data, at, length).trim()
+    return if text == "" then Ok(0) else text.parse_radix(8).map_err(_ => "the archive is damaged")
+
+fn unpack(data: Vec(uint8)) -> Vec(Entry)!str
+    let mut out: Vec(Entry) = []
+    let mut at = 0
+    let mut name = ""
+    let mut target = ""
+    while at + _BLOCK <= data.len() do
+        if data[at] == 0_u8 and data[at..at + _BLOCK].all(b => b == 0_u8) then break
+        let stored = try _number_at(data, at + 148, 8)
+        let mut sum = 0
+        for i in 0.._BLOCK do sum += if i >= 148 and i < 156 then 32 else data[at + i] as int
+        if sum != stored then return Err("the archive is damaged")
+        let size = try _number_at(data, at + 124, 12)
+        let kind = _text_at(data, at + 156, 1)
+        let start = at + _BLOCK
+        if size < 0 or start + size > data.len() then return Err("the archive ends too early")
+        at = start + (size + _BLOCK - 1) / _BLOCK * _BLOCK
+        let content = data[start..start + size].to_vec()
+        match kind do
+            case "x" then
+                let mut rest = str.from_utf8_lossy(content)
+                while rest != "" do
+                    let (length, _) = try rest.split_once(" ").ok_or("the archive is damaged")
+                    let n = try length.parse(int)
+                    if n <= length.len() or n > rest.len() then return Err("the archive is damaged")
+                    let (key, value) = rest[length.len() + 1..n - 1]
+                        .split_once("=")
+                        .unwrap_or(("", ""))
+                    if key == "path" then name = value
+                    if key == "linkpath" then target = value
+                    rest = rest[n..]
+                continue
+            case "L" | "K" then # long names as written by GNU tar
+                let text = str.from_utf8_lossy(content).trim_end("\0")
+                if kind == "L" then name = text else target = text
+                continue
+            case "0" | "" | "7" | "5" | "2" then
+                let prefix = if _text_at(data, start - _BLOCK + 257, 6) == "ustar" then
+                    _text_at(data, start - _BLOCK + 345, 155)
+                else
+                    ""
+                let short = _text_at(data, start - _BLOCK, 100)
+                let path = if name != "" then
+                    name
+                else if prefix != "" then
+                    f"{prefix}/{short}"
+                else
+                    short
+                let is_dir = kind == "5" or path.ends_with("/")
+                out.push(Entry{
+                    name: path.trim_end("/"),
+                    data: if is_dir or kind == "2" then [] else content,
+                    mode: try _number_at(data, start - _BLOCK + 100, 8),
+                    modified: try _number_at(data, start - _BLOCK + 136, 12),
+                    kind: if kind == "2" then
+                        EntryKind.Symlink
+                    else if is_dir then
+                        EntryKind.Dir
+                    else
+                        EntryKind.File,
+                    target: if target != "" then
+                        target
+                    else
+                        _text_at(data, start - _BLOCK + 157, 100),
+                })
+            case _ then () # devices and the like, or information about the whole archive
+        name = ""
+        target = ""
+    return Ok(out)
+
+## Does a path stay inside of the directory that it is relative to?
+fn is_safe(path: str) -> bool
+    if path == ""
+            or path.starts_with("/")
+            or path.contains("\\")
+            or path.contains("\0")
+            or path[1..].starts_with(":") then
+        return false
+    return not path.split("/").contains("..")
+
+## Writes the files of an archive to a directory. `strip` removes that many
+## directories from the beginning of each name. Archives that try to write
+## outside of the directory are refused, before anything is written.
+fn extract(data: Vec(uint8), dir: str, strip: int = 0) -> Vec(str)!str
+    let mut files: Vec((str, Entry)) = []
+    let mut links: Vec(str) = []
+    for e in try unpack(data) do
+        let name = e.name.split("/").filter(p => p != "" and p != ".").skip(strip).join("/")
+        if name == "" then continue
+        if not is_safe(e.name) then
+            return Err(f"the archive contains a file outside of its directory: `{e.name}`")
+        if links.any(l => name.starts_with(l + "/")) then
+            return Err(f"the archive writes through a link: `{e.name}`")
+        if e.kind == EntryKind.Symlink then
+            let from = name.split("/").len() - 1
+            if e.target.starts_with("/") or _climbs(e.target, from) then
+                return Err(
+                    f"the archive contains a link that leads outside of its directory: `{e.name}`",
+                )
+            links.push(name)
+        files.push((name, e))
+    for (name, e) in files do
+        let path = io.join(dir, name)
+        try io.create_dir_all(io.Path.new(path).parent().text)
+        match e.kind do
+            case EntryKind.Dir then try io.create_dir_all(path)
+            case EntryKind.Symlink then
+                if io.is_symlink(path) then try io.remove_file(path)
+                try io.symlink(e.target, path)
+            case EntryKind.File then
+                if io.is_symlink(path) then try io.remove_file(path)
+                try io.write_file(path, e.data)
+                if e.mode & 0o111 != 0 then try io.set_mode(path, 0o755)
+    return Ok(files.map(f => f.0))
+
+## Does a relative path leave a directory that is `depth` levels deep?
+fn _climbs(path: str, depth: int) -> bool
+    let mut level = depth
+    for part in path.split("/") do
+        if part == ".." then level -= 1 else if part != "" and part != "." then level += 1
+        if level < 0 then return true
+    return false

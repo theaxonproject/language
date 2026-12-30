@@ -1,0 +1,180 @@
+## The documentation of modules as a web site, for `axbuild doc`.
+use axstd.axon.ast
+use axstd.axon.ast.{ Kind }
+use axstd.axon.complete
+use axstd.axon.docs
+use axstd.axon.docs.{ Entry }
+use axstd.axon.types.{ Module }
+use axstd.html
+use axstd.io
+use axstd.json
+use axstd.markdown
+
+## A module, and the name that programs use for it.
+struct Topic
+    name: str
+    module: Module
+
+struct _Site
+    title: str
+    topics: Vec(Topic)
+    ## Where types are described: "json.html#Json".
+    places: Map(str, str) = {}
+
+const _STYLE = """:root { --text: #1f2328; --soft: #59636e; --line: #d8dee4; --back: #fff; --raised: #f6f8fa; --link: #0757c4;
+  --keyword: #a626a4; --string: #3a7d2c; --number: #9a5b00; --comment: #6a737d; --type: #0b6e8f; }
+@media (prefers-color-scheme: dark) { :root { --text: #e6edf3; --soft: #9198a1; --line: #30363d; --back: #0d1117; --raised: #161b22;
+  --link: #6cb0ff; --keyword: #e198ef; --string: #92d17f; --number: #e8b266; --comment: #8b949e; --type: #6fc8e4; } }
+* { box-sizing: border-box; }
+body { margin: 0; color: var(--text); background: var(--back); font: 16px/1.6 system-ui, sans-serif; }
+a { color: var(--link); text-decoration: none; } a:hover { text-decoration: underline; }
+nav { position: fixed; inset: 0 auto 0 0; width: 16rem; overflow: auto; padding: 1.2rem; border-right: 1px solid var(--line); background: var(--raised); }
+nav h2 { margin: 0 0 .8rem; font-size: 1.1rem; } nav h2 a { color: inherit; }
+nav ul { list-style: none; margin: 0 0 1rem; padding: 0; } nav li { margin: .1rem 0; } nav .here { font-weight: 600; }
+nav input { width: 100%; padding: .4rem .6rem; margin-bottom: .8rem; font: inherit; color: inherit; background: var(--back); border: 1px solid var(--line); border-radius: 6px; }
+main { margin-left: 16rem; padding: 1.5rem 2.5rem 6rem; max-width: 62rem; }
+h1 { margin: 0 0 1rem; font-size: 1.8rem; } h2 { margin: 2.4rem 0 .8rem; padding-bottom: .3rem; border-bottom: 1px solid var(--line); font-size: 1.3rem; }
+code, pre { font: .88em/1.55 ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+p code, li code, td code { padding: .1em .35em; border-radius: 4px; background: var(--raised); }
+pre { padding: .8rem 1rem; overflow: auto; border-radius: 6px; background: var(--raised); }
+.entry { margin: 1.6rem 0; scroll-margin-top: 1rem; } .entry > pre { margin: 0; border-left: 3px solid var(--link); }
+.entry > div { margin: .4rem 0 0 1.2rem; } .members { padding-left: 1.2rem; border-left: 1px solid var(--line); } .members .entry > pre { border-color: var(--line); }
+table { border-collapse: collapse; } th, td { padding: .35rem .8rem; border: 1px solid var(--line); text-align: left; vertical-align: top; }
+.list td { border-width: 0 0 1px; } .list td p { margin: 0; } blockquote { margin-left: 0; padding-left: 1rem; color: var(--soft); border-left: 3px solid var(--line); }
+.k { color: var(--keyword); } .s { color: var(--string); } .n { color: var(--number); } .c { color: var(--comment); } .t { color: var(--type); }
+@media (max-width: 50rem) { nav { position: static; width: auto; } main { margin: 0; padding: 1rem; } }
+"""
+
+const _SCRIPT = """const box = document.querySelector('nav input'), found = document.querySelector('#found'), all = document.querySelector('#all');
+box.addEventListener('input', () => {
+  const words = box.value.toLowerCase().split(/\\s+/).filter(Boolean);
+  all.hidden = words.length > 0;
+  const hits = words.length ? INDEX.filter(e => words.every(w => e[0].toLowerCase().includes(w))) : [];
+  hits.sort((a, b) => a[0].length - b[0].length);
+  found.replaceChildren(...hits.slice(0, 50).map(e => {
+    const item = document.createElement('li'), link = document.createElement('a');
+    link.textContent = e[0]; link.href = e[1]; item.append(link); return item;
+  }));
+});
+"""
+
+## Writes the pages to a directory: one for each module, and `index.html` with
+## `about`, a text in Markdown, and the list of modules.
+fn write(title: str, about: str, topics: Vec(Topic), dir: str) -> void!str
+    let mut site = _Site{ title: title, topics: topics }
+    let mut index: Vec(any) = []
+    for t in topics do
+        let page = _file(t.name)
+        index.push([t.name, page])
+        for e in docs.entries(t.module) do
+            if e.kind != Kind.Fn and not site.places.contains_key(e.name) then
+                site.places[e.name] = f"{page}#{e.name}"
+            index.push([f"{t.name}.{e.name}", f"{page}#{e.name}"])
+            for m in e.members do
+                index.push([f"{t.name}.{e.name}.{m.name}", f"{page}#{e.name}.{m.name}"])
+    try io.create_dir_all(dir)
+    try io.write_file(io.join(dir, "style.css"), _STYLE)
+    # the index is part of a script, as browsers do not let pages read files
+    try io.write_file(
+        io.join(dir, "search.js"), f"const INDEX = {json.stringify(index)};\n" + _SCRIPT,
+    )
+    let rows = topics.map(t =>
+        f"<tr><td><a href=\"{_file(t.name)}\"><code>{t.name}</code></a></td><td>{markdown.line_to_html(_summary(docs.module_doc(t.module.text)))}</td></tr>\n")
+    let content = f"{markdown.to_html(about, highlight_block)}<h2>Modules</h2>\n<table class=\"list\">\n{rows.join("")}</table>\n"
+    try io.write_file(io.join(dir, "index.html"), site.page(title, "", content))
+    for t in topics do try io.write_file(io.join(dir, _file(t.name)), site.module_page(t))
+    return Ok(())
+
+fn _file(name: str) -> str = f"{if name == "index" then "index_" else name}.html"
+
+## The first sentence.
+fn _summary(doc: str) -> str
+    let text = doc.split("\n\n")[0].replace("\n", " ")
+    return match text.find(". ") do
+        case Some(at) then text[0..=at]
+        case None then text
+
+impl _Site
+    fn page(self, title: str, current: str, content: str) -> str
+        let links = self.topics.map(t =>
+            f"<li{if t.name == current then " class=\"here\"" else ""}><a href=\"{_file(t.name)}\">{t.name}</a></li>\n")
+        return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{html.escape(title)}</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<nav>
+<h2><a href="index.html">{html.escape(self.title)}</a></h2>
+<input type="search" placeholder="Search" aria-label="Search">
+<ul id="found"></ul>
+<ul id="all">
+{links.join("")}</ul>
+</nav>
+<main>
+{content}</main>
+<script src="search.js"></script>
+</body>
+</html>
+"""
+
+    fn module_page(self, t: Topic) -> str
+        let mut out = f"<h1>{html.escape(t.name)}</h1>\n{markdown.to_html(docs.module_doc(t.module.text), highlight_block)}"
+        let entries = docs.entries(t.module)
+        for (title, kinds) in [
+            ("Types", [Kind.Struct, Kind.Enum, Kind.Trait, Kind.Alias, Kind.Impl]),
+            ("Functions", [Kind.Fn]),
+            ("Values", [Kind.Const, Kind.Let]),
+        ] do
+            let mine = entries.filter(e => kinds.contains(e.kind))
+            if mine.is_empty() then continue
+            out += f"<h2>{title}</h2>\n"
+            for e in mine do out += self.entry(t.module, e, e.name)
+        return self.page(f"{t.name} – {self.title}", t.name, out)
+
+    fn entry(self, m: Module, e: Entry, id: str) -> str
+        let mut out = f"<section class=\"entry\" id=\"{html.escape(id)}\">\n<pre><code>{highlight(e.signature, self.places)}</code></pre>\n"
+        if e.doc != "" then out += f"<div>{markdown.to_html(e.doc, highlight_block)}</div>\n"
+        if not e.members.is_empty() then
+            let inner = e.members.map(member => self.entry(m, member, f"{id}.{member.name}"))
+            out += f"<div class=\"members\">\n{inner.join("")}</div>\n"
+        return out + "</section>\n"
+
+## The HTML of a program, in which the parts have classes for colors: "k" for
+## keywords, "s" for texts, "n" for numbers, "c" for comments, and "t" for
+## types. `places` has the addresses of types that can be linked.
+fn highlight(code: str, places: Map(str, str) = {}) -> str
+    let mut out = ""
+    let mut at = 0
+    for (kind, start, end) in ast.tokenize(code, comments: true).0 do
+        if end <= start or start < at then continue
+        let text = code[start..end]
+        let class = match kind do
+            case "comment" then "c"
+            case "str" | "fstr" then "s"
+            case "int" | "float" then "n"
+            case "name" if text[0..1].is_upper() or _BUILTIN.contains(text) then "t"
+            case _ if complete.KEYWORDS.contains(text) then "k"
+            case _ then ""
+        out += html.escape(code[at..start])
+        let escaped = html.escape(text)
+        out += if kind == "name" and places.contains_key(text) then
+            f"<a class=\"t\" href=\"{places[text]}\">{escaped}</a>"
+        else if class == "" then
+            escaped
+        else
+            f"<span class=\"{class}\">{escaped}</span>"
+        at = end
+    return out + html.escape(code[at..])
+
+const _BUILTIN = [
+    "int", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16", "uint32", "uint64",
+    "float", "float32", "float64", "bool", "str", "void", "any",
+]
+
+## A block of code in Markdown, which is AXON unless it says something else.
+fn highlight_block(code: str, language: str) -> str
+    return if ["", "axon", "ax"].contains(language) then highlight(code) else html.escape(code)

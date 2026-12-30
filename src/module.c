@@ -1053,18 +1053,22 @@ static char *try_path(const char *dir, const char *file) {
 }
 
 /* Looks next to the importing file, then in the project's `src` directory,
- * then among the packages the project depends on. */
+ * then among the packages the project depends on: those that `axpkg vendor`
+ * has copied into the project, or those that `axpkg install` has unpacked. */
 static char *find_local(const char *from, const char *file) {
     char *dir = dir_name(from), *found = try_path(dir, file);
     char *base = dir[0] == '/' || strchr(dir, ':') ? xstrdup(dir) : path_join(".", dir);
     free(dir);
     const char *slash = strchr(file, '/');
     for (int depth = 0; !found && depth < 32; depth++) {
-        SB b = {0};
-        if (slash) sb_printf(&b, ".axon/packages/%.*s/src/%s", (int)(slash - file), file, slash + 1);
-        else sb_printf(&b, ".axon/packages/%.*s/src/lib.ax", (int)(strlen(file) - 3), file);
-        found = try_path(base, sb_cstr(&b));
-        sb_free(&b);
+        static const char *const places[] = {"vendor", ".axon/packages"};
+        for (int i = 0; i < 2 && !found; i++) {
+            SB b = {0};
+            if (slash) sb_printf(&b, "%s/%.*s/src/%s", places[i], (int)(slash - file), file, slash + 1);
+            else sb_printf(&b, "%s/%.*s/src/lib.ax", places[i], (int)(strlen(file) - 3), file);
+            found = try_path(base, sb_cstr(&b));
+            sb_free(&b);
+        }
         if (!found) {
             char *manifest = try_path(base, "axon.toml");
             if (manifest) {

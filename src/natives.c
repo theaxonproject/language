@@ -510,6 +510,15 @@ N(str_split_once) {
     RETURN(v_some(pair_of(v_str(str_slice(s, 0, at)), v_str(str_slice(s, at + SLEN(sep), SLEN(s))))));
 }
 
+N(str_rsplit_once) {
+    UNUSED;
+    Str *s = args[0].s, *sep = args[1].s;
+    int64_t at = SLEN(sep) ? SLEN(s) - SLEN(sep) : -1;
+    while (at >= 0 && memcmp(s->data + at, sep->data, (size_t)SLEN(sep)) != 0) at--;
+    if (at < 0) RETURN(v_none());
+    RETURN(v_some(pair_of(v_str(str_slice(s, 0, at)), v_str(str_slice(s, at + SLEN(sep), SLEN(s))))));
+}
+
 N(str_lines) {
     UNUSED;
     Str *s = args[0].s;
@@ -1842,6 +1851,7 @@ static const NativeDef defs[] = {
     {"core.str.count", str_count},
     {"core.str.split", str_split},
     {"core.str.split_once", str_split_once},
+    {"core.str.rsplit_once", str_rsplit_once},
     {"core.str.lines", str_lines},
     {"core.str.replace", str_replace},
     {"core.str.repeat", str_repeat},
@@ -2035,5 +2045,6 @@ void natives_init(void) {
     natives_net_init();
     natives_ast_init();
     natives_regex_init();
+    natives_gzip_init();
     natives_ffi_init();
 }

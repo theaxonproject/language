@@ -1,0 +1,264 @@
+## axbuild - builds, runs, and tests projects.
+use axstd.axon.bundle
+use axstd.axon.check
+use axstd.axon.driver
+use axstd.axon.modules
+use axstd.axon.packages
+use axstd.axon.pages
+use axstd.axon.pages.{ Topic }
+use axstd.axon.project
+use axstd.axon.project.{ Project }
+use axstd.axon.types.{ Module }
+use axstd.cli
+use axstd.io
+use axstd.process
+use axstd.process.{ Command }
+use axstd.runtime
+
+const _RELEASE = "Use the settings of [profile.release]"
+
+fn _app() -> cli.App
+    return cli.App.new(
+        name: "axbuild",
+        version: runtime.version(),
+        about: "Builds, runs, and tests projects, which are directories with an axon.toml.",
+    )
+        .command(
+            cli.App.new("new", about: "Make a directory with a new project")
+                .arg("path", help: "The directory; its name is that of the project")
+                .option("name", help: "The name of the package, such as zoe/colors", default: "")
+                .flag("lib", help: "Make a library instead of a program"),
+        )
+        .command(
+            cli.App.new("init", about: "Make a new project in this directory")
+                .option("name", help: "The name of the package, such as zoe/colors", default: "")
+                .flag("lib", help: "Make a library instead of a program"),
+        )
+        .command(cli.App.new("check", about: "Look for mistakes in all files"))
+        .command(cli.App.new("build", about: "Make an executable in target/")
+            .flag("release", help: _RELEASE))
+        .command(
+            cli.App.new("run", about: "Run the program")
+                .arg("args", help: "Arguments for the program", many: true, required: false)
+                .flag("release", help: _RELEASE),
+        )
+        .command(driver.test_options(cli.App.new("test", about: "Run the tests")))
+        .command(driver.test_options(cli.App.new("bench", about: "Run the benchmarks")))
+        .command(
+            cli.App.new("doc", about: "Make web pages from the comments that start with ##")
+                .option(
+                    "output", short: "o", help: "The directory for them (target/doc)", default: "",
+                )
+                .flag("std", help: "Describe the standard library instead of the project"),
+        )
+        .command(cli.App.new("fmt", about: "Format all files")
+            .flag("check", help: "Only tell whether files are formatted"))
+        .command(cli.App.new("lint", about: "Look for code that could be better")
+            .flag("fix", help: "Repair what can be repaired"))
+        .command(
+            cli.App.new("cross", about: "Make an executable for another system")
+                .option("target", help: "Such as aarch64-unknown-linux-gnu")
+                .flag("release", help: _RELEASE),
+        )
+        .command(
+            cli.App.new("install", about: "Build the program and make it a command")
+                .option(
+                    "root",
+                    help: "Where to put it: in bin/ of this directory (~/.axon)",
+                    default: "",
+                ),
+        )
+        .command(cli.App.new("clean", about: "Remove target/"))
+
+fn main() -> int
+    let (command, m) = _app().parse_or_exit().command.unwrap()
+    let result = match command do
+        case "new" then _new(m.value("path").unwrap(), m)
+        case "init" then _new(".", m)
+        case "doc" if m.flag("std") then _doc_std(m.value("output").unwrap())
+        case _ then Project.find().and_then(p => _in_project(p, command, m))
+    match result do
+        case Ok(status) then return status
+        case Err(message) then
+            eprintln(f"axbuild: {message}")
+            return 1
+
+fn _in_project(p: Project, command: str, mut m: cli.Matches) -> int!str
+    match command do
+        case "clean" then
+            if io.exists(p.file("target")) then try io.remove_all(p.file("target"))
+            return Ok(0)
+        case "fmt" then return _tool("axfmt", p, if m.flag("check") then ["--check"] else [])
+        case _ then ()
+    for table in p.unknown() do
+        eprintln(cli.style("warning", "yellow"), f"{p.file("axon.toml")}: {table} has no effect")
+    for r in try packages.install(p) do eprintln(f"installed {r}")
+    match command do
+        case "check" then return Ok(_check(p))
+        case "run" then return _run(p, m.values("args"), m.flag("release"))
+        case "build" then return Ok(if (try _build(p, m.flag("release"), "")) is none then 1 else 0)
+        case "cross" then
+            return Ok(
+                if (try _build(p, m.flag("release"), m.value("target").unwrap())) is none then
+                    1
+                else
+                    0,
+            )
+        case "test" then return Ok(driver.test("axbuild", m, _sources(p), p.root))
+        case "bench" then
+            m.flags["bench"] = 1
+            return Ok(driver.test("axbuild", m, _sources(p), p.root))
+        case "lint" then return _tool("axlint", p, if m.flag("fix") then ["--fix"] else [])
+        case "doc" then return _doc(p, m.value("output").unwrap())
+        case _ then return _install(p, m.value("root").unwrap())
+
+## The files and directories with the source code of a project.
+fn _sources(p: Project) -> Vec(str) = [p.root]
+
+## Runs one of the other tools for the whole project.
+fn _tool(name: str, p: Project, options: Vec(str)) -> int!str
+    let command = Command.new(runtime.executable()).arg(name).args(options).args(_sources(p))
+    return Ok(try command.run())
+
+fn _check(p: Project) -> int
+    let files = project.source_files(_sources(p)).unwrap()
+    if files.is_empty() then
+        eprintln("axbuild: the project has no files")
+        return 1
+    let report = check.check_files(files)
+    eprint(report.render(cli.has_colors(2)))
+    if not report.is_ok() then return 1
+    println(f"no mistakes in {files.len()} {if files.len() == 1 then "file" else "files"}")
+    return 0
+
+fn _main(p: Project) -> str!str =
+    p.main().ok_or("the project is a library: there is no src/main.ax to run")
+
+fn _wraps(p: Project, release: bool) -> bool =
+    not p.profile(if release then "release" else "debug", "overflow_checks", not release)
+
+fn _run(p: Project, args: Vec(str), release: bool) -> int!str
+    let path = try _main(p)
+    match driver.checked(path) do
+        case Some(report) then report.apply()
+        case None then return Ok(1)
+    runtime.set_wrapping(_wraps(p, release))
+    runtime.exec(path, args)
+    return Ok(0)
+
+## Makes the executable and returns its path, or none if there are mistakes.
+fn _build(p: Project, release: bool, target: str) -> str?!str
+    if p.main() is none and p.library() is not none then
+        # there is nothing to run, but the code can be checked
+        return Ok(if _check(p) == 0 then Some("") else none)
+    let path = try _main(p)
+    let interpreter = try bundle.interpreter_for(target)
+    let report = match driver.checked(path) do
+        case Some(report) then report
+        case None then return Ok(none)
+    let dir = if target == "" then "target" else f"target/{target}"
+    let name = bundle.executable_name(p.name(), if target == "" then runtime.target() else target)
+    let output = p.file(f"{dir}/{if release then "release" else "debug"}/{name}")
+    let size = try bundle.write(report, output, _wraps(p, release), interpreter)
+    println(f"built {output} ({bundle.size_text(size)})")
+    return Ok(Some(output))
+
+fn _install(p: Project, root: str) -> int!str
+    try _main(p)
+    let built = match try _build(p, true, "") do
+        case Some(path) then path
+        case None then return Ok(1)
+    let dir = io.join(if root == "" then project.axon_dir() else root, "bin")
+    let output = io.join(dir, io.Path.new(built).file_name())
+    try io.create_dir_all(dir)
+    try io.copy(built, output + ".new")
+    try io.set_mode(output + ".new", 0o755)
+    try io.rename(output + ".new", output)
+    println(f"installed {output}")
+    let separator = if runtime.target().contains("windows") then ";" else ":"
+    if not process.env("PATH").unwrap_or("").split(separator).contains(dir) then
+        println(f"add {dir} to the environment variable PATH to use it everywhere")
+    return Ok(0)
+
+# ---------------------------------------------------------------- documentation
+
+fn _doc(p: Project, output: str) -> int!str
+    let mut topics: Vec(Topic) = []
+    let files = (try project.source_files([p.file("src")])).filter(f => not f.ends_with("_test.ax"))
+    let report = check.check_files(files)
+    if not report.is_ok() then
+        eprint(report.render(cli.has_colors(2)))
+        return Ok(1)
+    for path in files do
+        let inner = path
+            .strip_prefix(p.file("src") + "/")
+            .unwrap_or(path)
+            .strip_suffix(".ax")
+            .unwrap()
+        let name = if inner == "lib" then
+            packages.module_name(p.full_name())
+        else
+            inner.replace("/", ".")
+        topics.push(Topic{ name: name, module: report.modules.find(m => m.path == path).unwrap() })
+    let readme = io
+        .read_file(p.file("README.md"))
+        .unwrap_or(f"# {p.full_name()}\n\n{p.description()}\n")
+    return _write_doc(
+        f"{p.full_name()} {p.version()}",
+        readme,
+        topics,
+        if output == "" then p.file("target/doc") else output,
+    )
+
+fn _doc_std(output: str) -> int!str
+    let mut topics: Vec(Topic) = []
+    for m in modules.whole_library() do
+        if not m.path.starts_with("axstd/axon/") then
+            topics.push(Topic{ name: _std_name(m), module: m })
+    let about = "# The standard library of AXON\n\nEverything in `core` is always there. The other modules have to be imported:\n\n    use axstd.json\n\n    fn main()\n        println(json.stringify({ \"answer\": 42 }))\n"
+    return _write_doc(
+        f"AXON {runtime.version()}", about, topics, if output == "" then "target/doc" else output,
+    )
+
+fn _std_name(m: Module) -> str =
+    m.path.strip_prefix("axstd/").unwrap().strip_suffix(".ax").unwrap().replace("/", ".")
+
+fn _write_doc(title: str, about: str, topics: Vec(Topic), dir: str) -> int!str
+    try pages.write(title, about, topics.sort_by_key(t => t.name), dir)
+    println(f"written to {io.join(dir, "index.html")}")
+    return Ok(0)
+
+# ---------------------------------------------------------------- new projects
+
+fn _new(path: str, m: cli.Matches) -> int!str
+    let is_lib = m.flag("lib")
+    let dir = if path == "." then try io.real_path(".") else path
+    let name = match m.value("name").unwrap() do
+        case "" then io.Path.new(dir).file_name()
+        case name then name
+    if not project.is_package_name(name) then
+        return Err(
+            f"`{name}` is not a name for a package; choose one with `--name`, such as zoe/colors",
+        )
+    if path == "." then
+        if io.exists("axon.toml") then return Err("there is an axon.toml already")
+    else if io.exists(path) then
+        return Err(f"{path} exists already")
+    let module = packages.module_name(name)
+    let files = {
+        "axon.toml": f"[package]\nname = \"{name}\"\nversion = \"0.1.0\"\ndescription = \"\"\nlicense = \"MIT\"\n\n[dependencies]\n",
+        ".gitignore": "/target/\n/.axon/\n",
+    }.merge(if is_lib then {
+        "src/lib.ax": f"## What `use {module}` offers.\n\n## The sum of two numbers.\nfn add(a: int, b: int) -> int = a + b\n",
+        "src/lib_test.ax": "use lib.{ add }\n\n@test\nfn adds_numbers()\n    assert_eq(add(2, 3), 5)\n\n@test\nfn adds_negative_numbers()\n    assert_eq(add(2, -3), -1)\n",
+    } else {
+        "src/main.ax": "## Says hello to everyone who is named on the command line.\n\nfn greeting(name: str) -> str = f\"Hello, {name}\"\n\nfn main(args: Vec(str))\n    for name in if args.is_empty() then [\"World\"] else args do\n        println(greeting(name))\n",
+        "src/main_test.ax": "use main.{ greeting }\n\n@test\nfn greets_by_name()\n    assert_eq(greeting(\"Zoe\"), \"Hello, Zoe\")\n\n@test\nfn greets_the_world()\n    assert_eq(greeting(\"World\"), \"Hello, World\")\n",
+    })
+    for (file, text) in files do
+        let place = io.join(path, file)
+        if io.exists(place) then continue # keep what is there with `init`
+        try io.create_dir_all(io.Path.new(place).parent().text)
+        try io.write_file(place, text)
+    println(f"made the {if is_lib then "library" else "program"} {name}{if path == "." then "" else f" in {path}"}")
+    return Ok(0)

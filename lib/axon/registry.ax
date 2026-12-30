@@ -1,0 +1,400 @@
+## Registries for packages: the client that `axpkg` uses, and a server.
+##
+## A registry speaks HTTP and JSON; docs/spec/toolchain-contract.md describes
+## it. `axpkg serve` runs one with the packages in a directory.
+use axstd.axon.project
+use axstd.axon.project.{ axon_dir, Project }
+use axstd.crypto
+use axstd.ed25519
+use axstd.gzip
+use axstd.http.{ HttpClient, Request, Response, Router }
+use axstd.io
+use axstd.json
+use axstd.process
+use axstd.semver.{ Version }
+use axstd.sync.{ Mutex }
+use axstd.tar
+use axstd.time
+use axstd.toml
+use axstd.url
+
+## The registry that is used unless `AXON_REGISTRY` or the file `config.toml` in
+## the directory `~/.axon` names another one.
+const DEFAULT_URL = "https://m5rcel.neocities.org/axon/api/v1"
+
+## No package is larger than this many bytes, packed and unpacked.
+const MAX_PACKED = 32 * 1024 * 1024
+const _MAX_UNPACKED = 256 * 1024 * 1024
+
+fn default_url() -> str
+    if let Some(url) = process.env("AXON_REGISTRY") then return url.trim_end("/")
+    let config = io.read_file(io.join(axon_dir(), "config.toml")).unwrap_or("")
+    let found = toml.parse(config).ok().and_then(c => c.get("registry")).and_then(r => r.get("url"))
+    return found.unwrap_or(DEFAULT_URL).trim_end("/")
+
+## Unpacks the compression of a package.
+fn unpacked(archive: Vec(uint8)) -> Vec(uint8)!str = gzip.decompress(archive, limit: _MAX_UNPACKED)
+
+## What the author of a package signs.
+fn signed_text(name: str, version: str, sha256: str) -> str =
+    f"axon package\n{name}\n{version}\n{sha256}\n"
+
+fn is_signed(name: str, version: str, sha256: str, signature: str, key: str) -> bool
+    return match (crypto.hex_decode(signature), crypto.hex_decode(key)) do
+        case (Ok(s), Ok(k)) then ed25519.verify(signed_text(name, version, sha256), s, k)
+        case _ then false
+
+# ---------------------------------------------------------------- the client
+
+@shared
+struct Client
+    url: str
+    offline: bool
+    http: HttpClient
+    ## What the registry has said about packages.
+    packages: Map(str, any) = {}
+
+impl Client
+    ## A client for the registry at an address, or for the usual one.
+    fn new(url: str = "", offline: bool = false) -> Client
+        return Client{
+            url: if url == "" then default_url() else url.trim_end("/"),
+            offline: offline,
+            http: HttpClient.new(),
+        }
+
+    fn _send(self, req: Request) -> Response!str
+        if self.offline then return Err("this needs a connection to the registry")
+        let response = try self.http.send(req) catch e then
+            return Err(f"cannot reach the registry {self.url}: {e.message}\n(AXON_REGISTRY can name another one; dependencies can also come from git or from a directory)")
+        if response.is_success() then return Ok(response)
+        let message = response
+            .json()
+            .ok()
+            .and_then(v => if type_of(v) == Map then v.get("error") else none)
+        return Err(
+            message.unwrap_or_else(() => f"the registry {self.url} answered {response.status} {response.status.reason()}"),
+        )
+
+    fn _get(self, path: str) -> any!str
+        let response = try self._send(Request.new("GET", self.url + path))
+        return response.json().map_err(_ => f"{self.url} is not a registry: its answer is not JSON")
+
+    ## Everything about a package, with all its releases.
+    fn package(mut self, name: str) -> Map(str, any)!str
+        if let Some(found) = self.packages.get(name) then return Ok(found)
+        if not project.is_package_name(name) or not name.contains("/") then
+            return Err(f"`{name}` is not the name of a package in a registry; it should look like \"author/name\"")
+        # keep the answers to be able to work without the registry
+        let kept = io.join(
+            axon_dir(), f"cache/index/{crypto.sha256_hex(self.url)[0..16]}/{name}.json",
+        )
+        if self.offline then
+            let text = try io.read_file(kept).map_err(_ =>
+                f"{name} has not been used before, so it needs a connection to the registry")
+            return json.parse(text)
+        let found = try self._get("/packages/" + name)
+        if type_of(found) != Map or not found.contains_key("releases") then
+            return Err(f"{self.url} is not a registry")
+        self.packages[name] = found
+        try io.create_dir_all(io.Path.new(kept).parent().text)
+        try io.write_file_atomic(kept, json.stringify(found))
+        return Ok(found)
+
+    fn download(self, name: str, version: str) -> Vec(uint8)!str =
+        Ok(
+            (
+                try self._send(Request.new(
+                    "GET", f"{self.url}/packages/{name}/{version}/download",
+                ))
+            ).bytes,
+        )
+
+    fn search(self, query: str) -> Vec(any)!str =
+        Ok((try self._get("/search?" + url.build_query({ "q": query })))["results"])
+
+    ## Known problems of packages, each with the versions that have it.
+    fn advisories(self) -> Vec(any)!str = Ok((try self._get("/advisories"))["advisories"])
+
+    ## A request that proves who sends it.
+    fn _with_token(self, mut req: Request, token: str) -> Response!str
+        let token = if token == "" then self.token().unwrap_or("") else token
+        if token == "" then
+            return Err(f"you are not logged in to {self.url}; `axpkg login` does that")
+        let address = try url.Url.parse(self.url)
+        if address.scheme != "https"
+                and not ["localhost", "127.0.0.1", "::1"].contains(address.host) then
+            return Err(f"{self.url} does not use https, so others could read your token")
+        return self._send(req.header("Authorization", f"Bearer {token}"))
+
+    ## The name that belongs to a token.
+    fn user(self, token: str = "") -> str!str =
+        Ok((try (try self._with_token(Request.new("GET", self.url + "/me"), token)).json())["user"])
+
+    fn publish(self, archive: Vec(uint8), signature: str, key: str) -> Map(str, any)!str
+        let req = Request.new("POST", self.url + "/packages/publish")
+            .header("Content-Type", "application/gzip")
+            .header("X-Axon-Signature", signature)
+            .header("X-Axon-Key", key)
+            .body(archive)
+        return (try self._with_token(req, "")).json()
+
+    ## Withdraws a version, or takes that back.
+    fn yank(self, name: str, version: str, undo: bool) -> void!str
+        let req = Request.new("POST", f"{self.url}/packages/{name}/{version}/yank")
+            .with_json({ "yanked": not undo })
+        try self._with_token(req, "")
+        return Ok(())
+
+    fn token(self) -> str?
+        if let Some(token) = process.env("AXON_REGISTRY_TOKEN") then return Some(token)
+        return _credentials().get(self.url)
+
+    ## Remembers a token, or forgets it if it is "".
+    fn set_token(self, token: str) -> void!str
+        let mut all = _credentials()
+        if token == "" then all.remove(self.url) else all[self.url] = token
+        return write_secret(_credentials_path(), toml.stringify(all))
+
+fn _credentials_path() -> str = io.join(axon_dir(), "credentials.toml")
+
+fn _credentials() -> Map(str, str) =
+    toml.parse(io.read_file(_credentials_path()).unwrap_or("")).unwrap_or({})
+
+## Writes a file that nobody else can read.
+fn write_secret(path: str, text: str) -> void!str
+    try io.create_dir_all(io.Path.new(path).parent().text)
+    try io.write_file(path + ".new", "")
+    try io.set_mode(path + ".new", 0o600)
+    try io.write_file(path + ".new", text)
+    try io.rename(path + ".new", path)
+    return Ok(())
+
+## The key for signing packages; it is made when it is needed for the first time.
+fn signing_key() -> ed25519.SigningKey!str
+    let path = io.join(axon_dir(), "signing.key")
+    if io.exists(path) then
+        let seed = crypto.hex_decode((try io.read_file(path)).trim()).unwrap_or([])
+        if seed.len() != 32 then return Err(f"{path} is damaged")
+        return Ok(ed25519.SigningKey.new(seed))
+    let key = ed25519.SigningKey.new()
+    try write_secret(path, crypto.hex_encode(key.seed) + "\n")
+    return Ok(key)
+
+# ---------------------------------------------------------------- the server
+
+# What is in the directory of a registry:
+#
+#     users.json                       {"zoe": {"token": "<its SHA-256>", "key": "<public key>"}}
+#     advisories.json                  [{"id", "package", "affected", "title", "severity"}]
+#     packages/zoe/colors/index.json   what the server tells about a package
+#     packages/zoe/colors/1.2.0.tar.gz
+
+@shared
+struct Server
+    dir: str
+    ## Held while something is written.
+    turn: Mutex(int)
+
+impl Server
+    fn new(dir: str) -> Server!str
+        try io.create_dir_all(io.join(dir, "packages"))
+        return Ok(Server{ dir: dir, turn: Mutex.new(0) })
+
+    fn _read(self, name: str, default: any) -> any
+        let path = io.join(self.dir, name)
+        if not io.exists(path) then return default
+        return json.parse(io.read_file(path).unwrap()).expect(path)
+
+    fn _write(self, name: str, value: any) -> void!str
+        try io.write_file_atomic(io.join(self.dir, name), json.stringify(value, 2) + "\n")
+        return Ok(())
+
+    ## Adds a user, or gives a new token to one. Only its checksum is stored, so
+    ## this is the only time to see it.
+    fn add_user(mut self, name: str, new_key: bool = false) -> str!str
+        if not project.is_package_name(name) or name.contains("/") then
+            return Err(f"`{name}` is not a name for a user")
+        self.turn.lock()
+        defer self.turn.unlock()
+        let token = crypto.random_token(32)
+        let mut users = self._read("users.json", {})
+        let old = users.get(name).unwrap_or({ "key": "" })
+        users[name] = {
+            "token": crypto.sha256_hex(token),
+            "key": if new_key then "" else old["key"],
+        }
+        try self._write("users.json", users)
+        return Ok(token)
+
+    fn _user(self, req: Request) -> str?
+        let token = try req.headers.get("Authorization").and_then(h => h.strip_prefix("Bearer "))
+        let sum = crypto.sha256_hex(token)
+        for (name, user) in self._read("users.json", {}) do
+            if crypto.constant_time_eq(user["token"], sum) then return Some(name)
+        return none
+
+    fn router(self) -> Router
+        return Router.new()
+            .get("/packages/:author/:name", r => self._package(_name(r)))
+            .get("/packages/:author/:name/:version", r =>
+                self._release(_name(r), r.param("version")))
+            .get("/packages/:author/:name/:version/download", r =>
+                self._download(_name(r), r.param("version")))
+            .post("/packages/publish", r => self._publish(r))
+            .post("/packages/:author/:name/:version/yank", r =>
+                self._yank(r, _name(r), r.param("version")))
+            .get("/search", r => self._search(r.query.get("q").unwrap_or("")))
+            .get("/advisories", _ => { "advisories": self._read("advisories.json", []) })
+            .get("/me", r => match self._user(r) do
+                case Some(name) then Response.json({ "user": name })
+                case None then _refuse(401, "the token is not valid"))
+            .fallback(r => _refuse(404, f"there is no {r.path}"))
+
+    fn _index(self, name: str) -> Map(str, any)?
+        if not project.is_package_name(name) then return none
+        return self._read(f"packages/{name}/index.json", none)
+
+    fn _package(self, name: str) -> any = match self._index(name) do
+        case Some(index) then Response.json(index)
+        case None then _refuse(404, f"there is no package {name}")
+
+    fn _release(self, name: str, version: str) -> any
+        let found = self
+            ._index(name)
+            .and_then(i => i["releases"].find(r => r["version"] == version))
+        return match found do
+            case Some(r) then Response.json({ "name": name }.merge(r))
+            case None then _refuse(404, f"there is no {name} {version}")
+
+    fn _download(self, name: str, version: str) -> Response
+        let found = self
+            ._index(name)
+            .and_then(i => i["releases"].find(r => r["version"] == version))
+        if found is none then return _refuse(404, f"there is no {name} {version}")
+        let data = io.read_bytes(io.join(self.dir, f"packages/{name}/{version}.tar.gz")).unwrap()
+        return Response.new(200).header("Content-Type", "application/gzip").body(data)
+
+    fn _search(self, query: str) -> any
+        let words = query.to_lower().split()
+        let mut found: Vec((int, str, any)) = []
+        let packages = io.join(self.dir, "packages")
+        for author in io.list_dir(packages).unwrap() do
+            for short in io.list_dir(io.join(packages, author)).unwrap_or([]) do
+                let index = match self._index(f"{author}/{short}") do
+                    case Some(index) then index
+                    case None then continue
+                # names count more than descriptions
+                let mut points = 1
+                for word in words do
+                    let mut mine = 0
+                    if short == word then mine += 100
+                    if index["name"].contains(word) then mine += 10
+                    if index["keywords"].any(k => f"{k}".to_lower() == word) then mine += 5
+                    if index["description"].to_lower().contains(word) then mine += 1
+                    points = if mine == 0 then 0 else points + mine
+                    if mine == 0 then break
+                if points > 0 then found.push((-points, index["name"], index))
+        let results = found.sort_by_key(f => (f.0, f.1)).take(50).map(f =>
+            { "name": f.1, "latest": f.2 ["latest"], "description": f.2 ["description"] })
+        return Response.json({ "results": results })
+
+    fn _publish(mut self, req: Request) -> Response
+        let user = match self._user(req) do
+            case Some(user) then user
+            case None then
+                return _refuse(401, "the token is not valid; `axpkg login` stores a new one")
+        self.turn.lock()
+        defer self.turn.unlock()
+        return match self._add(user, req) do
+            case Ok(response) then response
+            case Err(message) then _refuse(400, message)
+
+    fn _add(self, user: str, req: Request) -> Response!str
+        if req.bytes.len() > MAX_PACKED then return Ok(_refuse(413, "the package is too large"))
+        let files = try tar.unpack(try unpacked(req.bytes))
+        for f in files do
+            if not tar.is_safe(f.name) or f.kind == tar.EntryKind.Symlink then
+                return Err(f"the package must not contain `{f.name}`")
+        let manifest = try files
+            .find(f => f.name.split("/").len() == 2 and f.name.ends_with("/axon.toml"))
+            .ok_or("the package has no axon.toml")
+        let p = Project{ root: "", manifest: try toml.parse(try manifest.text()) }
+        if let Some(problem) = p.problems().first() then return Err(problem)
+        let (name, version) = (p.full_name(), p.version())
+        if not name.starts_with(user + "/") then
+            return Ok(_refuse(403, f"{user} can only publish packages called \"{user}/…\""))
+        let sum = crypto.sha256_hex(req.bytes)
+        let signature = req.headers.get("X-Axon-Signature").unwrap_or("")
+        let key = req.headers.get("X-Axon-Key").unwrap_or("").to_lower()
+        if not is_signed(name, version, sum, signature, key) then
+            return Err("the signature of the package is wrong")
+        # the first key of a user stays the only one, until the owner of the
+        # registry allows another one
+        let mut users = self._read("users.json", {})
+        if users[user]["key"] == "" then
+            users[user]["key"] = key
+            try self._write("users.json", users)
+        else if users[user]["key"] != key then
+            return Ok(_refuse(403, f"the packages of {user} are signed with another key"))
+        let mut index = self._index(name).unwrap_or({ "name": name, "releases": [] })
+        if index["releases"].any(r => r["version"] == version) then
+            return Ok(_refuse(
+                409, f"{name} {version} exists already, and releases cannot be changed",
+            ))
+        index["releases"].push({
+            "version": version,
+            "sha256": sum,
+            "signature": signature,
+            "signing_key": key,
+            "dependencies": p.dependencies(dev: false),
+            "axon": p.get("package.axon").unwrap_or("*"),
+            "size": req.bytes.len(),
+            "published_at": time.DateTime.now().format_iso8601(),
+            "yanked": false,
+        })
+        _summarize(mut ref index)
+        if version == index["latest"] then
+            for key in ["description", "license", "homepage", "repository"] do
+                index[key] = f"{p.get("package." + key).unwrap_or("")}"
+            index["keywords"] = p.get("package.keywords").unwrap_or([])
+        try io.create_dir_all(io.join(self.dir, f"packages/{name}"))
+        try io.write_file_atomic(io.join(self.dir, f"packages/{name}/{version}.tar.gz"), req.bytes)
+        try self._write(f"packages/{name}/index.json", index)
+        return Ok(Response.json({ "name": name, "version": version, "sha256": sum }, 201))
+
+    fn _yank(mut self, req: Request, name: str, version: str) -> Response
+        let user = match self._user(req) do
+            case Some(user) then user
+            case None then return _refuse(401, "the token is not valid")
+        if not name.starts_with(user + "/") then
+            return _refuse(403, f"{name} does not belong to {user}")
+        self.turn.lock()
+        defer self.turn.unlock()
+        let mut index = match self._index(name) do
+            case Some(index) if index["releases"].any(r => r["version"] == version) then index
+            case _ then return _refuse(404, f"there is no {name} {version}")
+        let yanked = req.json().map(v => v["yanked"] == true).unwrap_or(true)
+        for r in index["releases"] do
+            if r["version"] == version then r["yanked"] = yanked
+        _summarize(mut ref index)
+        self._write(f"packages/{name}/index.json", index).unwrap()
+        return Response.json({ "name": name, "version": version, "yanked": yanked })
+
+fn _name(r: Request) -> str = f"{r.param("author")}/{r.param("name")}"
+
+fn _refuse(status: int, message: str) -> Response = Response.json({ "error": message }, status)
+
+## Puts the versions in order, and finds the latest one.
+fn _summarize(index: mut ref Map(str, any))
+    let parsed = index["releases"].map(r => (Version.parse(r["version"]).unwrap(), r))
+    let ordered = parsed.sort_by((a, b) => a.0.compare(b.0))
+    index["releases"] = ordered.map(p => p.1)
+    index["versions"] = ordered.map(p => p.1 ["version"])
+    let usable = ordered.filter(p => not p.1 ["yanked"])
+    let latest = usable
+        .filter(p => not p.0.is_prerelease())
+        .last()
+        .or(usable.last())
+        .or(ordered.last())
+    index["latest"] = latest.unwrap().1 ["version"]

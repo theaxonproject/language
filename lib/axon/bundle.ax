@@ -7,7 +7,6 @@ use axstd.axon.check.{ Report }
 use axstd.axon.project
 use axstd.axon.types.{ Module }
 use axstd.io
-use axstd.process
 use axstd.runtime
 
 fn _number(out: mut ref Vec(uint8), n: int)
@@ -24,7 +23,9 @@ fn _file(out: mut ref Vec(uint8), path: str, data: any)
 ## The paths of the modules inside of the executable: relative to the closest
 ## directory that contains all of them.
 fn _inner_paths(modules: Vec(Module)) -> Vec(str)
-    let paths = modules.map(m => io.Path.new(io.real_path(m.path).unwrap_or(m.path)).components())
+    # links are kept as they are, because packages can be links to directories
+    let here = io.real_path(".").unwrap_or(".")
+    let paths = modules.map(m => io.Path.new(io.join(here, m.path)).normalize().components())
     let mut common = 0
     while paths.all(p => p.len() > common + 1 and p[common] == paths[0][common]) do common += 1
     return paths.map(p => p.skip(common).join("/"))
@@ -82,17 +83,11 @@ fn interpreter_for(target: str) -> str!str
     if not project.TARGETS.contains(target) then
         return Err(f"there is no target `{target}`; the targets are {project.TARGETS.join(", ")}")
     let path = io.join(
-        axon_dir(), executable_name(f"targets/{runtime.version()}/{target}/axon", target),
+        project.axon_dir(), executable_name(f"targets/{runtime.version()}/{target}/axon", target),
     )
     if not io.is_file(path) then
         return Err(f"the target `{target}` is not installed; `axup target add {target}` does that")
     return Ok(path)
-
-## The directory for everything that the tools install for a user.
-fn axon_dir() -> str
-    if let Some(dir) = process.env("AXON_DIR") then return dir
-    let home = process.env("HOME").or(process.env("USERPROFILE")).unwrap_or(".")
-    return io.join(home, ".axon")
 
 ## A number of bytes, for people.
 fn size_text(bytes: int) -> str

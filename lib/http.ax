@@ -611,9 +611,17 @@ impl HttpServer
         self.listener = Some(listener)
         return Ok(listener)
 
+    ## Reserves the address, so that clients can connect; they get answers as soon
+    ## as `serve` runs. This tells which port was chosen for an address like
+    ## "127.0.0.1:0", or that the address is not available.
+    fn listen(mut self) -> HttpServer!IoError
+        if self.listener is none then try self._listen()
+        return Ok(self)
+
     ## Answers requests until the server is stopped.
     fn serve(mut self) -> void!IoError
-        self._run(try self._listen())
+        try self.listen()
+        self._run(self.listener.unwrap())
         return Ok(())
 
     ## Answers requests in the background. Returns as soon as the server accepts

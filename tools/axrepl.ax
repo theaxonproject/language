@@ -1,11 +1,11 @@
 ## axrepl - reads statements, runs them, and shows their values.
 use axstd.axon.ast
 use axstd.axon.ast.{ Kind, Node }
-use axstd.axon.bundle.{ axon_dir }
 use axstd.axon.check
 use axstd.axon.check.{ Report, Session }
 use axstd.axon.complete
 use axstd.axon.docs
+use axstd.axon.project.{ axon_dir }
 use axstd.axon.types
 use axstd.axon.types.{ Decl, Module, Type }
 use axstd.cli

@@ -1,0 +1,627 @@
+## Dependencies of projects: choosing versions, `axon.lock`, and installing.
+##
+## Packages are unpacked to `.axon/packages/<name>/` in the directory of the
+## project, where `use name` finds them. There is one version of each package.
+use axstd.axon.project.{ axon_dir, Project }
+use axstd.axon.registry.{ Client, is_signed, unpacked }
+use axstd.crypto
+use axstd.gzip
+use axstd.io
+use axstd.process.{ Command }
+use axstd.semver.{ Requirement, Version }
+use axstd.tar
+use axstd.toml
+
+## Where a package comes from.
+enum Source
+    ## A registry, and which versions are wanted.
+    Registry(url: str, wanted: Requirement)
+    ## A git repository, and a tag, branch, or commit such as "tag:v1.0".
+    Git(url: str, reference: str)
+    ## A directory.
+    Path(dir: str)
+
+impl Source
+    ## Reads an entry of `[dependencies]`. `dir` is the directory of the project
+    ## with this entry, to which paths are relative.
+    fn read(name: str, entry: any, dir: str) -> Source!str
+        if type_of(entry) == str then
+            return Ok(Source.Registry(
+                "", try Requirement.parse(entry).map_err(e => f"{name}: {e}"),
+            ))
+        if type_of(entry).kind() != "Map" then
+            return Err(f"{name}: expected a version such as \"1.2\", or a table")
+        let known = ["version", "registry", "git", "tag", "branch", "rev", "path"]
+        for (key, value) in entry do
+            if not known.contains(key) then
+                return Err(
+                    f"{name}: there is no setting `{key}`; the settings are {known.join(", ")}",
+                )
+            if type_of(value) != str then return Err(f"{name}: `{key}` has to be a text")
+        if let Some(path) = entry.get("path") then
+            return Ok(Source.Path(io.Path.new(io.join(dir, path)).normalize().text))
+        if let Some(url) = entry.get("git") then
+            if url.starts_with("-") then return Err(f"{name}: `{url}` is not an address")
+            let references = ["tag", "branch", "rev"].filter(k => entry.contains_key(k))
+            if references.len() > 1 then
+                return Err(f"{name}: only one of `tag`, `branch`, and `rev` is possible")
+            return Ok(Source.Git(url, references.map(k => f"{k}:{entry[k]}").join("")))
+        let wanted = try Requirement.parse(entry.get("version").unwrap_or("*"))
+            .map_err(e => f"{name}: {e}")
+        return Ok(Source.Registry(entry.get("registry").unwrap_or(""), wanted))
+
+impl Source as Printable
+    fn print(self) -> str = match self do
+        case Source.Registry(_, wanted) then wanted.text
+        case Source.Git(url, "") then url
+        case Source.Git(url, reference) then f"{url} ({reference.replace(":", " ")})"
+        case Source.Path(dir) then dir
+
+## A certain version of a package.
+struct Release
+    name: str
+    version: Version
+    ## "registry+URL", "git+URL?REFERENCE#COMMIT", or "path+DIRECTORY".
+    source: str
+    ## "sha256:…" for packages from a registry.
+    checksum: str = ""
+    ## The public key that its signature was made with.
+    key: str = ""
+    dependencies: Map(str, any) = {}
+    signature: str = ""
+    ## Has the author withdrawn it? Then it is only used if it already is in
+    ## `axon.lock`.
+    is_yanked: bool = false
+
+impl Release
+    ## The name for `use`, and that of the directory.
+    fn module(self) -> str = module_name(self.name)
+
+    fn kind(self) -> str = self.source.split("+")[0]
+
+    ## What follows the kind of the source.
+    fn address(self) -> str = self.source.split_once("+").unwrap().1
+
+    ## Tells whether an installed package is this one.
+    fn _mark(self) -> str = f"{self.name} {self.version}\n{self.source}\n{self.checksum}\n"
+
+impl Release as Printable
+    fn print(self) -> str = f"{self.name} {self.version}"
+
+## The name of a package as it is written in programs: "zoe/my-colors" is
+## `my_colors`.
+fn module_name(name: str) -> str = name.split("/").last().unwrap().replace("-", "_").to_lower()
+
+# ---------------------------------------------------------------- finding releases
+
+## Looks up releases in registries, git repositories, and directories.
+struct Sources
+    client: Client
+    offline: bool = false
+    ## Registries other than the usual one.
+    others: Map(str, Client) = {}
+    known: Map(str, Vec(Release)) = {}
+
+impl Sources
+    fn new(offline: bool = false) -> Sources =
+        Sources{ client: Client.new("", offline), offline: offline }
+
+    fn registry(mut self, url: str) -> Client
+        if url == "" or url == self.client.url then return self.client
+        return self.others.get_or_insert(url, Client.new(url, self.offline))
+
+    ## All releases of a package that a source has to offer, the newest first.
+    fn releases(mut self, name: str, source: Source) -> Vec(Release)!str
+        let key = match source do
+            case Source.Registry(url, _) then f"{name} {url}"
+            case _ then f"{name} {source}"
+        if let Some(found) = self.known.get(key) then return Ok(found)
+        let found = match source do
+            case Source.Registry(url, _) then try self._from_registry(name, self.registry(url))
+            case Source.Git(url, reference) then
+                let commit = try git_commit(url, reference, self.offline)
+                [try self._from_git(name, url, reference, commit)]
+            case Source.Path(dir) then
+                let project = try Project.read(dir)
+                [try _of_project(name, project, f"path+{dir}")]
+        self.known[key] = found
+        return Ok(found)
+
+    fn _from_registry(self, name: str, client: Client) -> Vec(Release)!str
+        let mut out: Vec(Release) = []
+        for r in (try client.package(name))["releases"] do
+            out.push(Release{
+                name: name,
+                version: try Version.parse(r["version"]),
+                source: f"registry+{client.url}",
+                checksum: f"sha256:{r["sha256"]}",
+                key: r["signing_key"],
+                signature: r["signature"],
+                dependencies: r["dependencies"],
+                is_yanked: r["yanked"],
+            })
+        return Ok(out.sort_by((a, b) => b.version.compare(a.version)))
+
+    ## The release in a certain commit of a git repository.
+    fn _from_git(self, name: str, url: str, reference: str, commit: str) -> Release!str
+        let text = try _git(url, ["show", f"{commit}:axon.toml"], "the repository has no axon.toml")
+        let manifest = try toml.parse(text).map_err(e => f"{url}: axon.toml: {e}")
+        return _of_project(
+            name, Project{ root: "", manifest: manifest }, f"git+{url}?{reference}#{commit}",
+        )
+
+    ## The directory with the unpacked files of a release. It is made at `dir`,
+    ## except for packages that are directories already.
+    fn fetch(mut self, r: Release, dir: str) -> void!str
+        match r.kind() do
+            case "path" then
+                let target = try io.real_path(r.address())
+                if io.symlink(target, dir).is_ok() then return Ok(())
+                # not all systems allow links
+                for path in try io.walk(target) do
+                    let rest = path.strip_prefix(target).unwrap().trim_start("/\\")
+                    if rest != "axon.toml" and not rest.starts_with("src") or io.is_dir(path) then
+                        continue
+                    let copy = io.join(dir, rest)
+                    try io.create_dir_all(io.Path.new(copy).parent().text)
+                    try io.copy(path, copy)
+            case "git" then
+                let (rest, commit) = r.address().rsplit_once("#").unwrap()
+                let (url, _) = rest.rsplit_once("?").unwrap()
+                let temp = try io.TempDir.new()
+                defer temp.close()
+                try git_commit(url, f"rev:{commit}", self.offline)
+                try _git(
+                    url,
+                    ["archive", "--format=tar", "-o", temp.file("package.tar"), commit],
+                    "cannot read the commit",
+                )
+                try tar.extract(try io.read_bytes(temp.file("package.tar")), dir)
+            case _ then
+                try tar.extract(try unpacked(try self.archive(r)), dir, strip: 1)
+        return Ok(())
+
+    ## The archive of a release from a registry, after checking that it is what
+    ## the author has published.
+    fn archive(mut self, r: Release) -> Vec(uint8)!str
+        let sum = r.checksum.strip_prefix("sha256:").unwrap_or("")
+        let cached = io.join(axon_dir(), f"cache/{sum}.tar.gz")
+        if let Ok(data) = io.read_bytes(cached) then
+            if crypto.sha256_hex(data) == sum then return Ok(data)
+        if self.offline then return Err(f"{r} has not been downloaded yet")
+        let data = try self.registry(r.address()).download(r.name, r.version.to_string())
+        if crypto.sha256_hex(data) != sum then
+            return Err(f"{r}: the downloaded archive has another checksum than expected")
+        let mut signature = r.signature
+        if signature == "" then # not part of axon.lock
+            for found in try self._from_registry(r.name, self.registry(r.address())) do
+                if found.version == r.version then signature = found.signature
+        if not is_signed(r.name, r.version.to_string(), sum, signature, r.key) then
+            return Err(f"{r}: the signature is wrong")
+        try io.create_dir_all(io.Path.new(cached).parent().text)
+        try io.write_file_atomic(cached, data)
+        return Ok(data)
+
+fn _of_project(name: str, project: Project, source: str) -> Release!str
+    if project.full_name() != name then
+        return Err(f"{source.split_once("+").unwrap().1} contains the package {project.full_name()} instead of {name}")
+    return Ok(Release{
+        name: name,
+        version: try Version.parse(project.version()),
+        source: source,
+        dependencies: project.dependencies(dev: false),
+    })
+
+# Each repository is cloned once, without a working directory, and brought up
+# to date when something is missing.
+
+fn _git_dir(url: str) -> str = io.join(axon_dir(), f"git/{crypto.sha256_hex(url)[0..24]}")
+
+fn _git(url: str, args: Vec(str), problem: str) -> str!str
+    let result = try Command.new("git")
+        .args(["-C", _git_dir(url)].concat(args))
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .map_err(e => f"cannot run git: {e}")
+    if not result.success() then return Err(f"{url}: {problem}: {result.stderr.trim()}")
+    return Ok(result.stdout)
+
+## The commit that a reference such as "tag:v1.0" means now.
+fn git_commit(url: str, reference: str, offline: bool = false) -> str!str
+    let (kind, name) = reference.split_once(":").unwrap_or(("", ""))
+    let dir = _git_dir(url)
+    # commits never change, so there is no need to ask for them again
+    if kind == "rev" and io.is_dir(dir) then
+        if let Ok(commit) = _git(
+            url, ["rev-parse", "--verify", "--quiet", "--end-of-options", name + "^{commit}"], "",
+        ) then
+            return Ok(commit.trim())
+    if not offline then
+        if not io.is_dir(dir) then
+            try io.create_dir_all(dir)
+            if let Err(e) = _git(url, ["init", "--quiet", "--bare"], "cannot make a copy") then
+                try io.remove_all(dir)
+                return Err(e)
+        try _git(
+            url,
+            [
+                "fetch", "--quiet", "--force", "--prune", "--", url, "+HEAD:refs/default",
+                "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*",
+            ],
+            "cannot fetch the repository",
+        )
+    let ref_name = match kind do
+        case "tag" then f"refs/tags/{name}"
+        case "branch" then f"refs/heads/{name}"
+        case "rev" then name
+        case _ then "refs/default"
+    let what = if reference == "" then "nothing in it" else f"no {kind} `{name}`"
+    return Ok(
+        (try _git(
+            url,
+            ["rev-parse", "--verify", "--quiet", "--end-of-options", ref_name + "^{commit}"],
+            f"there is {what}",
+        )).trim(),
+    )
+
+# ---------------------------------------------------------------- choosing versions
+
+struct _Wanted
+    name: str
+    source: Source
+    ## Who wants it.
+    by: str
+
+## Chooses a version for each package so that all requirements are fulfilled.
+struct _Resolver
+    sources: Sources
+    ## Releases to prefer, from `axon.lock`.
+    locked: Map(str, Release)
+    ## Why it did not work out, and how many packages had been chosen then.
+    problem: str = ""
+    depth: int = -1
+    steps: int = 0
+    ## Who needed each of the chosen packages first.
+    reasons: Map(str, str) = {}
+
+impl _Resolver
+    fn _fail(mut self, depth: int, problem: str) -> Map(str, Release)?
+        # the attempt that came furthest explains it best
+        if depth > self.depth then
+            self.depth = depth
+            self.problem = problem
+        return none
+
+    fn solve(mut self, chosen: Map(str, Release), wanted: Vec(_Wanted)) -> Map(str, Release)?!str
+        if wanted.is_empty() then return Ok(Some(chosen))
+        self.steps += 1
+        if self.steps > 20000 then
+            return Err("the search for versions that fit together takes too long")
+        let w = wanted[0]
+        let rest = wanted.skip(1)
+        if let Some(r) = chosen.get(w.name) then
+            if _fits(r, w.source, self.sources.client.url) then return self.solve(chosen, rest)
+            return Ok(self._fail(
+                chosen.len(), f"{w.by} needs {w.name} {w.source}, but {self.reasons[w.name]}",
+            ))
+        if let Some(other) = chosen.values().find(r => r.module() == module_name(w.name)) then
+            return Ok(self._fail(
+                chosen.len(),
+                f"{w.by} needs {w.name}, which has the same name in programs as {other.name}",
+            ))
+        let mut candidates = (try self.sources.releases(w.name, w.source))
+            .filter(r => _fits(r, w.source, self.sources.client.url) and not r.is_yanked)
+        if let Some(old) = self.locked.get(w.name) then
+            if _fits(old, w.source, self.sources.client.url) then
+                candidates = [old].concat(candidates.filter(r => r.version != old.version))
+        if candidates.is_empty() then
+            let all = (try self.sources.releases(w.name, w.source)).map(r => r.version.to_string())
+            return Ok(self._fail(
+                chosen.len(),
+                f"{w.by} needs {w.name} {w.source}, but the versions are {if all.is_empty() then "none" else all.join(", ")}",
+            ))
+        for r in candidates do
+            let mut more: Vec(_Wanted) = []
+            let dir = if r.kind() == "path" then r.address() else ""
+            for (name, entry) in r.dependencies do
+                let source = try Source.read(name, entry, dir)
+                match source do
+                    case Source.Path(_) if dir == "" then
+                        return Err(f"{r} depends on a directory, which is only possible for packages that are directories themselves")
+                    case _ then ()
+                more.push(_Wanted{ name: name, source: source, by: r.to_string() })
+            let mut next = chosen.clone()
+            next[w.name] = r
+            self.reasons[w.name] = f"{w.by} needs {w.name} {w.source}"
+            let found = try self.solve(next, rest.concat(more))
+            if found is not none then return Ok(found)
+        return Ok(none)
+
+fn _fits(r: Release, source: Source, usual: str) -> bool = match source do
+    case Source.Registry(url, wanted) then
+        r.source == f"registry+{if url == "" then usual else url}" and wanted.matches(r.version)
+    case Source.Git(url, reference) then r.source.starts_with(f"git+{url}?{reference}#")
+    case Source.Path(dir) then r.source == f"path+{dir}"
+
+## Finds versions for everything that a project needs. The versions in
+## `axon.lock` are kept if possible, except for the names in `update`.
+fn resolve(
+    project: Project, mut sources: Sources, update: Vec(str) = [], all: bool = false,
+) -> Vec(Release)!str
+    let old = try read_lock(project)
+    let mut locked: Map(str, Release) = {}
+    for r in old do
+        if not all and not update.contains(r.name) then locked[r.name] = r
+    let mut wanted: Vec(_Wanted) = []
+    for (name, entry) in project.dependencies() do
+        let source = try Source.read(name, entry, project.root)
+        wanted.push(_Wanted{ name: name, source: source, by: "the project" })
+    let mut resolver = _Resolver{ sources: sources, locked: locked }
+    let found = match try resolver.solve({}, wanted) do
+        case Some(found) then found.values()
+        case None then return Err(resolver.problem)
+    for r in found do
+        if let Some(before) = old.find(o => o.name == r.name) then
+            if before.key != "" and r.key != "" and before.key != r.key then
+                return Err(f"{r} is signed with another key than {before}; if you know that the author has a new key, remove the package from axon.lock")
+    return Ok(found.sort_by_key(r => r.name))
+
+# ---------------------------------------------------------------- axon.lock
+
+fn read_lock(project: Project) -> Vec(Release)!str
+    let path = project.file("axon.lock")
+    if not io.exists(path) then return Ok([])
+    let data = try toml.parse(try io.read_file(path)).map_err(e => f"{path}: {e}")
+    let mut out: Vec(Release) = []
+    for p in data.get("package").unwrap_or([]) do
+        let source = p["source"]
+        out.push(Release{
+            name: p["name"],
+            version: try Version.parse(p["version"]),
+            source: match source.strip_prefix("path+") do
+                case Some(dir) then
+                    f"path+{io.Path.new(io.join(project.root, dir)).normalize().text}"
+                case None then source,
+            checksum: p.get("checksum").unwrap_or(""),
+            key: p.get("signing_key").unwrap_or(""),
+            dependencies: p.get("dependencies").unwrap_or({}),
+        })
+    return Ok(out)
+
+fn write_lock(project: Project, releases: Vec(Release)) -> void!str
+    let mut out = "# Made by axpkg, which chooses the same versions again as long as this file\n# exists. It belongs into version control, but do not change it by hand.\n"
+    for r in releases do
+        let mut p: Map(str, any) = {
+            "name": r.name,
+            "version": r.version.to_string(),
+            "source": if r.kind() == "path" then
+                f"path+{_relative(r.address(), project.root)}"
+            else
+                r.source,
+        }
+        if r.checksum != "" then p["checksum"] = r.checksum
+        if r.key != "" then p["signing_key"] = r.key
+        if not r.dependencies.is_empty() then p["dependencies"] = r.dependencies
+        out += "\n" + toml.stringify({ "package": [p] }).trim() + "\n"
+    let path = project.file("axon.lock")
+    if io.read_file(path).ok() == Some(out) then return Ok(())
+    try io.write_file_atomic(path, out)
+    return Ok(())
+
+fn _relative(path: str, root: str) -> str
+    if io.Path.new(path).is_absolute() != io.Path.new(root).is_absolute() then return path
+    let from = io.Path.new(root).components().filter(c => c != ".")
+    let to = io.Path.new(path).components()
+    let mut same = 0
+    while same < from.len() and same < to.len() and from[same] == to[same] do same += 1
+    return io.Path.new("../".repeat(from.len() - same) + to.skip(same).join("/")).normalize().text
+
+## Does `axon.lock` have what the project and the packages in it ask for?
+fn _is_up_to_date(project: Project, releases: Vec(Release), usual: str) -> bool!str
+    let by_name = releases.map(r => (r.name, r)).to_map()
+    let mut wanted: Vec(_Wanted) = []
+    for (name, entry) in project.dependencies() do
+        wanted.push(_Wanted{
+            name: name,
+            source: try Source.read(name, entry, project.root),
+            by: "",
+        })
+    let mut seen: Map(str, bool) = {}
+    while let Some(w) = wanted.pop() do
+        match by_name.get(w.name) do
+            case None then return Ok(false)
+            case Some(r) then
+                if not _fits(r, w.source, usual) then return Ok(false)
+                if seen.contains_key(r.name) then continue
+                seen[r.name] = true
+                let dir = if r.kind() == "path" then r.address() else ""
+                if r.kind() == "path" then # it may have changed since then
+                    match Project.read(dir) do
+                        case Ok(p) if p.full_name() == r.name and p.version() == r.version.to_string() and p.dependencies(dev: false) == r.dependencies then
+                            ()
+                        case _ then return Ok(false)
+                for (name, entry) in r.dependencies do
+                    wanted.push(_Wanted{
+                        name: name,
+                        source: try Source.read(name, entry, dir),
+                        by: "",
+                    })
+    return Ok(seen.len() == releases.len())
+
+# ---------------------------------------------------------------- installing
+
+const _MARK = ".axon-package"
+
+## Makes sure that all packages a project needs are there, in the versions of
+## `axon.lock`, which is brought up to date if necessary. Returns what has been
+## installed anew.
+fn install(
+    project: Project,
+    update: Vec(str) = [],
+    all: bool = false,
+    offline: bool = false,
+    locked: bool = false,
+) -> Vec(Release)!str
+    let dir = project.file(".axon/packages")
+    if project.dependencies().is_empty() then
+        if io.exists(project.file("axon.lock")) then try io.remove_file(project.file("axon.lock"))
+        try _remove_others(dir, [])
+        return Ok([])
+    let mut sources = Sources.new(offline)
+    let mut releases = try read_lock(project)
+    let is_current = try _is_up_to_date(project, releases, sources.client.url)
+    if all or not update.is_empty() or not is_current then
+        if locked then return Err("axon.lock does not fit to axon.toml; `axpkg install` updates it")
+        releases = try resolve(project, sources, update, all)
+    let mut new: Vec(Release) = []
+    for r in releases do
+        if _is_installed(project, r) then continue
+        try _install_to(mut ref sources, r, dir)
+        new.push(r)
+    try _remove_others(dir, releases)
+    try write_lock(project, releases)
+    return Ok(new)
+
+fn _is_installed(project: Project, r: Release) -> bool
+    # what `axpkg vendor` has copied is used before anything else
+    if io.read_file(project.file(f"vendor/{r.module()}/{_MARK}")).ok() == Some(r._mark()) then
+        return true
+    let dir = project.file(f".axon/packages/{r.module()}")
+    if r.kind() != "path" then return io.read_file(io.join(dir, _MARK)).ok() == Some(r._mark())
+    return io.is_symlink(dir) and io.real_path(dir).ok() == io.real_path(r.address()).ok()
+
+fn _install_to(sources: mut ref Sources, r: Release, dir: str) -> void!str
+    try io.create_dir_all(dir)
+    let place = io.join(dir, r.module())
+    let temporary = io.join(dir, f".{r.module()}.new")
+    try _remove(temporary)
+    try sources.fetch(r, temporary).map_err(e => f"{e}")
+    if not io.is_symlink(temporary) then
+        if not io.is_file(io.join(temporary, "axon.toml")) then
+            try _remove(temporary)
+            return Err(f"{r}: there is no axon.toml in the package")
+        try io.write_file(io.join(temporary, _MARK), r._mark())
+    try _remove(place)
+    try io.rename(temporary, place)
+    return Ok(())
+
+fn _remove(path: str) -> void!str
+    if io.is_symlink(path) then try io.remove_file(path)
+    else if io.exists(path) then try io.remove_all(path)
+    return Ok(())
+
+fn _remove_others(dir: str, keep: Vec(Release)) -> void!str
+    if not io.is_dir(dir) then return Ok(())
+    for name in try io.list_dir(dir) do
+        if not keep.any(r => r.module() == name) then try _remove(io.join(dir, name))
+    return Ok(())
+
+## Copies all dependencies to `vendor/`, where they become a part of the
+## project: it can be built without a network then. Returns the packages.
+fn vendor(project: Project) -> Vec(Release)!str
+    try install(project)
+    let releases = (try read_lock(project)).filter(r => r.kind() != "path")
+    let dir = project.file("vendor")
+    let mut sources = Sources.new()
+    for r in releases do
+        if io.read_file(io.join(dir, f"{r.module()}/{_MARK}")).ok() != Some(r._mark()) then
+            try _install_to(mut ref sources, r, dir)
+    if io.is_dir(dir) then
+        # leave alone what somebody else has put there
+        for name in try io.list_dir(dir) do
+            if io.exists(io.join(dir, f"{name}/{_MARK}"))
+                    and not releases.any(r => r.module() == name) then
+                try io.remove_all(io.join(dir, name))
+    return Ok(releases)
+
+# ---------------------------------------------------------------- axon.toml
+
+## Adds or replaces an entry of a table like `[dependencies]` in the text of an
+## `axon.toml`; everything else, such as comments, stays as it is.
+fn set_entry(text: str, table: str, name: str, value: str) -> str
+    let key = if name.chars().all(c => c.is_alpha() or c.is_digit() or c == "_" or c == "-") then
+        name
+    else
+        f"\"{name}\""
+    let line = f"{key} = {value}"
+    let mut lines = remove_entry(text, table, name).lines()
+    match _table(lines, table) do
+        case Some((start, end)) then
+            let mut at = end
+            while at > start + 1 and lines[at - 1].trim() == "" do at -= 1
+            lines.insert(at, line)
+        case None then
+            if not lines.is_empty() and lines.last().unwrap().trim() != "" then lines.push("")
+            lines.extend([f"[{table}]", line])
+    return lines.join("\n") + "\n"
+
+fn remove_entry(text: str, table: str, name: str) -> str
+    let mut lines = text.lines()
+    if let Some((start, end)) = _table(lines, table) then
+        for i in start + 1..end do
+            let key = lines[i].split("=")[0].trim()
+            if key == name or key.trim("\"") == name or key.trim("'") == name then
+                lines.remove(i)
+                break
+    return lines.join("\n") + "\n"
+
+## The lines of a table: its header, and the first line after it.
+fn _table(lines: Vec(str), table: str) -> (int, int)?
+    let is_header = (l: str) => l.trim().starts_with("[")
+    let start = try lines.position(l => is_header(l) and l.split("#")[0].trim() == f"[{table}]")
+    let end = lines
+        .skip(start + 1)
+        .position(is_header)
+        .map(n => start + 1 + n)
+        .unwrap_or(lines.len())
+    return Some((start, end))
+
+# ---------------------------------------------------------------- publishing
+
+## The files of a project that belong into a package: its source code, the
+## files that describe it, and what `include` in `[package]` lists.
+fn package_files(project: Project) -> Vec(str)!str
+    let mut out = ["axon.toml"]
+    for name in try io.list_dir(project.root) do
+        let upper = name.to_upper()
+        if ["README", "LICENSE", "LICENCE", "CHANGELOG", "NOTICE"].any(n =>
+            upper == n or upper.starts_with(n + ".")) then
+            out.push(name)
+    for name in ["src"].concat(project.get("package.include").unwrap_or([])) do
+        let path = project.file(name)
+        if not tar.is_safe(name) then
+            return Err(f"`{name}` in `include` leads outside of the project")
+        if io.is_file(path) then out.push(name)
+        else if io.is_dir(path) then
+            for inner in try io.walk(path) do
+                let rest = inner.strip_prefix(path).unwrap().trim_start("/\\").replace("\\", "/")
+                if io.is_file(inner) and not rest.split("/").any(p => p.starts_with(".")) then
+                    out.push(f"{name}/{rest}")
+        else return Err(f"there is no `{name}` in the project")
+    return Ok(out.unique().sort())
+
+## Makes the archive of a package. The same files always give the same archive.
+fn pack(project: Project) -> Vec(uint8)!str
+    let mut entries: Vec(tar.Entry) = []
+    let dir = f"{module_name(project.full_name())}-{project.version()}"
+    for name in try package_files(project) do
+        entries.push(tar.Entry.file(f"{dir}/{name}", try io.read_bytes(project.file(name))))
+    return Ok(gzip.compress(tar.pack(entries), level: 9))
+
+## What is missing before a package can be published.
+fn problems_of_package(project: Project) -> Vec(str)
+    let mut out: Vec(str) = []
+    if not project.full_name().contains("/") then
+        out.push("the name in axon.toml needs an author, like \"zoe/colors\"")
+    for key in ["version", "description", "license"] do
+        if project.get(f"package.{key}").unwrap_or("") == "" then
+            out.push(f"`{key}` is missing in [package]")
+    if project.library() is none and project.main() is none then
+        out.push("there is neither src/lib.ax nor src/main.ax")
+    for (name, entry) in project.dependencies(dev: false) do
+        match Source.read(name, entry, "") do
+            case Ok(Source.Registry(_, _)) then ()
+            case Ok(_) then
+                out.push(f"{name}: packages in a registry can only depend on others that are in a registry")
+            case Err(message) then out.push(message)
+    return out

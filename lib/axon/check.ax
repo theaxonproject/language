@@ -691,8 +691,13 @@ impl Checker
                     "pass a reference: `mut ref x`",
                 )
 
+    ## The arguments of something whose type is not known.
     fn loose_arguments(mut self, n: Node) -> Type
-        for a in n.list do self.expr(if a.kind == Kind.Named then a.a else a, FREE)
+        for a in n.list do
+            let value = if a.kind == Kind.Named then a.a else a
+            # `any` allows lists and maps with mixed values
+            let is_literal = value.kind == Kind.List or value.kind == Kind.Map
+            self.expr(value, if is_literal then ANY else FREE)
         return ANY
 
     ## What is expected of the result can tell what the type parameters are.
